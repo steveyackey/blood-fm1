@@ -1,9 +1,5 @@
 namespace firmware
 
-pub fn greet() -> str {
-    "hello from firmware\n"
-}
-
-test "greets" {
-    assert greet() == "hello from firmware\n"
-}
+// Shared firmware helpers live here. Programs are modules that export
+// `fw_entry` (for example `firmware.blink.entry`) and are built with
+// `fm1 fw build <entry>`.

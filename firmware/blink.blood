@@ -1,0 +1,30 @@
+namespace firmware.blink
+
+// First Blood-built FM-1 test program.
+//
+// It keeps a 32-bit counter in RAM at 0x01C40000 through the volatile MMIO
+// shim and increments it forever.  The build tool (`fm1 fw build
+// firmware.blink.entry`) emits LLVM IR from Blood, compiles it with the
+// pi32v2 toolchain and links it at the app entry 0x02000120.
+
+@overflow(wrap)
+pub fn next_value(v: u32) -> u32 {
+    v + 1u32
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let v: u32 = 0u32
+        while true {
+            v = next_value(v)
+            firmware.mmio.poke32(0x01C40000u32, v)
+        }
+    }
+    0u8
+}
+
+test "counter increments" {
+    assert next_value(0u32) == 1u32
+    assert next_value(0xFFFFFFFFu32) == 0u32
+}

@@ -15,6 +15,51 @@
     let
       systems = builtins.attrNames blood-nix.packages;
       forEach = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system} system);
+
+      # Open pi32v2 LLVM toolchain (clang + ld.lld + picolibc), pinned release.
+      # Used only to compile Blood's emitted LLVM IR for the FM-1; the emulator
+      # itself does not depend on it.
+      pi32v2Llvm =
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          table = {
+            aarch64-darwin = {
+              asset = "macos-arm64";
+              hash = "sha256-mDJ9PczD6hICHtJHOpH3C0bHVzTzwbkc5RNWp+lWXyI=";
+            };
+            x86_64-darwin = {
+              asset = "macos-x64";
+              hash = "sha256-NA5i091l3sKkeQDtN5XyU2vP3cCnZXsTTOsBlaxvjFc=";
+            };
+            x86_64-linux = {
+              asset = "linux-x64";
+              hash = "sha256-GFc8EtgLnJTWm1qXfmoflx2MeXKe7JWKe/iC/m01qYM=";
+            };
+            aarch64-linux = {
+              asset = "linux-arm64";
+              hash = "sha256-QnXMKEct9u/0RuFPS5EI5otLb2f0oIsyJjbPHHQzG/s=";
+            };
+          };
+          info =
+            table.${system}
+              or (throw "pi32v2-llvm: no prebuilt release for ${system}");
+        in
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "pi32v2-llvm";
+          version = "23.1.8-6";
+          src = pkgs.fetchurl {
+            url = "https://github.com/tidelands/pi32v2-llvm/releases/download/pi32v2-23.1.8-6/pi32v2-llvm-23.1.8-6-${info.asset}.tar.xz";
+            hash = info.hash;
+          };
+          dontUnpack = true;
+          installPhase = ''
+            mkdir -p $out
+            tar -xJf $src --strip-components=1 -C $out
+          '';
+          # Prebuilt toolchain; keep its Mach-O/ELF files untouched.
+          dontFixup = true;
+        };
     in
     {
       packages = forEach (
@@ -30,6 +75,7 @@
             # `pkgCacheHash = pkgs.lib.fakeHash;`, then paste the hash Nix prints.
             # pkgCacheHash = "sha256-…";
           };
+          pi32v2-llvm = pi32v2Llvm system;
         }
       );
 
@@ -51,6 +97,10 @@
             # and .agents/skills on shell entry.
             installSkill = true;
             llvmPackages = pkgs.llvmPackages_22;
+            packages = [ (pi32v2Llvm system) ];
+            extraEnv = {
+              FM1_PI32V2_LLVM = "${pi32v2Llvm system}";
+            };
           };
         }
       );

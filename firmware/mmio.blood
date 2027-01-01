@@ -1,0 +1,41 @@
+namespace firmware.mmio
+
+// Volatile hardware access.  Implementations live in firmware/platform/mmio.c.
+
+extern service Mmio {
+    fn read8(addr: u32) -> u8 = "fw_read8"
+    fn write8(addr: u32, value: u8) = "fw_write8"
+    fn read16(addr: u32) -> u16 = "fw_read16"
+    fn write16(addr: u32, value: u16) = "fw_write16"
+    fn read32(addr: u32) -> u32 = "fw_read32"
+    fn write32(addr: u32, value: u32) = "fw_write32"
+    fn barrier() = "fw_barrier"
+}
+
+pub fn peek8(addr: u32) -> u8 needs { Mmio } {
+    Mmio.read8(addr)
+}
+
+pub fn poke8(addr: u32, value: u8) needs { Mmio } {
+    Mmio.write8(addr, value)
+}
+
+pub fn peek16(addr: u32) -> u16 needs { Mmio } {
+    Mmio.read16(addr)
+}
+
+pub fn poke16(addr: u32, value: u16) needs { Mmio } {
+    Mmio.write16(addr, value)
+}
+
+pub fn peek32(addr: u32) -> u32 needs { Mmio } {
+    Mmio.read32(addr)
+}
+
+pub fn poke32(addr: u32, value: u32) needs { Mmio } {
+    Mmio.write32(addr, value)
+}
+
+pub fn barrier() needs { Mmio } {
+    Mmio.barrier()
+}

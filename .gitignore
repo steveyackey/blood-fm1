@@ -7,6 +7,7 @@
 *.o
 *.obj
 /fm1
+/build/
 /result/bin/fm1
 /result
 /result-*

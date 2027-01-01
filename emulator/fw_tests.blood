@@ -1,0 +1,91 @@
+namespace emulator
+
+test "fw parse build defaults" {
+    let p = parse_fw_args(["build", "firmware.blink.entry"])
+    match p {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet } => {
+            assert entry == "firmware.blink.entry"
+            assert out == "build/fw"
+            assert blood == ""
+            assert toolchain == ""
+            assert opt == "2"
+            assert quiet == false
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "fw parse build options" {
+    let p = parse_fw_args([
+        "build", "firmware.screen.entry",
+        "--out", "out/fw",
+        "--toolchain=/opt/pi32v2",
+        "--blood", "blood-0.0.30",
+        "--opt=z",
+        "--quiet",
+    ])
+    match p {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet } => {
+            assert entry == "firmware.screen.entry"
+            assert out == "out/fw"
+            assert blood == "blood-0.0.30"
+            assert toolchain == "/opt/pi32v2"
+            assert opt == "z"
+            assert quiet == true
+        }
+        _ => {
+            assert false
+        }
+    }
+}
+
+test "fw parse help and errors" {
+    match parse_fw_args(["--help"]) {
+        FwParse.Help => {}
+        _ => {
+            assert false
+        }
+    }
+    match parse_fw_args([]) {
+        FwParse.Usage { message } => {
+            assert message.contains("subcommand")
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fw_args(["build"]) {
+        FwParse.Usage { message } => {
+            assert message.contains("ENTRY")
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fw_args(["frobnicate"]) {
+        FwParse.Usage { message } => {
+            assert message.contains("frobnicate")
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fw_args(["build", "a.entry", "--opt=9"]) {
+        FwParse.Usage { message } => {
+            assert message.contains("--opt")
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fw_args(["build", "a.entry", "b.entry"]) {
+        FwParse.Usage { message } => {
+            assert message.contains("unexpected argument")
+        }
+        _ => {
+            assert false
+        }
+    }
+}

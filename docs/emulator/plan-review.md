@@ -11,12 +11,13 @@ below are the changes needed to keep the checks honest and to avoid rework.
    2027 Steve Yackey) and `THIRD_PARTY_NOTICES.md` (fm1-emu MIT, pi32v2-isa CC0/MIT-0, FM-1
    wiki CC BY-SA 4.0 facts restated) are in the repo root. Do not copy anything from
    Felucca/fm1-base (MPL-2.0) or Felucca itself (GPL-3.0).
-2. **What `firmware/` is.** The goal says "everything built from `firmware/` runs too", and
-   `firmware/` is a Blood workspace member. Blood 0.0.30 targets the host and wasm32, not
-   pi32v2, and the only pi32v2 toolchain is the LLVM 23.1.8 fork. Blood cannot produce FM-1
-   firmware today. Decide whether `firmware/` holds C/asm test firmwares built by the open
-   pi32v2 LLVM fork (then it is not a Blood package, and `workspace.blood` should say so), or
-   whether this is a separate future Blood backend (out of scope for this plan).
+2. **What `firmware/` is — resolved 2027-01-01.** `firmware/` stays a Blood package, and
+   firmware is written in Blood. Blood 0.0.30 cannot name pi32v2 as a target directly, so
+   `fm1 fw build` (Blood code in `emulator/fw.blood`) runs `blood build --emit ir`, rewrites
+   the IR target to pi32v2, compiles the user shards with the pinned open pi32v2 LLVM
+   toolchain (`pi32v2-llvm` package) and links with a tiny `crt0.S`/`fm1.ld`/`mmio.c` shim.
+   Firmware programs export `fw_entry`; pure Blood firmware with host tests builds to
+   `fw.elf`/`fw.bin`. See `firmware/README.md`.
 3. **LLVM 22 lives in blood-nix, not here.** The plan is right that the change belongs in
    `blood-nix` (its `lib` and packages need to take `llvmPackages`). The pinned rev in
    `flake.lock` (`2fda98a`) already has workspace support, but no `llvmPackages` parameter.

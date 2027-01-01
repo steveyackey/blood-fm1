@@ -83,6 +83,16 @@ that repository.
   `docs/emulator/ui-plan.md`). No wiki text or photos are copied into this
   repository.
 
+## pi32v2-llvm toolchain
+
+`firmware/platform/crt0.S` and `fm1.ld` are adapted from the MIT-0 examples
+in pi32v2-isa (`examples/fm1-blink`). The build downloads the open pi32v2
+LLVM toolchain release `pi32v2-23.1.8-6` from
+https://github.com/tidelands/pi32v2-llvm (Apache-2.0 with LLVM exceptions;
+its bundled picolibc and runtime have their own licences) via `flake.nix` as
+`pi32v2-llvm`; it is a build tool and is not committed to this repository.
+The IR target rewrite and volatile MMIO shim are our own.
+
 ## Not copied
 
 Firmware packages and stock firmware are not part of this repository; they are

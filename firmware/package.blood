@@ -1,4 +1,9 @@
 Package {
     name: "firmware"
     version: "0.1.0"
+    caps: []
+    ffi: Ffi { symbols: [
+        "fw_entry",
+        "fw_read8", "fw_write8", "fw_read16", "fw_write16", "fw_read32", "fw_write32", "fw_barrier",
+    ] }
 }

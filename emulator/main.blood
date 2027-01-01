@@ -1,6 +1,6 @@
 namespace emulator
 
-pub const USAGE: str = "FM-1 emulator\nusage: fm1 <command> [args]\ncommands:\n  run <FILE> [--json] [--steps N] [--ms N] [--entry HEX] [--raw] [--profile compat-240] [--quiet] [--help]\n         run a .fwsc package or raw binary on core 0 and print the state hash\n  fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n         download and verify catalogue .fwsc packages into a cache outside the repo\n"
+pub const USAGE: str = "FM-1 emulator\nusage: fm1 <command> [args]\ncommands:\n  run <FILE> [--json] [--steps N] [--ms N] [--entry HEX] [--raw] [--profile compat-240] [--quiet] [--help]\n         run a .fwsc package or raw binary on core 0 and print the state hash\n  fw build <ENTRY> [--out DIR] [--toolchain DIR] [--blood BIN] [--opt LEVEL] [--quiet] [--help]\n         build a Blood firmware entry with the pi32v2 LLVM toolchain into an ELF and raw binary\n  fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n         download and verify catalogue .fwsc packages into a cache outside the repo\n"
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -21,6 +21,10 @@ pub fn main() -> u8 {
         if first == "run" {
             let rest = args.slice(1u64, args.len())
             return run_run(rest)
+        }
+        if first == "fw" {
+            let rest = args.slice(1u64, args.len())
+            return fw_run(rest)
         }
         std.sys.Stdio.eprintln("fm1: unknown command '$first'")
         std.sys.Stdio.eprintln(USAGE)

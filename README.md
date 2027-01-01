@@ -9,8 +9,8 @@ All packages are placeholders for now. The plan for the emulator is in
 
 | Package | Contents |
 | --- | --- |
-| `emulator/` | The FM-1 emulator (program, the `fm1` command) |
-| `firmware/` | The custom firmware (library) |
+| `emulator/` | The FM-1 emulator (program, the `fm1` command) and `fm1 fw build` |
+| `firmware/` | Blood firmware programs, built for pi32v2 by `fm1 fw build` (see `firmware/README.md`) |
 | `isa/` | Generated decode table and disassembler |
 | `cpu/` | pi32v2 predecode, execute, flags and exceptions |
 | `chip/` | AC791N memory map, interrupts, timers, DMA, SPI and USB |
@@ -25,6 +25,7 @@ blood run emulator.main
 blood run emulator.main -- fetch 386dx a22  # fetch + verify packages into the cache (--cache, FM1_CACHE, ~/.cache/fm1/packages)
 blood run emulator.main -- run app.fwsc --steps 100 --json  # step-2 CPU run, JSON result and canonical state hash
 blood run emulator.main -- run prog.bin --raw --entry 0x01C30000 --steps 10 --json
+blood run emulator.main -- fw build firmware.blink.entry  # Blood firmware -> build/fw/fw.elf + fw.bin (devshell provides pi32v2-llvm)
 nix build                 # ./result/bin/fm1
 nix run
 nix flake check -L        # tests in the Nix sandbox
