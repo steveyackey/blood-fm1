@@ -1,0 +1,1586 @@
+namespace chip
+
+// AC791N full-speed USB device controller (Mentor MUSB FS byte map behind
+// JieLi's register window at 0x11800) and a deterministic host on the other
+// end of the cable, modelled on fm1-emu's `crates/fm1-soc/src/usb.rs`.
+//
+// Register window: 0x11800..0x1183f (16 words).
+//   0x11800 CON0  bit 0 on, bit 2 SIE out of reset, bits 10/11 SOF/SIE IRQ
+//                 enables, bit 12 write clears SOF pending, bits 13/14
+//                 pending flags, bit 19+n disables endpoint n's DMA.
+//   0x11804 CON1  SIE index/data port: write (addr << 8) | value, or
+//                 (addr << 8) | 0x4000 to read; bit 15 reads done.
+//   0x11808 + 4n  EP_CNT(n) for n = 0..3 (bytes in the IN packet).
+//   0x11818       EP0 buffer address (both directions).
+//   0x1181c + 8(n-1) / 0x11820 + 8(n-1)  EP n IN (TADR) / OUT (RADR),
+//                 n = 1..3.
+//   0x11834 / 0x11838 / 0x1183c  EP4 count / IN buffer / OUT buffer.
+//
+// The D+ pull-up is pinmux word 0x51000 bit 6, and the host sees the device
+// when that bit and CON0 bit 0 are set. The host runs every millisecond:
+// after 100 ms debounce it resets the bus, waits 20 ms, enumerates using the
+// firmware's own descriptors (device, configuration, strings, SET_ADDRESS,
+// SET_CONFIGURATION), then moves USB-MIDI packets on the configuration's
+// bulk endpoints (one OUT packet and one IN poll per frame).
+
+pub const USB_LO: u32 = 0x00011800
+pub const USB_HI: u32 = 0x0001183f
+pub const USB_IO_CON0: u32 = 0x00051000
+pub const USB_NEP: u64 = 5u64
+
+// SIE registers (MUSB FS byte map).
+const S_FADDR: u32 = 0
+const S_POWER: u32 = 1
+const S_INTRTX1: u32 = 2
+const S_INTRTX2: u32 = 3
+const S_INTRRX1: u32 = 4
+const S_INTRRX2: u32 = 5
+const S_INTRUSB: u32 = 6
+const S_INTRTX1E: u32 = 7
+const S_INTRTX2E: u32 = 8
+const S_INTRRX1E: u32 = 9
+const S_INTRRX2E: u32 = 10
+const S_INTRUSBE: u32 = 11
+const S_FRAME1: u32 = 12
+const S_FRAME2: u32 = 13
+const S_INDEX: u32 = 14
+const S_TXMAXP: u32 = 16
+const S_CSR0: u32 = 17
+const S_TXCSR2: u32 = 18
+const S_RXMAXP: u32 = 19
+const S_RXCSR1: u32 = 20
+const S_RXCSR2: u32 = 21
+const S_COUNT0: u32 = 22
+const S_RXCOUNT2: u32 = 23
+
+const SOFIE: u32 = 1u32 << 10u32
+const SIEIE: u32 = 1u32 << 11u32
+const CLR_SOF_PND: u32 = 1u32 << 12u32
+const SOF_PND: u32 = 1u32 << 13u32
+const SIE_PND: u32 = 1u32 << 14u32
+
+// Reply kinds for one USB transaction.
+const REPLY_DATA: u8 = 0u8
+const REPLY_ACK: u8 = 1u8
+const REPLY_NAK: u8 = 2u8
+const REPLY_STALL: u8 = 3u8
+const REPLY_SILENT: u8 = 4u8
+
+// Control transfer stages.
+const STAGE_SETUP: u8 = 0u8
+const STAGE_DATA_IN: u8 = 1u8
+const STAGE_DATA_OUT: u8 = 2u8
+const STAGE_STATUS_OUT: u8 = 3u8
+const STAGE_STATUS_IN: u8 = 4u8
+
+// Host states.
+const HOST_DETACHED: u8 = 0u8
+const HOST_ATTACHED: u8 = 1u8
+const HOST_RESET: u8 = 2u8
+const HOST_ENUM: u8 = 3u8
+const HOST_CONFIGURED: u8 = 4u8
+const HOST_FAILED: u8 = 5u8
+
+// Enumeration steps.
+const ENUM_DEV_DESC8: u8 = 0u8
+const ENUM_SET_ADDRESS: u8 = 1u8
+const ENUM_DEV_DESC: u8 = 2u8
+const ENUM_CONF_HEAD: u8 = 3u8
+const ENUM_CONF: u8 = 4u8
+const ENUM_LANG: u8 = 5u8
+const ENUM_PRODUCT: u8 = 6u8
+const ENUM_SET_CONFIG: u8 = 7u8
+
+// Host error codes (deterministic, stored in the snapshot).
+const USB_ERR_NONE: u8 = 0u8
+const USB_ERR_NO_ANSWER: u8 = 1u8
+const USB_ERR_STALL: u8 = 2u8
+const USB_ERR_DEV_DESC: u8 = 3u8
+const USB_ERR_CONF_DESC: u8 = 4u8
+
+/// One endpoint's SIE state.
+@derive(Copy)
+pub struct UsbEp {
+    pub txmaxp: u8
+    pub rxmaxp: u8
+    pub txcsr2: u8
+    pub rxcsr2: u8
+    pub tx_rdy: bool
+    pub rx_rdy: bool
+    pub rx_count: u16
+    pub data_end: bool
+    pub stall: bool
+    pub sent_stall: bool
+    pub setup_end: bool
+    pub underrun: bool
+}
+
+pub fn UsbEp.new() -> UsbEp {
+    UsbEp {
+        txmaxp: 0u8,
+        rxmaxp: 0u8,
+        txcsr2: 0u8,
+        rxcsr2: 0u8,
+        tx_rdy: false,
+        rx_rdy: false,
+        rx_count: 0u16,
+        data_end: false,
+        stall: false,
+        sent_stall: false,
+        setup_end: false,
+        underrun: false,
+    }
+}
+
+/// The complete USB controller and host state.
+pub struct Usb {
+    /// A cable to a host; without it the SIE stays silent.
+    pub cable: bool
+    /// CPU cycles for one SIE register round trip.
+    pub sie_cycles: u64
+    pub regs: [u32; 16]
+    pub con1: u32
+    pub sie_done_at: u64
+    pub sie_data: u8
+    // SIE state.
+    pub faddr: u8
+    pub power: u8
+    pub intrtx: u16
+    pub intrrx: u16
+    pub intrusb: u8
+    pub intrtxe: u16
+    pub intrrxe: u16
+    pub intrusbe: u8
+    pub frame: u16
+    pub index: u8
+    pub ep: Vec<UsbEp>
+    // Host state.
+    pub host: u8
+    pub host_at: u64
+    pub enum_step: u8
+    pub frames: u64
+    pub addr: u8
+    pub ctl_active: bool
+    pub ctl_setup: [u8; 8]
+    pub ctl_stage: u8
+    pub ctl_got: Vec<u8>
+    pub ctl_want: u32
+    pub ctl_out: Vec<u8>
+    pub ctl_naks: u32
+    pub dev_desc: Vec<u8>
+    pub conf: Vec<u8>
+    pub lang: u16
+    pub product: Vec<u8>
+    pub midi_in_ep: u8
+    pub midi_out_ep: u8
+    pub out_q: Vec<u8>
+    pub in_q: Vec<u8>
+    pub rx_sysex: Vec<u8>
+    pub configured_vid: u16
+    pub configured_pid: u16
+    pub last_error: u8
+    // Counters.
+    pub out_packets: u64
+    pub in_packets: u64
+    pub detached_count: u64
+    pub failed_count: u64
+    pub sie_accesses: u64
+}
+
+pub fn Usb.new() -> Usb {
+    let eps = Vec.with_capacity<UsbEp>(USB_NEP)
+    let i: u64 = 0u64
+    while i < USB_NEP {
+        eps.push(UsbEp.new())
+        i += 1u64
+    }
+    Usb {
+        cable: false,
+        sie_cycles: 0u64,
+        regs: [0u32; 16],
+        con1: 0u32,
+        sie_done_at: 0u64,
+        sie_data: 0u8,
+        faddr: 0u8,
+        power: 0u8,
+        intrtx: 0u16,
+        intrrx: 0u16,
+        intrusb: 0u8,
+        intrtxe: 0u16,
+        intrrxe: 0u16,
+        intrusbe: 0u8,
+        frame: 0u16,
+        index: 0u8,
+        ep: eps,
+        host: HOST_DETACHED,
+        host_at: 0u64,
+        enum_step: 0u8,
+        frames: 0u64,
+        addr: 0u8,
+        ctl_active: false,
+        ctl_setup: [0u8; 8],
+        ctl_stage: STAGE_SETUP,
+        ctl_got: Vec.new<u8>(),
+        ctl_want: 0u32,
+        ctl_out: Vec.new<u8>(),
+        ctl_naks: 0u32,
+        dev_desc: Vec.new<u8>(),
+        conf: Vec.new<u8>(),
+        lang: 0u16,
+        product: Vec.new<u8>(),
+        midi_in_ep: 0u8,
+        midi_out_ep: 0u8,
+        out_q: Vec.new<u8>(),
+        in_q: Vec.new<u8>(),
+        rx_sysex: Vec.new<u8>(),
+        configured_vid: 0u16,
+        configured_pid: 0u16,
+        last_error: USB_ERR_NONE,
+        out_packets: 0u64,
+        in_packets: 0u64,
+        detached_count: 0u64,
+        failed_count: 0u64,
+        sie_accesses: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cable, pull-up and host timing hooks (on Chip).
+
+/// Plug in a USB cable to a host. The controller starts silent until the
+/// firmware powers it and sets the D+ pull-up.
+pub fn Chip.usb_attach(mut c: Chip) {
+    c.usb.cable = true
+    c.usb.sie_cycles = max_u64(c.hz / 1_000_000u64, 1u64)
+    c.usb_period = max_u64(c.hz / 1000u64, 1u64)
+    c.usb_next = c.cycles.wrapping_add(c.usb_period)
+}
+
+/// Pull the cable out: the host drops the device and its packet queues.
+pub fn Chip.usb_detach(mut c: Chip) {
+    let was: bool = c.usb.cable
+    c.usb.cable = false
+    c.usb_next = NEVER
+    c.usb_period = 0u64
+    if was && c.usb.host != HOST_DETACHED {
+        if c.usb.host != HOST_ATTACHED {
+            c.usb.detached_count += 1u64
+        }
+        c.usb.host = HOST_DETACHED
+        c.usb.host_at = 0u64
+        c.usb.ctl_active = false
+        c.usb.out_q.clear()
+        c.usb.in_q.clear()
+        c.usb.product.clear()
+        c.usb.configured_vid = 0u16
+        c.usb.configured_pid = 0u16
+    }
+}
+
+pub fn Chip.usb_attached(c: Chip) -> bool {
+    c.usb.cable
+}
+
+pub fn Chip.usb_configured(c: Chip) -> bool {
+    c.usb.host == HOST_CONFIGURED
+}
+
+pub fn Chip.usb_failed(c: Chip) -> bool {
+    c.usb.host == HOST_FAILED
+}
+
+pub fn Chip.usb_vid(c: Chip) -> u16 {
+    c.usb.configured_vid
+}
+
+pub fn Chip.usb_pid(c: Chip) -> u16 {
+    c.usb.configured_pid
+}
+
+pub fn Chip.usb_product(c: Chip) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < c.usb.product.len() {
+        b.push_byte(c.usb.product[i])
+        i += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+/// Number of USB-MIDI packets waiting to be sent to the host.
+pub fn Chip.usb_midi_pending(c: Chip) -> u64 {
+    c.usb.out_q.len() / 4u64
+}
+
+pub fn Chip.usb_midi_send(mut c: Chip, msg: [u8]) {
+    let pkts: Vec<u8> = usb_midi_packets(msg)
+    let i: u64 = 0u64
+    while i < pkts.len() {
+        c.usb.out_q.push(pkts[i])
+        i += 1u64
+    }
+}
+
+/// Drain complete MIDI messages the device sent to the host.
+pub fn Chip.usb_midi_take(mut c: Chip) -> Vec<Vec<u8>> {
+    let out = Vec.new<Vec<u8>>()
+    let q: Vec<u8> = std.mem.take(mut c.usb.in_q)
+    let i: u64 = 0u64
+    while i + 4u64 <= q.len() {
+        let p: [u8; 4] = [q[i], q[i + 1u64], q[i + 2u64], q[i + 3u64]]
+        usb_midi_from_packet(p, mut c, mut out)
+        i += 4u64
+    }
+    out
+}
+
+pub fn Chip.usb_midi_recv(mut c: Chip) -> Vec<Vec<u8>> {
+    Chip.usb_midi_take(mut c)
+}
+
+// ---------------------------------------------------------------------------
+// USB-MIDI packet conversion (cable 0).
+
+pub fn usb_midi_packets(msg: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if msg.len() == 0u64 {
+        return out
+    }
+    let st: u8 = msg[0]
+    if st == 0xF0u8 {
+        let i: u64 = 0u64
+        while i < msg.len() {
+            let rem: u64 = msg.len() - i
+            let n: u64 = if rem < 3u64 { rem } else { 3u64 }
+            let last: bool = i + n >= msg.len()
+            let end: bool = last && msg[i + n - 1u64] == 0xF7u8
+            let cin: u8 = if end { (4u64 + n).to_u8() } else { 4u8 }
+            let b0: u8 = msg[i]
+            let b1: u8 = if n > 1u64 { msg[i + 1u64] } else { 0u8 }
+            let b2: u8 = if n > 2u64 { msg[i + 2u64] } else { 0u8 }
+            out.push(cin)
+            out.push(b0)
+            out.push(b1)
+            out.push(b2)
+            i += 3u64
+        }
+        return out
+    }
+    let cin: u8 = if st >= 0x80u8 && st <= 0xEFu8 {
+        st >> 4u8
+    } else if st == 0xF1u8 || st == 0xF3u8 {
+        2u8
+    } else if st == 0xF2u8 {
+        3u8
+    } else if st == 0xF6u8 || st == 0xF7u8 {
+        5u8
+    } else if st >= 0xF8u8 {
+        15u8
+    } else {
+        return out
+    }
+    out.push(cin)
+    out.push(st)
+    out.push(if msg.len() > 1u64 { msg[1] } else { 0u8 })
+    out.push(if msg.len() > 2u64 { msg[2] } else { 0u8 })
+    out
+}
+
+fn usb_midi_from_packet(p: [u8; 4], mut c: Chip, mut out: Vec<Vec<u8>>) {
+    let cin: u8 = p[0] & 0x0Fu8
+    if cin == 4u8 {
+        c.usb.rx_sysex.push(p[1])
+        c.usb.rx_sysex.push(p[2])
+        c.usb.rx_sysex.push(p[3])
+        return
+    }
+    let n: u64 = if cin == 5u8 || cin == 15u8 {
+        1u64
+    } else if cin == 2u8 || cin == 6u8 || cin == 12u8 || cin == 13u8 {
+        2u64
+    } else if cin == 3u8 || cin == 7u8 || (cin >= 8u8 && cin <= 11u8) || cin == 14u8 {
+        3u64
+    } else {
+        0u64
+    }
+    if cin >= 5u8 && cin <= 7u8 && (c.usb.rx_sysex.len() > 0u64 || p[1] == 0xF0u8) {
+        let add: u64 = (cin.to_u64() - 4u64)
+        let k: u64 = 0u64
+        while k < add {
+            c.usb.rx_sysex.push(p[1u64 + k])
+            k += 1u64
+        }
+        let m = Vec.new<u8>()
+        let j: u64 = 0u64
+        while j < c.usb.rx_sysex.len() {
+            m.push(c.usb.rx_sysex[j])
+            j += 1u64
+        }
+        c.usb.rx_sysex.clear()
+        out.push(m)
+        return
+    }
+    let m = Vec.new<u8>()
+    let k: u64 = 0u64
+    while k < n {
+        m.push(p[1u64 + k])
+        k += 1u64
+    }
+    out.push(m)
+}
+
+// ---------------------------------------------------------------------------
+// USB register port (0x11800..0x1183f).
+
+fn usb_sie_on(c: Chip) -> bool {
+    c.usb.cable && (c.usb.regs[0] & 4u32) != 0u32
+}
+
+fn usb_sie_pending(c: Chip) -> bool {
+    if !usb_sie_on(c) {
+        return false
+    }
+    (c.usb.intrtx & c.usb.intrtxe) != 0u16
+        || (c.usb.intrrx & c.usb.intrrxe) != 0u16
+        || (c.usb.intrusb & c.usb.intrusbe) != 0u8
+}
+
+pub fn Chip.usb_sof_irq(c: Chip) -> bool {
+    usb_sie_on(c) && (c.usb.regs[0] & (SOF_PND | SOFIE)) == (SOF_PND | SOFIE)
+}
+
+pub fn Chip.usb_ctrl_irq(c: Chip) -> bool {
+    (c.usb.regs[0] & SIEIE) != 0u32 && usb_sie_pending(c)
+}
+
+pub fn Chip.usb_read(mut c: Chip, a: u32) -> u32 {
+    let i: u64 = ((a - USB_LO) / 4u32).to_u64()
+    if i == 0u64 {
+        let p: u32 = if usb_sie_pending(c) { SIE_PND } else { 0u32 }
+        return c.usb.regs[0] | p
+    }
+    if i == 1u64 {
+        let done: bool = usb_sie_on(c) && c.cycles >= c.usb.sie_done_at
+        if done {
+            return (c.usb.con1 & 0xFF7F00u32) | 0x8000u32 | c.usb.sie_data.to_u32()
+        }
+        return c.usb.con1 & 0xFF7F00u32
+    }
+    if i < 16u64 {
+        return c.usb.regs[i]
+    }
+    0u32
+}
+
+pub fn Chip.usb_peek(c: Chip, a: u32) -> u32 {
+    let i: u64 = ((a - USB_LO) / 4u32).to_u64()
+    if i == 0u64 {
+        let p: u32 = if usb_sie_pending(c) { SIE_PND } else { 0u32 }
+        return c.usb.regs[0] | p
+    }
+    if i == 1u64 {
+        let done: bool = usb_sie_on(c) && c.cycles >= c.usb.sie_done_at
+        if done {
+            return (c.usb.con1 & 0xFF7F00u32) | 0x8000u32 | c.usb.sie_data.to_u32()
+        }
+        return c.usb.con1 & 0xFF7F00u32
+    }
+    if i < 16u64 {
+        return c.usb.regs[i]
+    }
+    0u32
+}
+
+@overflow(wrap)
+pub fn Chip.usb_write(mut c: Chip, a: u32, v: u32) {
+    let i: u64 = ((a - USB_LO) / 4u32).to_u64()
+    if i == 0u64 {
+        let pend: u32 = if (v & CLR_SOF_PND) != 0u32 { 0u32 } else { c.usb.regs[0] & SOF_PND }
+        c.usb.regs[0] = (v & (0xFFFFFFFFu32 ^ (CLR_SOF_PND | SOF_PND | SIE_PND))) | pend
+        if (v & 4u32) == 0u32 {
+            usb_sie_reset(mut c)
+        }
+        return
+    }
+    if i == 1u64 {
+        c.usb.con1 = v
+        if !usb_sie_on(c) {
+            return
+        }
+        c.usb.sie_accesses += 1u64
+        let r: u32 = (v >> 8u32) & 0x3Fu32
+        if (v & 0x4000u32) != 0u32 {
+            c.usb.sie_data = usb_sie_read(mut c, r)
+        } else {
+            usb_sie_write(mut c, r, (v & 0xFFu32).to_u8())
+            c.usb.sie_data = 0u8
+        }
+        c.usb.sie_done_at = c.cycles.wrapping_add(c.usb.sie_cycles)
+        return
+    }
+    if i < 16u64 {
+        c.usb.regs[i] = v
+    }
+}
+
+fn usb_sie_reset(mut c: Chip) {
+    c.usb.faddr = 0u8
+    c.usb.power = 0u8
+    c.usb.intrtx = 0u16
+    c.usb.intrrx = 0u16
+    c.usb.intrusb = 0u8
+    c.usb.index = 0u8
+    let i: u64 = 0u64
+    while i < USB_NEP {
+        c.usb.ep[i] = UsbEp.new()
+        i += 1u64
+    }
+}
+
+fn usb_ep_dma(c: Chip, n: u64) -> bool {
+    (c.usb.regs[0] & (1u32 << (19u32 + n.to_u32()))) == 0u32
+}
+
+fn usb_cnt(c: Chip, n: u64) -> u16 {
+    let raw: u32 = if n <= 3u64 { c.usb.regs[2u64 + n] } else { c.usb.regs[13] }
+    (raw & 0x3FFu32).to_u16()
+}
+
+fn usb_tadr(c: Chip, n: u64) -> u32 {
+    if n == 0u64 {
+        return c.usb.regs[6]
+    }
+    if n <= 3u64 {
+        return c.usb.regs[7u64 + 2u64 * (n - 1u64)]
+    }
+    c.usb.regs[14]
+}
+
+fn usb_radr(c: Chip, n: u64) -> u32 {
+    if n == 0u64 {
+        return c.usb.regs[6]
+    }
+    if n <= 3u64 {
+        return c.usb.regs[8u64 + 2u64 * (n - 1u64)]
+    }
+    c.usb.regs[15]
+}
+
+fn usb_u8bit(b: bool) -> u8 {
+    if b { 1u8 } else { 0u8 }
+}
+
+fn usb_sie_read(mut c: Chip, r: u32) -> u8 {
+    let n: u64 = c.usb.index.to_u64() % USB_NEP
+    if r == S_FADDR {
+        return c.usb.faddr
+    }
+    if r == S_POWER {
+        return c.usb.power
+    }
+    if r == S_INTRTX1 {
+        let v: u8 = (c.usb.intrtx & 0xFFu16).to_u8()
+        c.usb.intrtx = c.usb.intrtx & 0xFF00u16
+        return v
+    }
+    if r == S_INTRTX2 {
+        let v: u8 = ((c.usb.intrtx >> 8u16) & 0xFFu16).to_u8()
+        c.usb.intrtx = c.usb.intrtx & 0x00FFu16
+        return v
+    }
+    if r == S_INTRRX1 {
+        let v: u8 = (c.usb.intrrx & 0xFFu16).to_u8()
+        c.usb.intrrx = c.usb.intrrx & 0xFF00u16
+        return v
+    }
+    if r == S_INTRRX2 {
+        let v: u8 = ((c.usb.intrrx >> 8u16) & 0xFFu16).to_u8()
+        c.usb.intrrx = c.usb.intrrx & 0x00FFu16
+        return v
+    }
+    if r == S_INTRUSB {
+        let v: u8 = c.usb.intrusb
+        c.usb.intrusb = 0u8
+        return v
+    }
+    if r == S_INTRTX1E {
+        return (c.usb.intrtxe & 0xFFu16).to_u8()
+    }
+    if r == S_INTRTX2E {
+        return ((c.usb.intrtxe >> 8u16) & 0xFFu16).to_u8()
+    }
+    if r == S_INTRRX1E {
+        return (c.usb.intrrxe & 0xFFu16).to_u8()
+    }
+    if r == S_INTRRX2E {
+        return ((c.usb.intrrxe >> 8u16) & 0xFFu16).to_u8()
+    }
+    if r == S_INTRUSBE {
+        return c.usb.intrusbe
+    }
+    if r == S_FRAME1 {
+        return (c.usb.frame & 0xFFu16).to_u8()
+    }
+    if r == S_FRAME2 {
+        return ((c.usb.frame >> 8u16) & 7u16).to_u8()
+    }
+    if r == S_INDEX {
+        return c.usb.index
+    }
+    let e: UsbEp = c.usb.ep[n]
+    if r == S_TXMAXP {
+        return e.txmaxp
+    }
+    if r == S_CSR0 {
+        if c.usb.index == 0u8 {
+            let v: u8 = usb_u8bit(e.rx_rdy)
+                | (usb_u8bit(e.tx_rdy) << 1u8)
+                | (usb_u8bit(e.sent_stall) << 2u8)
+                | (usb_u8bit(e.setup_end) << 4u8)
+            return v
+        }
+        let v: u8 = usb_u8bit(e.tx_rdy)
+            | (usb_u8bit(e.underrun) << 2u8)
+            | (usb_u8bit(e.stall) << 4u8)
+            | (usb_u8bit(e.sent_stall) << 5u8)
+        return v
+    }
+    if r == S_TXCSR2 {
+        return e.txcsr2
+    }
+    if r == S_RXMAXP {
+        return e.rxmaxp
+    }
+    if r == S_RXCSR1 {
+        let v: u8 = usb_u8bit(e.rx_rdy)
+            | (usb_u8bit(e.stall) << 5u8)
+            | (usb_u8bit(e.sent_stall) << 6u8)
+        return v
+    }
+    if r == S_RXCSR2 {
+        return e.rxcsr2
+    }
+    if r == S_COUNT0 {
+        return (e.rx_count & 0xFFu16).to_u8()
+    }
+    if r == S_RXCOUNT2 {
+        return ((e.rx_count >> 8u16) & 0xFFu16).to_u8()
+    }
+    0u8
+}
+
+fn usb_sie_write(mut c: Chip, r: u32, v: u8) {
+    let n: u64 = c.usb.index.to_u64() % USB_NEP
+    if r == S_FADDR {
+        c.usb.faddr = v & 0x7Fu8
+        return
+    }
+    if r == S_POWER {
+        c.usb.power = v
+        return
+    }
+    if r == S_INTRTX1E {
+        c.usb.intrtxe = (c.usb.intrtxe & 0xFF00u16) | v.to_u16()
+        return
+    }
+    if r == S_INTRTX2E {
+        c.usb.intrtxe = (c.usb.intrtxe & 0x00FFu16) | (v.to_u16() << 8u16)
+        return
+    }
+    if r == S_INTRRX1E {
+        c.usb.intrrxe = (c.usb.intrrxe & 0xFF00u16) | v.to_u16()
+        return
+    }
+    if r == S_INTRRX2E {
+        c.usb.intrrxe = (c.usb.intrrxe & 0x00FFu16) | (v.to_u16() << 8u16)
+        return
+    }
+    if r == S_INTRUSBE {
+        c.usb.intrusbe = v
+        return
+    }
+    if r == S_INDEX {
+        c.usb.index = v & 0x0Fu8
+        return
+    }
+    if r == S_TXMAXP {
+        c.usb.ep[n].txmaxp = v
+        return
+    }
+    if r == S_CSR0 {
+        if n == 0u64 {
+            if (v & 0x40u8) != 0u8 {
+                c.usb.ep[0].rx_rdy = false
+            }
+            if (v & 0x80u8) != 0u8 {
+                c.usb.ep[0].setup_end = false
+            }
+            if (v & 0x20u8) != 0u8 {
+                c.usb.ep[0].stall = true
+            }
+            if (v & 0x08u8) != 0u8 {
+                c.usb.ep[0].data_end = true
+            }
+            if (v & 0x02u8) != 0u8 {
+                c.usb.ep[0].tx_rdy = true
+            }
+            if (v & 0x04u8) == 0u8 {
+                c.usb.ep[0].sent_stall = false
+            }
+            return
+        }
+        if (v & 0x08u8) != 0u8 {
+            c.usb.ep[n].tx_rdy = false
+        } else if (v & 0x01u8) != 0u8 {
+            c.usb.ep[n].tx_rdy = true
+        }
+        c.usb.ep[n].stall = (v & 0x10u8) != 0u8
+        if (v & 0x20u8) == 0u8 {
+            c.usb.ep[n].sent_stall = false
+        }
+        if (v & 0x04u8) == 0u8 {
+            c.usb.ep[n].underrun = false
+        }
+        return
+    }
+    if r == S_TXCSR2 {
+        c.usb.ep[n].txcsr2 = v
+        return
+    }
+    if r == S_RXMAXP {
+        c.usb.ep[n].rxmaxp = v
+        return
+    }
+    if r == S_RXCSR1 {
+        if (v & 0x10u8) != 0u8 || (v & 0x01u8) == 0u8 {
+            c.usb.ep[n].rx_rdy = false
+        }
+        c.usb.ep[n].stall = (v & 0x20u8) != 0u8
+        if (v & 0x40u8) == 0u8 {
+            c.usb.ep[n].sent_stall = false
+        }
+        return
+    }
+    if r == S_RXCSR2 {
+        c.usb.ep[n].rxcsr2 = v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device side (what the host sees on the bus).
+
+fn usb_answers(c: Chip, addr: u8) -> bool {
+    usb_sie_on(c) && c.usb.faddr == addr
+}
+
+fn usb_reply(kind: u8) -> Reply {
+    Reply { kind: kind, data: Vec.new<u8>() }
+}
+
+fn usb_reply_data(d: Vec<u8>) -> Reply {
+    Reply { kind: REPLY_DATA, data: d.clone() }
+}
+
+struct Reply {
+    pub kind: u8
+    pub data: Vec<u8>
+}
+
+fn usb_bus_reset(mut c: Chip) {
+    usb_sie_reset(mut c)
+    c.usb.intrusb = c.usb.intrusb | 4u8
+}
+
+@overflow(wrap)
+fn usb_dev_setup(mut c: Chip, addr: u8, pkt: [u8; 8]) -> Reply {
+    if !usb_answers(c, addr) {
+        return usb_reply(REPLY_SILENT)
+    }
+    let at: u32 = usb_radr(c, 0u64)
+    let i: u64 = 0u64
+    while i < 8u64 {
+        Chip.write8(mut c, at.wrapping_add(i.to_u32()), pkt[i])
+        i += 1u64
+    }
+    let se: bool = c.usb.ep[0].setup_end || c.usb.ep[0].tx_rdy || c.usb.ep[0].rx_rdy
+    c.usb.ep[0] = UsbEp.new()
+    c.usb.ep[0].setup_end = se
+    c.usb.ep[0].rx_rdy = true
+    c.usb.ep[0].rx_count = 8u16
+    c.usb.intrtx = c.usb.intrtx | 1u16
+    usb_reply(REPLY_ACK)
+}
+
+@overflow(wrap)
+fn usb_dev_in(mut c: Chip, addr: u8, n: u64, status: bool) -> Reply {
+    if !usb_answers(c, addr) {
+        return usb_reply(REPLY_SILENT)
+    }
+    if n == 0u64 {
+        if c.usb.ep[0].stall {
+            c.usb.ep[0].stall = false
+            c.usb.ep[0].sent_stall = true
+            c.usb.intrtx = c.usb.intrtx | 1u16
+            return usb_reply(REPLY_STALL)
+        }
+        if status {
+            if c.usb.ep[0].data_end && !c.usb.ep[0].rx_rdy {
+                c.usb.ep[0].data_end = false
+                c.usb.intrtx = c.usb.intrtx | 1u16
+                return usb_reply_data(Vec.new<u8>())
+            }
+            return usb_reply(REPLY_NAK)
+        }
+        if !c.usb.ep[0].tx_rdy {
+            return usb_reply(REPLY_NAK)
+        }
+        let at: u32 = usb_tadr(c, 0u64)
+        let cnt: u64 = usb_cnt(c, 0u64).to_u64()
+        let len: u64 = if cnt < 64u64 { cnt } else { 64u64 }
+        let d = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            d.push(Chip.read8(mut c, at.wrapping_add(i.to_u32())))
+            i += 1u64
+        }
+        c.usb.ep[0].tx_rdy = false
+        c.usb.intrtx = c.usb.intrtx | 1u16
+        return usb_reply_data(d)
+    }
+    if n >= USB_NEP || !usb_ep_dma(c, n) {
+        return usb_reply(REPLY_NAK)
+    }
+    let iso: bool = (c.usb.ep[n].txcsr2 & 0x40u8) != 0u8
+    if c.usb.ep[n].stall && !iso {
+        c.usb.ep[n].sent_stall = true
+        return usb_reply(REPLY_STALL)
+    }
+    if !c.usb.ep[n].tx_rdy {
+        if iso {
+            c.usb.ep[n].underrun = true
+            return usb_reply_data(Vec.new<u8>())
+        }
+        return usb_reply(REPLY_NAK)
+    }
+    let maxlen: u64 = if iso { 1023u64 } else { 64u64 }
+    let cnt: u64 = usb_cnt(c, n).to_u64()
+    let len: u64 = if cnt < maxlen { cnt } else { maxlen }
+    let at: u32 = usb_tadr(c, n)
+    let d = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        d.push(Chip.read8(mut c, at.wrapping_add(i.to_u32())))
+        i += 1u64
+    }
+    c.usb.ep[n].tx_rdy = false
+    let bit: u32 = 1u32 << n.to_u32()
+    c.usb.intrtx = (c.usb.intrtx.to_u32() | bit).to_u16()
+    usb_reply_data(d)
+}
+
+@overflow(wrap)
+fn usb_dev_ctl_out(mut c: Chip, addr: u8, data: Vec<u8>) -> Reply {
+    if !usb_answers(c, addr) {
+        return usb_reply(REPLY_SILENT)
+    }
+    if c.usb.ep[0].stall {
+        c.usb.ep[0].stall = false
+        c.usb.ep[0].sent_stall = true
+        c.usb.intrtx = c.usb.intrtx | 1u16
+        return usb_reply(REPLY_STALL)
+    }
+    if c.usb.ep[0].rx_rdy {
+        return usb_reply(REPLY_NAK)
+    }
+    let at: u32 = usb_radr(c, 0u64)
+    let i: u64 = 0u64
+    while i < data.len() {
+        Chip.write8(mut c, at.wrapping_add(i.to_u32()), data[i])
+        i += 1u64
+    }
+    c.usb.ep[0].rx_rdy = true
+    c.usb.ep[0].rx_count = data.len().to_u16()
+    c.usb.intrtx = c.usb.intrtx | 1u16
+    usb_reply(REPLY_ACK)
+}
+
+@overflow(wrap)
+fn usb_dev_out(mut c: Chip, addr: u8, n: u64, data: Vec<u8>) -> Reply {
+    if !usb_answers(c, addr) {
+        return usb_reply(REPLY_SILENT)
+    }
+    if n == 0u64 {
+        if c.usb.ep[0].stall {
+            c.usb.ep[0].stall = false
+            c.usb.ep[0].sent_stall = true
+            c.usb.intrtx = c.usb.intrtx | 1u16
+            return usb_reply(REPLY_STALL)
+        }
+        if c.usb.ep[0].tx_rdy {
+            return usb_reply(REPLY_NAK)
+        }
+        c.usb.ep[0].data_end = false
+        c.usb.intrtx = c.usb.intrtx | 1u16
+        return usb_reply(REPLY_ACK)
+    }
+    if n >= USB_NEP || !usb_ep_dma(c, n) {
+        return usb_reply(REPLY_NAK)
+    }
+    if c.usb.ep[n].stall {
+        c.usb.ep[n].sent_stall = true
+        return usb_reply(REPLY_STALL)
+    }
+    if c.usb.ep[n].rx_rdy {
+        return usb_reply(REPLY_NAK)
+    }
+    let at: u32 = usb_radr(c, n)
+    let i: u64 = 0u64
+    while i < data.len() {
+        Chip.write8(mut c, at.wrapping_add(i.to_u32()), data[i])
+        i += 1u64
+    }
+    c.usb.ep[n].rx_rdy = true
+    c.usb.ep[n].rx_count = data.len().to_u16()
+    let bit: u32 = 1u32 << n.to_u32()
+    c.usb.intrrx = (c.usb.intrrx.to_u32() | bit).to_u16()
+    usb_reply(REPLY_ACK)
+}
+
+// ---------------------------------------------------------------------------
+// Host side (one frame per millisecond).
+
+fn usb_fail(mut c: Chip, code: u8) {
+    c.usb.failed_count += 1u64
+    c.usb.last_error = code
+    c.usb.host = HOST_FAILED
+    c.usb.ctl_active = false
+}
+
+fn usb_host_start_step(mut c: Chip, step: u8) {
+    let req: u16 = if step == ENUM_DEV_DESC8 || step == ENUM_DEV_DESC {
+        0x8006u16
+    } else if step == ENUM_SET_ADDRESS {
+        0x0005u16
+    } else if step == ENUM_CONF_HEAD || step == ENUM_CONF || step == ENUM_LANG || step == ENUM_PRODUCT {
+        0x8006u16
+    } else {
+        0x0009u16
+    }
+    let wv: u16 = if step == ENUM_DEV_DESC8 || step == ENUM_DEV_DESC {
+        0x0100u16
+    } else if step == ENUM_SET_ADDRESS {
+        9u16
+    } else if step == ENUM_CONF_HEAD || step == ENUM_CONF {
+        0x0200u16
+    } else if step == ENUM_LANG {
+        0x0300u16
+    } else if step == ENUM_PRODUCT {
+        let idx: u16 = if c.usb.dev_desc.len() > 15u64 { c.usb.dev_desc[15].to_u16() } else { 0u16 }
+        0x0300u16 | idx
+    } else {
+        let cfg: u16 = if c.usb.conf.len() > 5u64 { c.usb.conf[5].to_u16() } else { 0u16 }
+        cfg
+    }
+    let wi: u16 = if step == ENUM_PRODUCT {
+        c.usb.lang
+    } else if step == ENUM_SET_CONFIG {
+        if c.usb.conf.len() > 5u64 { c.usb.conf[5].to_u16() } else { 0u16 }
+    } else {
+        0u16
+    }
+    let len: u16 = if step == ENUM_DEV_DESC8 {
+        64u16
+    } else if step == ENUM_DEV_DESC {
+        18u16
+    } else if step == ENUM_CONF_HEAD {
+        9u16
+    } else if step == ENUM_CONF {
+        if c.usb.conf.len() >= 4u64 {
+            c.usb.conf[2].to_u16() | (c.usb.conf[3].to_u16() << 8u16)
+        } else {
+            0u16
+        }
+    } else if step == ENUM_LANG || step == ENUM_PRODUCT {
+        255u16
+    } else {
+        0u16
+    }
+    c.usb.ctl_setup = [
+        (req >> 8u16).to_u8(),
+        (req & 0xFFu16).to_u8(),
+        (wv & 0xFFu16).to_u8(),
+        (wv >> 8u16).to_u8(),
+        (wi & 0xFFu16).to_u8(),
+        (wi >> 8u16).to_u8(),
+        (len & 0xFFu16).to_u8(),
+        (len >> 8u16).to_u8(),
+    ]
+    c.usb.ctl_active = true
+    c.usb.ctl_stage = STAGE_SETUP
+    c.usb.ctl_want = len.to_u32()
+    c.usb.ctl_got.clear()
+    c.usb.ctl_out.clear()
+    c.usb.ctl_naks = 0u32
+}
+
+struct CtlResult {
+    pub status: u8
+    pub data: Vec<u8>
+    pub code: u8
+}
+
+fn usb_ctl_pending() -> CtlResult {
+    CtlResult { status: 0u8, data: Vec.new<u8>(), code: USB_ERR_NONE }
+}
+
+fn usb_ctl_error(code: u8) -> CtlResult {
+    CtlResult { status: 2u8, data: Vec.new<u8>(), code: code }
+}
+
+fn usb_ctl_done(d: Vec<u8>) -> CtlResult {
+    CtlResult { status: 1u8, data: d.clone(), code: USB_ERR_NONE }
+}
+
+@overflow(wrap)
+fn usb_control(mut c: Chip) -> CtlResult {
+    let addr: u8 = c.usb.addr
+    let attempts: u64 = 0u64
+    while attempts < 8u64 {
+        attempts += 1u64
+        if !c.usb.ctl_active {
+            return usb_ctl_pending()
+        }
+        let stage: u8 = c.usb.ctl_stage
+        let reply: Reply = if stage == STAGE_SETUP {
+            let pkt: [u8; 8] = c.usb.ctl_setup
+            usb_dev_setup(mut c, addr, pkt)
+        } else if stage == STAGE_DATA_IN {
+            usb_dev_in(mut c, addr, 0u64, false)
+        } else if stage == STAGE_DATA_OUT {
+            let d = c.usb.ctl_out.clone()
+            usb_dev_ctl_out(mut c, addr, d)
+        } else if stage == STAGE_STATUS_OUT {
+            usb_dev_out(mut c, addr, 0u64, Vec.new<u8>())
+        } else {
+            usb_dev_in(mut c, addr, 0u64, true)
+        }
+        if reply.kind == REPLY_NAK || reply.kind == REPLY_SILENT {
+            c.usb.ctl_naks = c.usb.ctl_naks + 1u32
+            if c.usb.ctl_naks > 5000u32 {
+                return usb_ctl_error(USB_ERR_NO_ANSWER)
+            }
+            return usb_ctl_pending()
+        }
+        if reply.kind == REPLY_STALL {
+            return usb_ctl_error(USB_ERR_STALL)
+        }
+        if reply.kind == REPLY_ACK {
+            c.usb.ctl_naks = 0u32
+            if stage == STAGE_SETUP {
+                if c.usb.ctl_want == 0u32 {
+                    c.usb.ctl_stage = STAGE_STATUS_IN
+                } else if (c.usb.ctl_setup[0] & 0x80u8) == 0u8 {
+                    c.usb.ctl_stage = STAGE_DATA_OUT
+                } else {
+                    c.usb.ctl_stage = STAGE_DATA_IN
+                }
+            } else if stage == STAGE_DATA_OUT {
+                c.usb.ctl_stage = STAGE_STATUS_IN
+            } else if stage == STAGE_STATUS_OUT {
+                c.usb.ctl_active = false
+                let got = c.usb.ctl_got.clone()
+                return usb_ctl_done(got)
+            }
+        } else {
+            // REPLY_DATA
+            c.usb.ctl_naks = 0u32
+            if stage == STAGE_STATUS_IN {
+                c.usb.ctl_active = false
+                let got = c.usb.ctl_got.clone()
+                return usb_ctl_done(got)
+            }
+            let short: bool = reply.data.len() < 64u64
+            let i: u64 = 0u64
+            while i < reply.data.len() {
+                c.usb.ctl_got.push(reply.data[i])
+                i += 1u64
+            }
+            if short || c.usb.ctl_got.len() >= c.usb.ctl_want.to_u64() {
+                if c.usb.ctl_got.len() > c.usb.ctl_want.to_u64() {
+                    let n: u64 = c.usb.ctl_want.to_u64()
+                    let trimmed = Vec.with_capacity<u8>(n)
+                    let k: u64 = 0u64
+                    while k < n {
+                        trimmed.push(c.usb.ctl_got[k])
+                        k += 1u64
+                    }
+                    c.usb.ctl_got = trimmed
+                }
+                c.usb.ctl_stage = STAGE_STATUS_OUT
+            }
+        }
+    }
+    usb_ctl_pending()
+}
+
+fn usb_find_midi(mut c: Chip) {
+    let i: u64 = 0u64
+    let midi: bool = false
+    c.usb.midi_in_ep = 0u8
+    c.usb.midi_out_ep = 0u8
+    while i + 2u64 <= c.usb.conf.len() {
+        let len: u64 = c.usb.conf[i].to_u64()
+        let ty: u8 = c.usb.conf[i + 1u64]
+        if len < 2u64 {
+            break
+        }
+        if ty == 4u8 && i + 7u64 <= c.usb.conf.len() {
+            if c.usb.conf[i + 5u64] == 1u8 && c.usb.conf[i + 6u64] == 3u8 {
+                midi = true
+            } else {
+                midi = false
+            }
+        } else if ty == 5u8 && midi && i + 4u64 <= c.usb.conf.len()
+            && (c.usb.conf[i + 3u64] & 3u8) == 2u8 {
+            let ep: u8 = c.usb.conf[i + 2u64]
+            if (ep & 0x80u8) != 0u8 && c.usb.midi_in_ep == 0u8 {
+                c.usb.midi_in_ep = ep
+            } else if (ep & 0x80u8) == 0u8 && c.usb.midi_out_ep == 0u8 {
+                c.usb.midi_out_ep = ep
+            }
+        }
+        i += len
+    }
+}
+
+@overflow(wrap)
+fn usb_enumerate(mut c: Chip, step: u8) {
+    let res: CtlResult = usb_control(mut c)
+    if res.status == 0u8 {
+        return
+    }
+    if res.status == 2u8 {
+        usb_fail(mut c, res.code)
+        return
+    }
+    let got: Vec<u8> = res.data
+    if step == ENUM_DEV_DESC8 {
+        if got.len() < 8u64 || got[1] != 1u8 {
+            usb_fail(mut c, USB_ERR_DEV_DESC)
+            return
+        }
+        c.usb.enum_step = ENUM_SET_ADDRESS
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, ENUM_SET_ADDRESS)
+        return
+    }
+    if step == ENUM_SET_ADDRESS {
+        c.usb.addr = 9u8
+        c.usb.enum_step = ENUM_DEV_DESC
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, ENUM_DEV_DESC)
+        return
+    }
+    if step == ENUM_DEV_DESC {
+        if got.len() < 18u64 {
+            usb_fail(mut c, USB_ERR_DEV_DESC)
+            return
+        }
+        c.usb.dev_desc = got
+        c.usb.enum_step = ENUM_CONF_HEAD
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, ENUM_CONF_HEAD)
+        return
+    }
+    if step == ENUM_CONF_HEAD {
+        if got.len() < 9u64 || got[1] != 2u8 {
+            usb_fail(mut c, USB_ERR_CONF_DESC)
+            return
+        }
+        c.usb.conf = got
+        c.usb.enum_step = ENUM_CONF
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, ENUM_CONF)
+        return
+    }
+    if step == ENUM_CONF {
+        if got.len() < 9u64 || got[1] != 2u8 {
+            usb_fail(mut c, USB_ERR_CONF_DESC)
+            return
+        }
+        c.usb.conf = got
+        let next: u8 = if c.usb.dev_desc.len() > 15u64 && c.usb.dev_desc[15] != 0u8 {
+            ENUM_LANG
+        } else {
+            ENUM_SET_CONFIG
+        }
+        c.usb.enum_step = next
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, next)
+        return
+    }
+    if step == ENUM_LANG {
+        if got.len() >= 4u64 {
+            c.usb.lang = got[2].to_u16() | (got[3].to_u16() << 8u16)
+        } else {
+            c.usb.lang = 0x0409u16
+        }
+        c.usb.enum_step = ENUM_PRODUCT
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, ENUM_PRODUCT)
+        return
+    }
+    if step == ENUM_PRODUCT {
+        c.usb.product.clear()
+        let i: u64 = 2u64
+        while i < got.len() {
+            c.usb.product.push(got[i])
+            i += 2u64
+        }
+        c.usb.enum_step = ENUM_SET_CONFIG
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, ENUM_SET_CONFIG)
+        return
+    }
+    // SET_CONFIGURATION done.
+    usb_find_midi(mut c)
+    let vid: u16 = if c.usb.dev_desc.len() >= 10u64 {
+        c.usb.dev_desc[8].to_u16() | (c.usb.dev_desc[9].to_u16() << 8u16)
+    } else {
+        0u16
+    }
+    let pid: u16 = if c.usb.dev_desc.len() >= 12u64 {
+        c.usb.dev_desc[10].to_u16() | (c.usb.dev_desc[11].to_u16() << 8u16)
+    } else {
+        0u16
+    }
+    c.usb.configured_vid = vid
+    c.usb.configured_pid = pid
+    c.usb.host = HOST_CONFIGURED
+    c.usb.ctl_active = false
+}
+
+@overflow(wrap)
+fn usb_midi_frame(mut c: Chip) {
+    let addr: u8 = c.usb.addr
+    if c.usb.midi_out_ep != 0u8 && c.usb.out_q.len() >= 4u64 {
+        let packs: u64 = c.usb.out_q.len() / 4u64
+        let n: u64 = if packs < 16u64 { packs } else { 16u64 }
+        let data = Vec.with_capacity<u8>(n * 4u64)
+        let i: u64 = 0u64
+        while i < n * 4u64 {
+            data.push(c.usb.out_q[i])
+            i += 1u64
+        }
+        let ep: u64 = (c.usb.midi_out_ep & 0x0Fu8).to_u64()
+        let r: Reply = usb_dev_out(mut c, addr, ep, data)
+        if r.kind == REPLY_ACK {
+            let keep: u64 = c.usb.out_q.len() - n * 4u64
+            let rest = Vec.with_capacity<u8>(keep)
+            let j: u64 = 0u64
+            while j < keep {
+                rest.push(c.usb.out_q[n * 4u64 + j])
+                j += 1u64
+            }
+            c.usb.out_q = rest
+            c.usb.out_packets += 1u64
+        }
+    }
+    if c.usb.midi_in_ep != 0u8 {
+        let ep: u64 = (c.usb.midi_in_ep & 0x0Fu8).to_u64()
+        let r: Reply = usb_dev_in(mut c, addr, ep, false)
+        if r.kind == REPLY_DATA {
+            c.usb.in_packets += 1u64
+            let i: u64 = 0u64
+            while i + 4u64 <= r.data.len() {
+                c.usb.in_q.push(r.data[i])
+                c.usb.in_q.push(r.data[i + 1u64])
+                c.usb.in_q.push(r.data[i + 2u64])
+                c.usb.in_q.push(r.data[i + 3u64])
+                i += 4u64
+            }
+        }
+    }
+}
+
+pub fn Chip.advance_usb(mut c: Chip) {
+    if !c.usb.cable || c.usb_next == NEVER || c.cycles < c.usb_next {
+        return
+    }
+    let period: u64 = if c.usb_period == 0u64 { 1u64 } else { c.usb_period }
+    c.usb_next = c.usb_next.wrapping_add(period)
+    if c.usb_next <= c.cycles {
+        c.usb_next = c.cycles.wrapping_add(period)
+    }
+    usb_frame(mut c)
+}
+
+@overflow(wrap)
+fn usb_frame(mut c: Chip) {
+    c.usb.frames += 1u64
+    let pullup: bool = (c.pinmux[0] & 0x40u32) != 0u32
+    let present: bool = c.usb.cable && pullup && (c.usb.regs[0] & 1u32) != 0u32
+    if !present {
+        if c.usb.host != HOST_DETACHED {
+            if c.usb.host != HOST_ATTACHED {
+                c.usb.detached_count += 1u64
+            }
+            c.usb.host = HOST_DETACHED
+            c.usb.host_at = 0u64
+            c.usb.ctl_active = false
+            c.usb.out_q.clear()
+        }
+        return
+    }
+    c.usb.frame = (c.usb.frame + 1u16) & 0x7FFu16
+    c.usb.regs[0] = c.usb.regs[0] | SOF_PND
+    let host: u8 = c.usb.host
+    if host == HOST_DETACHED {
+        c.usb.host = HOST_ATTACHED
+        c.usb.host_at = c.usb.frames + 100u64
+        return
+    }
+    if host == HOST_ATTACHED {
+        if c.usb.frames >= c.usb.host_at {
+            usb_bus_reset(mut c)
+            c.usb.addr = 0u8
+            c.usb.host = HOST_RESET
+            c.usb.host_at = c.usb.frames + 20u64
+        }
+        return
+    }
+    if host == HOST_RESET {
+        if c.usb.frames >= c.usb.host_at {
+            c.usb.host = HOST_ENUM
+            c.usb.enum_step = ENUM_DEV_DESC8
+            usb_host_start_step(mut c, ENUM_DEV_DESC8)
+        }
+        return
+    }
+    if host == HOST_ENUM {
+        let step: u8 = c.usb.enum_step
+        usb_enumerate(mut c, step)
+        return
+    }
+    if host == HOST_CONFIGURED {
+        usb_midi_frame(mut c)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot serialization (called from chip/state.blood).
+
+fn uwb(mut out: std.bytes.Bytes, b: bool) {
+    out.push_byte(if b { 1u8 } else { 0u8 })
+}
+
+fn uwvec(mut out: std.bytes.Bytes, v: [u8]) {
+    out.push_u32_le(v.len().to_u32())
+    out.push_bytes(v)
+}
+
+@overflow(wrap)
+pub fn usb_append_state(u: Usb, mut out: std.bytes.Bytes) {
+    uwb(mut out, u.cable)
+    out.push_u64_le(u.sie_cycles)
+    for i in 0..16u64 {
+        out.push_u32_le(u.regs[i])
+    }
+    out.push_u32_le(u.con1)
+    out.push_u64_le(u.sie_done_at)
+    out.push_byte(u.sie_data)
+    out.push_byte(u.faddr)
+    out.push_byte(u.power)
+    out.push_u16_le(u.intrtx)
+    out.push_u16_le(u.intrrx)
+    out.push_byte(u.intrusb)
+    out.push_u16_le(u.intrtxe)
+    out.push_u16_le(u.intrrxe)
+    out.push_byte(u.intrusbe)
+    out.push_u16_le(u.frame)
+    out.push_byte(u.index)
+    out.push_u32_le(u.ep.len().to_u32())
+    for i in 0..u.ep.len() {
+        let e: UsbEp = u.ep[i]
+        out.push_byte(e.txmaxp)
+        out.push_byte(e.rxmaxp)
+        out.push_byte(e.txcsr2)
+        out.push_byte(e.rxcsr2)
+        uwb(mut out, e.tx_rdy)
+        uwb(mut out, e.rx_rdy)
+        out.push_u16_le(e.rx_count)
+        uwb(mut out, e.data_end)
+        uwb(mut out, e.stall)
+        uwb(mut out, e.sent_stall)
+        uwb(mut out, e.setup_end)
+        uwb(mut out, e.underrun)
+    }
+    out.push_byte(u.host)
+    out.push_u64_le(u.host_at)
+    out.push_byte(u.enum_step)
+    out.push_u64_le(u.frames)
+    out.push_byte(u.addr)
+    uwb(mut out, u.ctl_active)
+    for i in 0..8u64 {
+        out.push_byte(u.ctl_setup[i])
+    }
+    out.push_byte(u.ctl_stage)
+    uwvec(mut out, u.ctl_got.view_of())
+    out.push_u32_le(u.ctl_want)
+    uwvec(mut out, u.ctl_out.view_of())
+    out.push_u32_le(u.ctl_naks)
+    uwvec(mut out, u.dev_desc.view_of())
+    uwvec(mut out, u.conf.view_of())
+    out.push_u16_le(u.lang)
+    uwvec(mut out, u.product.view_of())
+    out.push_byte(u.midi_in_ep)
+    out.push_byte(u.midi_out_ep)
+    uwvec(mut out, u.out_q.view_of())
+    uwvec(mut out, u.in_q.view_of())
+    uwvec(mut out, u.rx_sysex.view_of())
+    out.push_u16_le(u.configured_vid)
+    out.push_u16_le(u.configured_pid)
+    out.push_byte(u.last_error)
+    out.push_u64_le(u.out_packets)
+    out.push_u64_le(u.in_packets)
+    out.push_u64_le(u.detached_count)
+    out.push_u64_le(u.failed_count)
+    out.push_u64_le(u.sie_accesses)
+}
+
+@overflow(wrap)
+pub fn usb_decode_state(mut r: StateReader) -> Usb fails { StateError } {
+    let cable: bool = r.bool("usb.cable")?
+    let sie_cycles: u64 = r.u64()?
+    let regs: [u32; 16] = [0u32; 16]
+    for i in 0..16u64 {
+        regs[i] = r.u32()?
+    }
+    let con1: u32 = r.u32()?
+    let sie_done_at: u64 = r.u64()?
+    let sie_data: u8 = r.u8()?
+    let faddr: u8 = r.u8()?
+    let power: u8 = r.u8()?
+    let intrtx: u16 = r.u16()?
+    let intrrx: u16 = r.u16()?
+    let intrusb: u8 = r.u8()?
+    let intrtxe: u16 = r.u16()?
+    let intrrxe: u16 = r.u16()?
+    let intrusbe: u8 = r.u8()?
+    let frame: u16 = r.u16()?
+    let index: u8 = r.u8()?
+    let nep: u64 = r.len_u32(32u64)?
+    if nep != USB_NEP {
+        fail StateError.BadLen { field: "usb.ep", value: nep, expected: USB_NEP }
+    }
+    let eps = Vec.with_capacity<UsbEp>(nep)
+    for i in 0..nep {
+        let _ = i
+        let txmaxp: u8 = r.u8()?
+        let rxmaxp: u8 = r.u8()?
+        let txcsr2: u8 = r.u8()?
+        let rxcsr2: u8 = r.u8()?
+        let tx_rdy: bool = r.bool("usb.ep.tx_rdy")?
+        let rx_rdy: bool = r.bool("usb.ep.rx_rdy")?
+        let rx_count: u16 = r.u16()?
+        let data_end: bool = r.bool("usb.ep.data_end")?
+        let stall: bool = r.bool("usb.ep.stall")?
+        let sent_stall: bool = r.bool("usb.ep.sent_stall")?
+        let setup_end: bool = r.bool("usb.ep.setup_end")?
+        let underrun: bool = r.bool("usb.ep.underrun")?
+        eps.push(UsbEp {
+            txmaxp: txmaxp,
+            rxmaxp: rxmaxp,
+            txcsr2: txcsr2,
+            rxcsr2: rxcsr2,
+            tx_rdy: tx_rdy,
+            rx_rdy: rx_rdy,
+            rx_count: rx_count,
+            data_end: data_end,
+            stall: stall,
+            sent_stall: sent_stall,
+            setup_end: setup_end,
+            underrun: underrun,
+        })
+    }
+    let host: u8 = r.u8()?
+    let host_at: u64 = r.u64()?
+    let enum_step: u8 = r.u8()?
+    let frames: u64 = r.u64()?
+    let addr: u8 = r.u8()?
+    let ctl_active: bool = r.bool("usb.ctl_active")?
+    let ctl_setup: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        ctl_setup[i] = r.u8()?
+    }
+    let ctl_stage: u8 = r.u8()?
+    let ctl_got: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let ctl_want: u32 = r.u32()?
+    let ctl_out: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let ctl_naks: u32 = r.u32()?
+    let dev_desc: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let conf: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let lang: u16 = r.u16()?
+    let product: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let midi_in_ep: u8 = r.u8()?
+    let midi_out_ep: u8 = r.u8()?
+    let out_q: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let in_q: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let rx_sysex: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let configured_vid: u16 = r.u16()?
+    let configured_pid: u16 = r.u16()?
+    let last_error: u8 = r.u8()?
+    let out_packets: u64 = r.u64()?
+    let in_packets: u64 = r.u64()?
+    let detached_count: u64 = r.u64()?
+    let failed_count: u64 = r.u64()?
+    let sie_accesses: u64 = r.u64()?
+    Usb {
+        cable: cable,
+        sie_cycles: sie_cycles,
+        regs: regs,
+        con1: con1,
+        sie_done_at: sie_done_at,
+        sie_data: sie_data,
+        faddr: faddr,
+        power: power,
+        intrtx: intrtx,
+        intrrx: intrrx,
+        intrusb: intrusb,
+        intrtxe: intrtxe,
+        intrrxe: intrrxe,
+        intrusbe: intrusbe,
+        frame: frame,
+        index: index,
+        ep: eps,
+        host: host,
+        host_at: host_at,
+        enum_step: enum_step,
+        frames: frames,
+        addr: addr,
+        ctl_active: ctl_active,
+        ctl_setup: ctl_setup,
+        ctl_stage: ctl_stage,
+        ctl_got: ctl_got,
+        ctl_want: ctl_want,
+        ctl_out: ctl_out,
+        ctl_naks: ctl_naks,
+        dev_desc: dev_desc,
+        conf: conf,
+        lang: lang,
+        product: product,
+        midi_in_ep: midi_in_ep,
+        midi_out_ep: midi_out_ep,
+        out_q: out_q,
+        in_q: in_q,
+        rx_sysex: rx_sysex,
+        configured_vid: configured_vid,
+        configured_pid: configured_pid,
+        last_error: last_error,
+        out_packets: out_packets,
+        in_packets: in_packets,
+        detached_count: detached_count,
+        failed_count: failed_count,
+        sie_accesses: sie_accesses,
+    }
+}

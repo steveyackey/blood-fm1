@@ -1,10 +1,12 @@
 namespace emulator
 
-// Machine: the FM-1 integration layer. It combines one pi32v2 CPU core, the
+// Machine: the FM-1 integration layer. It combines both pi32v2 CPU cores (core 0
+// and core 1, which runs after each core 0 slice of 1,024 instructions), the
 // AC791N chip model and the FM-1 board model, runs deterministic cycles
 // (compat profile: one CPU instruction = one 240 MHz cycle), delivers
-// interrupts from the chip vector table, applies scheduled input events and
-// carries the canonical snapshot/hash (v2, including chip and board state).
+// per-core interrupts from the chip vector tables, applies scheduled input
+// events, emulates the cores' hardware lock and USB/MIDI hooks, and carries
+// the canonical snapshot/hash (v2, including chip, USB, core 1 and board state).
 //
 // No host I/O happens here: the value is plain data, so copying it is a
 // snapshot and encoding it is the state hash.
@@ -19,13 +21,20 @@ namespace emulator
 //   23..26  halt_pc u32
 //   then    cpu.append_core (cpu-spec §6 v1 core section)
 //   then    chip.Chip.append_state: every Chip field (RAM, XIP, flash,
-//           timers, IRQ controller, PIO queues, audio/MIDI/ADC/SPI, P33)
+//           timers, IRQ controller, PIO queues, audio/MIDI/ADC/SPI, P33,
+//           USB controller/host and its frame timer)
 //   then    board.Board.append_state: screen fb/parser, keys, LEDs, audio
 //           ring/marks, inputs
 //   then    input events: u32 count, each {cycle u64, kind u8, arg u32,
 //           arg2 u32, applied u8, seq u64}
 //   then    next_event_seq u64, irq_count u64, last_irq i32,
 //           has_boot u8, boot_chip_id u32, boot_head vec (u32 len + bytes)
+//   then    core 1 canonical core section (cpu.append_core), then:
+//           lock_owner u8 (0 none, 1 core0, 2 core1),
+//           core1_active u8, core1_idle u8, core1_faulted u8,
+//           core1_fault_pc u32, core1_fault_kind u8,
+//           slice_used u32, slice_start_cycle u64,
+//           irq_count1 u64, last_irq1 i32
 //   Derived state (DecodeCache, watchpoints, hit flag) is not stored.
 // Choice: all sessions and .fwsc runs use Machine/snapshot v2; the flat
 // `fm1 run --raw` path keeps the step-2 v1 RamBus path and hash.
@@ -35,6 +44,18 @@ pub const MACHINE_ENTRY_R0: u32 = 0x01C7FE08u32;
 pub const MACHINE_BOOT_TRIM: u32 = 0xF80Au32;
 pub const MACHINE_CPU_MHZ: u64 = 240000000u64;
 pub const MACHINE_CYCLES_PER_MS: u64 = 240000u64;
+/// Core 0 runs in slices of this many instructions before core 1 gets a turn.
+pub const MACHINE_CORE_SLICE: u32 = 1024u32;
+/// Core 1 boot fallback entry and stack pointers (fm1-emu released_cpu1).
+pub const MACHINE_CORE1_ENTRY_WORD: u32 = 0x01C7FFF8u32;
+pub const MACHINE_CORE1_FALLBACK_ENTRY: u32 = 0x01C022B6u32;
+pub const MACHINE_CORE1_STACK_SP: u32 = 0x01C16EB4u32;
+pub const MACHINE_CORE1_STACK_USP: u32 = 0x01C15EB4u32;
+
+// Lock owners stored in Machine.lock_owner / snapshot.
+pub const LOCK_NONE: u8 = 0u8;
+pub const LOCK_CORE0: u8 = 1u8;
+pub const LOCK_CORE1: u8 = 2u8;
 
 // Input event kinds (values stored in the snapshot; append new ones at the end).
 pub const INPUT_KEY_DOWN: u8 = 0u8;
@@ -259,6 +280,8 @@ impl cpu.Bus for MachineBus {
 
 pub struct Machine {
     pub cpu: cpu.Cpu
+    /// Second core; booted only when the firmware releases it (held at reset).
+    pub cpu1: cpu.Cpu
     pub bus: MachineBus
     /// Boot entry pc (also used when a watchdog/soft reset restarts core 0).
     pub entry: u32
@@ -266,18 +289,34 @@ pub struct Machine {
     pub events: Vec<InputEvent>
     pub next_event_seq: u64
     pub irq_count: u64
-    /// Last interrupt number delivered, or -1.
+    /// Last interrupt number delivered to core 0, or -1.
     pub last_irq: i32
     /// Saved boot object for resets (header bytes are empty for raw images).
     pub boot_head: Vec<u8>
     pub boot_chip_id: u32
     pub has_boot: bool
+    /// Shared hardware lock owner (LOCK_NONE / LOCK_CORE0 / LOCK_CORE1).
+    pub lock_owner: u8
+    /// Core 1 has been released and booted (and not re-held by reset).
+    pub core1_active: bool
+    /// Core 1 executed `idle`: runs again only when its bank has an IRQ.
+    pub core1_idle: bool
+    pub core1_faulted: bool
+    pub core1_fault_pc: u32
+    pub core1_fault_kind: u8
+    /// Core 0 slice scheduler: instructions used in the current slice.
+    pub slice_used: u32
+    pub slice_start_cycle: u64
+    /// Core 1 interrupt delivery counters.
+    pub irq_count1: u64
+    pub last_irq1: i32
 }
 
-pub fn Machine.new(move cpu: cpu.Cpu, move chip: chip.Chip, move board: board.Board) -> Machine {
-    let entry_pc: u32 = cpu.pc
+pub fn Machine.new(move core0: cpu.Cpu, move chip: chip.Chip, move board: board.Board) -> Machine {
+    let entry_pc: u32 = core0.pc
     Machine {
-        cpu: cpu,
+        cpu: core0,
+        cpu1: cpu.Cpu.new(1u8),
         bus: MachineBus.new(move chip, move board),
         entry: entry_pc,
         events: Vec.new<InputEvent>(),
@@ -287,6 +326,16 @@ pub fn Machine.new(move cpu: cpu.Cpu, move chip: chip.Chip, move board: board.Bo
         boot_head: Vec.new<u8>(),
         boot_chip_id: 0u32,
         has_boot: false,
+        lock_owner: LOCK_NONE,
+        core1_active: false,
+        core1_idle: false,
+        core1_faulted: false,
+        core1_fault_pc: 0u32,
+        core1_fault_kind: 0u8,
+        slice_used: 0u32,
+        slice_start_cycle: 0u64,
+        irq_count1: 0u64,
+        last_irq1: -1i32,
     }
 }
 
@@ -470,6 +519,10 @@ pub fn Machine.midi_now(mut m: Machine, byte: u8) -> bool {
     ok
 }
 
+// USB / USB-MIDI hooks live on Chip (`usb_attach`, `usb_detach`,
+// `usb_midi_send`, `usb_midi_recv`, ...); Machine exposes them through
+// `m.bus.chip` and the `midi_now` UART hook above.
+
 // ---------------------------------------------------------------------------
 // Reset and IRQ delivery.
 
@@ -482,6 +535,17 @@ fn service_chip_reset(mut m: Machine) {
             m.cpu = fresh
             m.cpu.emu_con = m.bus.chip.emu_con_reg
             m.cpu.emu_msg = m.bus.chip.emu_msg
+            // A chip reset holds core 1 again and drops its state and the lock.
+            m.cpu1 = cpu.Cpu.new(1u8)
+            m.core1_active = false
+            m.core1_idle = false
+            m.core1_faulted = false
+            m.core1_fault_pc = 0u32
+            m.core1_fault_kind = 0u8
+            m.lock_owner = LOCK_NONE
+            m.slice_used = 0u32
+            m.slice_start_cycle = m.bus.chip.cycles
+            m.last_irq1 = -1i32
             m.bus.hit = empty_watch_hit()
             write_boot_params(mut m)
             m.bus.sync()
@@ -507,7 +571,8 @@ fn mirror_after_step(mut m: Machine, prev_cpu_msg: u32) {
 fn irq_source_maybe_pending(m: Machine) -> bool {
     let c: chip.Chip = m.bus.chip
     if c.exc_pending || c.t5_pending || c.tick_pending || c.spi1_pending
-        || c.adc_irq || c.spi2_pending || c.uart_irq || c.ilat != 0u32 {
+        || c.adc_irq || c.spi2_pending || c.uart_irq || c.ilat != 0u32
+        || c.usb_sof_irq() || c.usb_ctrl_irq() {
         return true
     }
     if (c.alnk_pend & 0xF0u32) != 0u32 && (c.alnk_con0 & 0x800u32) != 0u32 {
@@ -539,23 +604,398 @@ fn deliver_irq(mut m: Machine) {
     }
 }
 
-/// Execute one instruction (or take one pending interrupt first), advance one
-/// cycle on success and sync the board. Deterministic.
-pub fn Machine.step(mut m: Machine, mut cache: cpu.DecodeCache) -> cpu.StepResult {
+// ---------------------------------------------------------------------------
+// Second core: boot/release, lock interception and slice scheduler.
+
+const LOCK_WORD_LOCKCLR: u32 = 0x0040u32;
+const LOCK_WORD_LOCKSET: u32 = 0x0041u32;
+const CORE1_TESTSPIN_NEXT: u32 = 0xFFFDE840u32;
+
+const WAIT_NONE: u8 = 0u8;
+const WAIT_LOCK: u8 = 1u8;
+const WAIT_BYTE: u8 = 2u8;
+
+fn skipped_result(pc: u32, idle: bool) -> cpu.StepResult {
+    cpu.StepResult {
+        status: cpu.StepStatus.Ok,
+        pc: pc,
+        next_pc: pc,
+        form: 0xFFFFu16,
+        base: 0xFFFFu16,
+        length: 0u8,
+        pair: false,
+        pair_pending: false,
+        unimplemented: false,
+        taken: false,
+        raw: 0u64,
+        fault_kind: 0u8,
+        fault_addr: 0u32,
+        idle: idle,
+        exception: .None,
+    }
+}
+
+fn mirror_before_core1(mut m: Machine) {
+    m.cpu1.emu_con = m.bus.chip.emu_con_reg
+    m.cpu1.emu_msg = m.cpu1.emu_msg | m.bus.chip.emu_msg
+}
+
+fn mirror_after_core1(mut m: Machine, prev_cpu_msg: u32) {
+    m.cpu1.emu_con = m.bus.chip.emu_con_reg
+    let newbits: u32 = m.cpu1.emu_msg & (0xFFFFFFFFu32 ^ prev_cpu_msg)
+    if newbits != 0u32 {
+        m.bus.chip.emu_msg = m.bus.chip.emu_msg | newbits
+        m.bus.chip.emu_cause = m.bus.chip.emu_cause | newbits
+    }
+    m.cpu1.emu_msg = m.bus.chip.emu_msg
+}
+
+fn deliver_irq_core1(mut m: Machine) {
+    let irq_opt: Option<chip.Irq> = m.bus.chip.pending_irq_for(1u8)
+    if irq_opt is .Some(irq) {
+        if m.cpu1.irq_ready(irq.priority) {
+            let vec_addr: u32 = MACHINE_VEC_BASE.wrapping_add(irq.number.to_u32() * 4u32)
+            let handler: u32 = chip.Chip.peek32(m.bus.chip, vec_addr)
+            m.cpu1.enter_irq(handler, irq.priority)
+            m.irq_count1 = m.irq_count1 + 1u64
+            m.last_irq1 = irq.number.to_i32()
+        }
+    }
+}
+
+/// Is the firmware's byte lock (testset spin byte) still taken?
+fn byte_lock_held(c: chip.Chip, addr: u32) -> bool {
+    let off: u32 = addr.wrapping_sub(c.ram_base)
+    if off.to_u64() < c.ram.len() {
+        c.ram[off.to_u64()] != 0u8
+    } else {
+        true
+    }
+}
+
+/// Release bit: the latched 0x10008 bit 3 / C1_CON bit 3 write, or still set.
+pub fn Machine.core1_released(m: Machine) -> bool {
+    m.core1_active || m.bus.chip.cpu1_release
+        || (chip.Chip.sfr_get(m.bus.chip, 0x10008u32) & 8u32) != 0u32
+}
+
+/// Boot core 1 from the release latch (entry at 0x01C7FFF8 if it points at
+/// code, else the stock RAM job loop). Core 1 starts in supervisor mode.
+pub fn Machine.core1_start(mut m: Machine) -> bool {
+    if m.core1_active {
+        return true
+    }
+    if !m.core1_released() {
+        return false
+    }
+    m.bus.chip.cpu1_release = false
+    let entry_word: u32 = chip.Chip.peek32(m.bus.chip, MACHINE_CORE1_ENTRY_WORD)
+    let ram_base: u32 = m.bus.chip.ram_base
+    let ram_end: u32 = ram_base.wrapping_add(m.bus.chip.ram.len().to_u32())
+    let in_code: bool = (entry_word >= 0x02000000u32 && entry_word < 0x03000000u32)
+        || (entry_word >= ram_base && entry_word < ram_end)
+    let pc: u32 = if in_code { entry_word } else { MACHINE_CORE1_FALLBACK_ENTRY }
+    let boot: cpu.BootState = cpu.BootState {
+        pc: pc,
+        r0: 0u32,
+        r1: 0u32,
+        sp: MACHINE_CORE1_STACK_SP,
+        ssp: 0u32,
+        usp: MACHINE_CORE1_STACK_USP,
+        flags: 0u8,
+        psr_rest: 0u32,
+        icfg: 0u32,
+        reti: 0u32,
+        retx: 0u32,
+        rete: 0u32,
+        rets: 0u32,
+        user: false,
+    }
+    m.cpu1 = cpu.Cpu.boot(1u8, boot)
+    m.cpu1.emu_con = m.bus.chip.emu_con_reg
+    m.cpu1.emu_msg = m.bus.chip.emu_msg
+    m.core1_active = true
+    m.core1_idle = false
+    m.core1_faulted = false
+    m.core1_fault_pc = 0u32
+    m.core1_fault_kind = 0u8
+    m.slice_used = 0u32
+    m.slice_start_cycle = m.bus.chip.cycles
+    true
+}
+
+@derive(Copy)
+struct Core0Outcome {
+    pub sr: cpu.StepResult
+    pub lock_wait: bool
+    pub byte_wait: bool
+    pub byte_addr: u32
+}
+
+@derive(Copy)
+struct Core1Outcome {
+    pub sr: cpu.StepResult
+    pub lock_denied: bool
+    pub spin: bool
+    pub spin_addr: u32
+    pub faulted: bool
+}
+
+fn step_core0_once(mut m: Machine, mut cache: cpu.DecodeCache) -> Core0Outcome {
     m.apply_due_events()
     service_chip_reset(mut m)
+    let _started: bool = m.core1_start()
+    let pc0: u32 = m.cpu.pc
+    if m.core1_active && m.bus.chip.paused0 {
+        if !m.bus.chip.reset_pending {
+            m.bus.chip.tick(1u64)
+            m.bus.after_tick()
+        }
+        let sk: cpu.StepResult = skipped_result(pc0, true)
+        return Core0Outcome { sr: sk, lock_wait: false, byte_wait: false, byte_addr: 0u32 }
+    }
+    let word: u32 = chip.Chip.fetch32(m.bus.chip, pc0) & 0xFFFFu32
+    let is_lockset: bool = word == LOCK_WORD_LOCKSET
+    let is_lockclr: bool = word == LOCK_WORD_LOCKCLR
+    let is_testset: bool = (word & 0xFFF0u32) == 0x00B0u32 && (word & 0xFF00u32) == 0u32
     mirror_before_step(mut m)
     deliver_irq(mut m)
     let prev_msg: u32 = m.cpu.emu_msg
     let sr: cpu.StepResult = cpu.step(mut m.cpu, mut m.bus, mut cache)
     mirror_after_step(mut m, prev_msg)
+    let lock_wait: bool = false
+    let byte_wait: bool = false
+    let byte_addr: u32 = 0u32
     if sr.status == cpu.StepStatus.Ok {
+        if is_lockset {
+            if m.lock_owner == LOCK_NONE || m.lock_owner == LOCK_CORE0 {
+                m.lock_owner = LOCK_CORE0
+            } else {
+                m.cpu.pc = pc0
+                sr.next_pc = pc0
+                if m.lock_owner == LOCK_CORE1 {
+                    lock_wait = true
+                }
+            }
+        } else if is_lockclr {
+            if m.lock_owner == LOCK_CORE0 {
+                m.lock_owner = LOCK_NONE
+            }
+        }
+        if is_testset && (m.cpu.flags & 4u8) != 0u8
+            && chip.Chip.fetch32(m.bus.chip, m.cpu.pc) == CORE1_TESTSPIN_NEXT {
+            byte_wait = true
+            let reg_i: u64 = (word & 15u32).to_u64()
+            byte_addr = m.cpu.regs[reg_i]
+        }
         m.bus.chip.tick(1u64)
         m.bus.after_tick()
     }
     service_chip_reset(mut m)
-    sr
+    Core0Outcome { sr: sr, lock_wait: lock_wait, byte_wait: byte_wait, byte_addr: byte_addr }
 }
+
+fn step_core1_once(mut m: Machine, mut cache: cpu.DecodeCache) -> Core1Outcome {
+    let pc1: u32 = m.cpu1.pc
+    let word: u32 = chip.Chip.fetch32(m.bus.chip, pc1) & 0xFFFFu32
+    let is_lockset: bool = word == LOCK_WORD_LOCKSET
+    let is_lockclr: bool = word == LOCK_WORD_LOCKCLR
+    let is_testset: bool = (word & 0xFFF0u32) == 0x00B0u32 && (word & 0xFF00u32) == 0u32
+    mirror_before_core1(mut m)
+    let prev_msg: u32 = m.cpu1.emu_msg
+    let sr: cpu.StepResult = cpu.step(mut m.cpu1, mut m.bus, mut cache)
+    mirror_after_core1(mut m, prev_msg)
+    let lock_denied: bool = false
+    let spin: bool = false
+    let spin_addr: u32 = 0u32
+    let faulted: bool = false
+    if sr.status != cpu.StepStatus.Ok {
+        faulted = true
+        m.core1_faulted = true
+        m.core1_fault_pc = sr.pc
+        let kind: u8 = match sr.status {
+            .Gap => 1u8,
+            .UnknownInstruction => 2u8,
+            .Truncated => 3u8,
+            .Fault => 4u8,
+            .Ok => 0u8,
+        }
+        m.core1_fault_kind = kind
+    } else {
+        if is_lockset {
+            if m.lock_owner == LOCK_NONE || m.lock_owner == LOCK_CORE1 {
+                m.lock_owner = LOCK_CORE1
+            } else {
+                m.cpu1.pc = pc1
+                sr.next_pc = pc1
+                lock_denied = true
+            }
+        } else if is_lockclr {
+            if m.lock_owner == LOCK_CORE1 {
+                m.lock_owner = LOCK_NONE
+            }
+        }
+        if is_testset && (m.cpu1.flags & 4u8) != 0u8
+            && chip.Chip.fetch32(m.bus.chip, m.cpu1.pc) == CORE1_TESTSPIN_NEXT {
+            spin = true
+            let reg_i: u64 = (word & 15u32).to_u64()
+            spin_addr = m.cpu1.regs[reg_i]
+        }
+    }
+    Core1Outcome {
+        sr: sr,
+        lock_denied: lock_denied,
+        spin: spin,
+        spin_addr: spin_addr,
+        faulted: faulted,
+    }
+}
+
+fn run_core1_slice_internal(
+    mut m: Machine,
+    mut cache1: cpu.DecodeCache,
+    budget_in: u64,
+    wait_kind: u8,
+    wait_addr: u32,
+) -> u64 {
+    if !m.core1_active || m.core1_faulted || m.bus.chip.paused1 || m.bus.chip.reset_pending {
+        return 0u64
+    }
+    if m.core1_idle {
+        match m.bus.chip.pending_irq_for(1u8) {
+            .Some(_) => { m.core1_idle = false }
+            .None => { return 0u64 }
+        }
+    }
+    let budget: u64 = budget_in
+    if budget == 0u64 {
+        return 0u64
+    }
+    if budget > (1u64 << 20u64) {
+        budget = 1u64 << 20u64
+    }
+    let ran: u64 = 0u64
+    while ran < budget {
+        if m.bus.chip.reset_pending || m.bus.chip.paused1 || m.core1_faulted {
+            break
+        }
+        deliver_irq_core1(mut m)
+        let o: Core1Outcome = step_core1_once(mut m, mut cache1)
+        ran += 1u64
+        if o.faulted {
+            break
+        }
+        if o.sr.idle {
+            m.core1_idle = true
+            break
+        }
+        if o.lock_denied || o.spin {
+            break
+        }
+        if wait_kind == WAIT_LOCK && m.lock_owner != LOCK_CORE1 {
+            break
+        }
+        if wait_kind == WAIT_BYTE && !byte_lock_held(m.bus.chip, wait_addr) {
+            break
+        }
+    }
+    ran
+}
+
+/// Public: run core 1 for up to `budget` instructions (no schedule side effects
+/// outside core 1; time does not advance, as core 1 has no clock of its own).
+pub fn Machine.run_core1_slice(mut m: Machine, mut cache1: cpu.DecodeCache, budget: u64) -> u64 {
+    run_core1_slice_internal(mut m, mut cache1, budget, WAIT_NONE, 0u32)
+}
+
+/// Public: execute one core 1 instruction (delivering a pending core 1 IRQ
+/// first, honoring the shared lock and idle wake-up).
+pub fn Machine.step_core1(mut m: Machine, mut cache1: cpu.DecodeCache) -> cpu.StepResult {
+    let _started: bool = m.core1_start()
+    if !m.core1_active || m.core1_faulted || m.bus.chip.paused1 {
+        return skipped_result(m.cpu1.pc, true)
+    }
+    if m.core1_idle {
+        match m.bus.chip.pending_irq_for(1u8) {
+            .Some(_) => { m.core1_idle = false }
+            .None => { return skipped_result(m.cpu1.pc, true) }
+        }
+    }
+    deliver_irq_core1(mut m)
+    let o: Core1Outcome = step_core1_once(mut m, mut cache1)
+    if o.sr.idle {
+        m.core1_idle = true
+    }
+    o.sr
+}
+
+pub fn Machine.core1_insn_count(m: Machine) -> u64 {
+    m.cpu1.insn_count
+}
+
+fn after_core0_step(mut m: Machine, mut cache1: cpu.DecodeCache, o: Core0Outcome) {
+    let _started: bool = m.core1_start()
+    if m.core1_active {
+        m.slice_used = m.slice_used + 1u32
+        let wait_ready: bool = !m.core1_faulted && !m.bus.chip.paused1 && !m.bus.chip.reset_pending
+        if o.lock_wait && m.lock_owner == LOCK_CORE1 && wait_ready {
+            let rem: u32 = if m.slice_used < MACHINE_CORE_SLICE {
+                MACHINE_CORE_SLICE - m.slice_used
+            } else {
+                MACHINE_CORE_SLICE
+            }
+            let spun: u64 = run_core1_slice_internal(mut m, mut cache1, rem.to_u64(), WAIT_LOCK, 0u32)
+            if spun > 0u64 {
+                m.bus.chip.tick(spun)
+                m.bus.after_tick()
+                let add: u32 = if spun > MACHINE_CORE_SLICE.to_u64() {
+                    MACHINE_CORE_SLICE
+                } else {
+                    spun.to_u32()
+                }
+                m.slice_used = m.slice_used + add
+            }
+        } else if o.byte_wait && wait_ready {
+            let rem: u32 = if m.slice_used < MACHINE_CORE_SLICE {
+                MACHINE_CORE_SLICE - m.slice_used
+            } else {
+                MACHINE_CORE_SLICE
+            }
+            let spun: u64 = run_core1_slice_internal(mut m, mut cache1, rem.to_u64(), WAIT_BYTE, o.byte_addr)
+            if spun > 0u64 {
+                m.bus.chip.tick(spun)
+                m.bus.after_tick()
+                let add: u32 = if spun > MACHINE_CORE_SLICE.to_u64() {
+                    MACHINE_CORE_SLICE
+                } else {
+                    spun.to_u32()
+                }
+                m.slice_used = m.slice_used + add
+            }
+        }
+        service_chip_reset(mut m)
+        if m.core1_active && m.slice_used >= MACHINE_CORE_SLICE {
+            let dt: u64 = m.bus.chip.cycles.wrapping_sub(m.slice_start_cycle)
+            let budget: u64 = if dt == 0u64 { MACHINE_CORE_SLICE.to_u64() } else { dt }
+            let _ran: u64 = m.run_core1_slice(mut cache1, budget)
+            m.slice_used = 0u32
+            m.slice_start_cycle = m.bus.chip.cycles
+        }
+    }
+}
+
+/// Execute one core 0 instruction (or take one pending interrupt first),
+/// advance one cycle on success and sync the board. When core 1 is released,
+/// core 0 runs in slices of 1,024 instructions and core 1 then runs a slice
+/// with the cycles core 0 took; a lock held by core 1 switches at once.
+/// Deterministic.
+pub fn Machine.step(mut m: Machine, mut cache: cpu.DecodeCache) -> cpu.StepResult {
+    let o: Core0Outcome = step_core0_once(mut m, mut cache)
+    after_core0_step(mut m, mut cache, o)
+    o.sr
+}
+
+
 
 // ---------------------------------------------------------------------------
 // Queries.
@@ -704,6 +1144,18 @@ pub fn append_machine_state(st: MachineState, mut out: std.bytes.Bytes) {
     out.push_u32_le(m.boot_chip_id)
     out.push_u32_le(m.boot_head.len().to_u32())
     out.push_bytes(m.boot_head.view_of())
+    // Core 1 and the dual-core scheduler (appended to snapshot v2).
+    cpu.append_core(m.cpu1, mut out)
+    out.push_byte(m.lock_owner)
+    out.push_byte(if m.core1_active { 1u8 } else { 0u8 })
+    out.push_byte(if m.core1_idle { 1u8 } else { 0u8 })
+    out.push_byte(if m.core1_faulted { 1u8 } else { 0u8 })
+    out.push_u32_le(m.core1_fault_pc)
+    out.push_byte(m.core1_fault_kind)
+    out.push_u32_le(m.slice_used)
+    out.push_u64_le(m.slice_start_cycle)
+    out.push_u64_le(m.irq_count1)
+    out.push_u32_le(m.last_irq1.to_u32())
 }
 
 pub fn machine_state_bytes(st: MachineState) -> Vec<u8> {
@@ -826,6 +1278,33 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     }
     let boot_chip_id: u32 = m_u32(mut r)?
     let boot_head: Vec<u8> = m_vec_u8(mut r, 1024u64)?
+    r.section = "core1"
+    let core1_dec: cpu.CoreDecoded = try { cpu.decode_core(bytes, r.at)? } catch { e => {
+        fail MachineDecodeError.BadCore { reason: "core 1: ${e.message()}" }
+    } }
+    r.at = core1_dec.next
+    let lock_owner: u8 = m_u8(mut r)?
+    if lock_owner > 2u8 {
+        fail MachineDecodeError.Section { reason: "lock_owner byte $lock_owner is not 0, 1 or 2" }
+    }
+    let core1_active_b: u8 = m_u8(mut r)?
+    if core1_active_b > 1u8 {
+        fail MachineDecodeError.Section { reason: "core1_active flag is not 0 or 1" }
+    }
+    let core1_idle_b: u8 = m_u8(mut r)?
+    if core1_idle_b > 1u8 {
+        fail MachineDecodeError.Section { reason: "core1_idle flag is not 0 or 1" }
+    }
+    let core1_faulted_b: u8 = m_u8(mut r)?
+    if core1_faulted_b > 1u8 {
+        fail MachineDecodeError.Section { reason: "core1_faulted flag is not 0 or 1" }
+    }
+    let core1_fault_pc: u32 = m_u32(mut r)?
+    let core1_fault_kind: u8 = m_u8(mut r)?
+    let slice_used: u32 = m_u32(mut r)?
+    let slice_start_cycle: u64 = m_u64(mut r)?
+    let irq_count1: u64 = m_u64(mut r)?
+    let last_irq1: i32 = m_i32(mut r)?
     if r.at != len {
         fail MachineDecodeError.Trailing { extra: len - r.at, at: r.at }
     }
@@ -835,6 +1314,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     let bus: MachineBus = MachineBus.new(cm, bd)
     let m: Machine = Machine {
         cpu: core_dec.cpu,
+        cpu1: core1_dec.cpu,
         bus: bus,
         entry: entry,
         events: events,
@@ -844,6 +1324,16 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
         boot_head: boot_head,
         boot_chip_id: boot_chip_id,
         has_boot: has_boot_b == 1u8,
+        lock_owner: lock_owner,
+        core1_active: core1_active_b == 1u8,
+        core1_idle: core1_idle_b == 1u8,
+        core1_faulted: core1_faulted_b == 1u8,
+        core1_fault_pc: core1_fault_pc,
+        core1_fault_kind: core1_fault_kind,
+        slice_used: slice_used,
+        slice_start_cycle: slice_start_cycle,
+        irq_count1: irq_count1,
+        last_irq1: last_irq1,
     }
     MachineState {
         machine: m,

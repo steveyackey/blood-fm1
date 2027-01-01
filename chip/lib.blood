@@ -281,6 +281,11 @@ pub struct Chip {
     // CRC-16 unit and random generator
     pub crc: u16
     pub rand: u64
+
+    // USB device controller and host (0x11800..0x1183f)
+    pub usb: Usb
+    pub usb_next: u64
+    pub usb_period: u64
 }
 
 pub fn Chip.new() -> Chip {
@@ -463,6 +468,9 @@ pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
         uart_dropped: 0u64,
         crc: 0u16,
         rand: DEFAULT_RAND_SEED,
+        usb: Usb.new(),
+        usb_next: NEVER,
+        usb_period: 0u64,
     }
 }
 
@@ -472,6 +480,10 @@ pub fn Chip.set_hz(mut c: Chip, hz: u64) {
         // adc delay follows hz if it was left at the default 40 us
         if c.adc_delay == 0u64 {
             c.adc_delay = max_u64(hz / 25000u64, 1u64)
+        }
+        if c.usb.cable {
+            c.usb.sie_cycles = max_u64(hz / 1_000_000u64, 1u64)
+            c.usb_period = max_u64(hz / 1000u64, 1u64)
         }
     }
 }

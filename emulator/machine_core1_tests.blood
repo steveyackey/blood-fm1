@@ -1,0 +1,178 @@
+namespace emulator
+
+// Step-6 integration tests: core 1 release/boot, slice scheduling, per-core
+// IRQs, the shared hardware lock, and snapshot round trip with core 1 + USB.
+
+priv fn mc_raw(b: [u8], entry: u32) -> Machine fails { RawError } {
+    Machine.from_raw(b, entry)?
+}
+
+test "machine core1 held then released boots supervisor and runs slices" {
+    let m: Machine = mc_raw(b"\x00\x00", 0x01C30000u32)?
+    m.bus.chip.put32(MACHINE_CORE1_ENTRY_WORD, 0x01C20000u32)
+    // Held until released: core 1 does not run before the release bit.
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let _s0: cpu.StepResult = m.step(mut cache)
+    assert !m.core1_active
+    assert m.cpu1.insn_count == 0u64
+
+    // C1_CON bit 3 release (the M-VAVE FM1 Open SDK path).
+    m.bus.chip.write32(0x1EEE004u32, 8u32)
+    assert m.core1_released()
+    let _s1: cpu.StepResult = m.step(mut cache)
+    assert m.core1_active
+    assert m.cpu1.core_id == 1u8
+    assert !m.cpu1.user // core 1 starts in supervisor mode
+    assert m.cpu1.pc == 0x01C20000u32
+    assert m.cpu1.sp == MACHINE_CORE1_STACK_SP
+    assert m.cpu1.usp == MACHINE_CORE1_STACK_USP
+    assert m.cpu1.insn_count == 0u64 // core 1 waits for the slice boundary
+
+    // 1024 core 0 instructions: after the slice, core 1 runs 1024 cycles' worth.
+    let i: u64 = 1u64
+    while i < 1024u64 {
+        let _sr: cpu.StepResult = m.step(mut cache)
+        i += 1u64
+    }
+    assert m.cpu.insn_count == 1025u64
+    assert m.cpu1.insn_count == 1024u64
+    assert m.cpu1.pc == 0x01C20000u32 + 2048u32
+    assert m.cycle() == 1025u64
+    assert m.slice_used == 0u32
+    assert m.slice_start_cycle == 1025u64
+
+    // 0x10008 bit 3 release on a fresh machine.
+    let m2: Machine = mc_raw(b"\x00\x00", 0x01C30000u32)?
+    m2.bus.chip.put32(MACHINE_CORE1_ENTRY_WORD, 0x01C20000u32)
+    m2.bus.chip.write32(0x10008u32, 8u32)
+    let c2: cpu.DecodeCache = cpu.DecodeCache.new()
+    let _s2: cpu.StepResult = m2.step(mut c2)
+    assert m2.core1_active
+    assert m2.cpu1.pc == 0x01C20000u32
+}
+
+test "machine core1 takes its own bank interrupt" {
+    let m: Machine = mc_raw(b"\x00\x00", 0x01C30000u32)?
+    m.bus.chip.put32(MACHINE_CORE1_ENTRY_WORD, 0x01C20000u32)
+    m.bus.chip.put32(MACHINE_VEC_BASE + 63u32 * 4u32, 0x01C08000u32)
+    m.bus.chip.put_bytes(0x01C08000u32, b"\x00\x00")
+    m.bus.chip.write32(0x10008u32, 8u32)
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let _s: cpu.StepResult = m.step(mut cache)
+    assert m.core1_active
+
+    // Core 1 bank enables IRQ 63 (timer 5), core 1 has interrupts unmasked.
+    m.bus.chip.set_irq_config(1u8, 63u8, 3u8, true)
+    m.cpu1.set_icfg(0x02050700u32)
+    m.bus.chip.write32(0x10908u32, 1u32)
+    m.bus.chip.write32(0x10900u32, 0x4001u32)
+    let i: u64 = 1u64
+    while i < 1024u64 {
+        let _sr: cpu.StepResult = m.step(mut cache)
+        i += 1u64
+    }
+    assert m.irq_count1 == 1u64
+    assert m.last_irq1 == 63i32
+    assert m.cpu1.irq_levels.len() == 1u64
+    assert m.cpu1.irq_levels[0] == 3u8
+    assert m.cpu1.sreg_store[cpu.SREG_RETI] == 0x01C20000u32
+    // The handler ran from the shared vector table.
+    assert m.cpu1.pc == 0x01C08000u32 + 2048u32
+    // Core 0's bank was not enabled, so it took no interrupt.
+    assert m.irq_count == 0u64
+}
+
+test "machine core0 lock wait hands over to core1 at once" {
+    let m: Machine = mc_raw(b"\x41\x00\x40\x00\x00\x00\x00\x00", 0x01C30000u32)?
+    // Core 1: lockset, 8 nops, lockclr, lockset, ...
+    m.bus.chip.put_bytes(0x01C20000u32, b"\x41\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x40\x00\x41\x00")
+    m.bus.chip.put32(MACHINE_CORE1_ENTRY_WORD, 0x01C20000u32)
+    m.bus.chip.write32(0x10008u32, 8u32)
+    let cache0: cpu.DecodeCache = cpu.DecodeCache.new()
+    let cache1: cpu.DecodeCache = cpu.DecodeCache.new()
+    assert m.core1_start()
+    assert m.core1_active
+    // Core 1 takes the shared hardware lock.
+    let ran: u64 = m.run_core1_slice(mut cache1, 1u64)
+    assert ran == 1u64
+    assert m.lock_owner == LOCK_CORE1
+    assert m.cpu1.pc == 0x01C20002u32
+    assert m.cpu1.insn_count == 1u64
+
+    // Core 0's lockset is denied: core 1 runs until it executes lockclr.
+    let sr: cpu.StepResult = m.step(mut cache0)
+    assert sr.status == cpu.StepStatus.Ok
+    assert m.lock_owner == LOCK_NONE
+    assert m.cpu.pc == 0x01C30000u32 // core 0 retries lockset
+    assert m.cpu1.pc == 0x01C20014u32
+    assert m.cpu1.insn_count == 10u64 // 1 lockset + 8 nops + 1 lockclr
+    assert m.cycle() == 10u64 // 1 attempted + 9 core-1 cycles
+
+    // Core 0's next attempt succeeds.
+    let _s2: cpu.StepResult = m.step(mut cache0)
+    assert m.lock_owner == LOCK_CORE0
+    assert m.cpu.pc == 0x01C30002u32
+    // Core 1 now hits the lock held by core 0 and stops its slice.
+    let ran1: u64 = m.run_core1_slice(mut cache1, 5u64)
+    assert ran1 == 1u64
+    assert m.lock_owner == LOCK_CORE0
+    assert m.cpu1.pc == 0x01C20014u32
+    assert m.cpu1.insn_count == 11u64
+    // Core 0 releases; core 1 can take it again.
+    let _s3: cpu.StepResult = m.step(mut cache0)
+    assert m.lock_owner == LOCK_NONE
+    assert m.cpu.pc == 0x01C30004u32
+    let ran2: u64 = m.run_core1_slice(mut cache1, 1u64)
+    assert ran2 == 1u64
+    assert m.lock_owner == LOCK_CORE1
+}
+
+test "machine snapshot round trips core1 scheduler and usb state" {
+    let m: Machine = mc_raw(b"\x00\x00", 0x01C30000u32)?
+    m.bus.chip.put32(MACHINE_CORE1_ENTRY_WORD, 0x01C20000u32)
+    m.bus.chip.write32(0x10008u32, 8u32)
+    m.bus.chip.usb_attach()
+    m.bus.chip.usb_midi_send(b"\x90\x3C\x64")
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let _sr: cpu.StepResult = m.step(mut cache)
+        i += 1u64
+    }
+    assert m.core1_active
+    assert m.cpu1.insn_count == 1024u64
+    assert m.bus.chip.usb_midi_pending() == 1u64
+    assert m.bus.chip.usb_attached()
+    let pc0: u32 = m.cpu.pc
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: 0u8,
+        halt_code: 0u8,
+        halt_pc: pc0,
+    }
+    let bytes: Vec<u8> = encode_machine_state(st)
+    let dec: MachineState = decode_machine_state(bytes.view_of())?
+    assert dec.machine.core1_active
+    assert !dec.machine.cpu1.user
+    assert dec.machine.cpu1.core_id == 1u8
+    assert dec.machine.cpu1.insn_count == 1024u64
+    assert dec.machine.cpu1.pc == 0x01C20000u32 + 2048u32
+    assert dec.machine.cpu1.sp == MACHINE_CORE1_STACK_SP
+    assert dec.machine.lock_owner == LOCK_NONE
+    assert dec.machine.slice_used == 0u32
+    assert dec.machine.slice_start_cycle == 1024u64
+    assert dec.machine.irq_count1 == 0u64
+    assert dec.machine.last_irq1 == -1i32
+    assert dec.machine.bus.chip.usb_attached()
+    assert dec.machine.bus.chip.usb_midi_pending() == 1u64
+    assert dec.machine.bus.chip.usb_next == 240000u64
+    assert dec.machine.bus.chip.usb_period == 240000u64
+    let bytes2: Vec<u8> = encode_machine_state(dec)
+    assert bytes2.len() == bytes.len()
+    let k: u64 = 0u64
+    while k < bytes.len() {
+        assert bytes2[k] == bytes[k]
+        k += 1u64
+    }
+    assert machine_bytes_hash(bytes.view_of()) == machine_bytes_hash(bytes2.view_of())
+}

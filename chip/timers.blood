@@ -189,6 +189,12 @@ pub fn Chip.source_pending(c: Chip, n: u8) -> bool {
     if n == IRQ_UART1 {
         return c.uart_irq
     }
+    if n == IRQ_USB_SOF {
+        return Chip.usb_sof_irq(c)
+    }
+    if n == IRQ_USB_CTRL {
+        return Chip.usb_ctrl_irq(c)
+    }
     if n == IRQ_SARADC {
         return c.adc_irq
     }
@@ -250,7 +256,8 @@ pub fn Chip.pending_irq_for(c: Chip, core: u8) -> Option<Irq> {
     best = irq_consider(best, c, core, IRQ_SARADC, c.adc_irq)
     best = irq_consider(best, c, core, IRQ_SPI2, c.spi2_pending)
     best = irq_consider(best, c, core, IRQ_UART1, c.uart_irq)
-    // USB SOF/CTRL are a store-only stub here: no pending lines.
+    best = irq_consider(best, c, core, IRQ_USB_SOF, Chip.usb_sof_irq(c))
+    best = irq_consider(best, c, core, IRQ_USB_CTRL, Chip.usb_ctrl_irq(c))
     let alnk_p: bool = (c.alnk_pend & 0xF0u32) != 0u32 && (c.alnk_con0 & 0x800u32) != 0u32
     best = irq_consider(best, c, core, IRQ_ALNK0, alnk_p)
     let b: u8 = 0u8
@@ -276,7 +283,8 @@ pub fn Chip.pending_irq_for(c: Chip, core: u8) -> Option<Irq> {
 
 fn Chip.source_pending_known(c: Chip, n: u8) -> bool {
     if n == IRQ_EXCEPTION || n == IRQ_OS_TICK || n == IRQ_TIMER5 || n == IRQ_SPI1
-        || n == IRQ_UART1 || n == IRQ_SARADC || n == IRQ_SPI2 || n == IRQ_ALNK0 {
+        || n == IRQ_UART1 || n == IRQ_SARADC || n == IRQ_SPI2 || n == IRQ_ALNK0
+        || n == IRQ_USB_SOF || n == IRQ_USB_CTRL {
         return true
     }
     n >= 120u8 && n <= 127u8
@@ -488,6 +496,7 @@ pub fn Chip.advance(mut c: Chip, n: u64) {
     Chip.advance_alnk(mut c)
     Chip.advance_adc(mut c)
     Chip.advance_uart(mut c)
+    Chip.advance_usb(mut c)
 }
 
 pub fn Chip.tick(mut c: Chip, cycles: u64) {

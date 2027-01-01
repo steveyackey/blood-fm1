@@ -16,8 +16,8 @@ pub fn Chip.read_io(mut c: Chip, a: u32) -> Option<u32> {
         if a >= 0x10400u32 && a <= 0x1091Fu32 {
             return Chip.read_timer(c, a)
         }
-        if a >= 0x11800u32 && a <= 0x1183Fu32 {
-            return .Some(Chip.sfr_get(c, a)) // USB stub (store only)
+        if a >= USB_LO && a <= USB_HI {
+            return .Some(Chip.usb_read(mut c, a))
         }
         if a >= 0x11900u32 && a <= 0x119FFu32 {
             let v: u32 = Chip.sfr_get(c, a)
@@ -136,8 +136,8 @@ pub fn Chip.peek_io(c: Chip, a: u32) -> Option<u32> {
         if a >= 0x10400u32 && a <= 0x1091Fu32 {
             return Chip.peek_timer(c, a)
         }
-        if a >= 0x11800u32 && a <= 0x1183Fu32 {
-            return .Some(Chip.sfr_get(c, a))
+        if a >= USB_LO && a <= USB_HI {
+            return .Some(Chip.usb_peek(c, a))
         }
         if a >= 0x11900u32 && a <= 0x119FFu32 {
             let v: u32 = Chip.sfr_get(c, a)
@@ -250,8 +250,8 @@ pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
         if a >= 0x10400u32 && a <= 0x1091Fu32 {
             return Chip.write_timer(mut c, a, v)
         }
-        if a >= 0x11800u32 && a <= 0x1183Fu32 {
-            Chip.sfr_set(mut c, a, v)
+        if a >= USB_LO && a <= USB_HI {
+            Chip.usb_write(mut c, a, v)
             return true
         }
         if a >= 0x11900u32 && a <= 0x119FFu32 {
@@ -591,6 +591,7 @@ pub fn Chip.take_reset(mut c: Chip) -> Option<u8> {
         return .None
     }
     let cause: u8 = c.reset_cause
+    let was_usb_cable: bool = c.usb.cable
     c.reset_pending = false
     c.resets = c.resets + 1u32
     P33.chip_reset(mut c.p33, cause)
@@ -686,5 +687,12 @@ pub fn Chip.take_reset(mut c: Chip) -> Option<u8> {
     c.core_regs[(0x1EEE004u32 - CORE_BASE).to_u64() / 4u64] = 2u32
     c.core_regs[(0x1EEE380u32 - CORE_BASE).to_u64() / 4u64] = 0x07FFFFFFu32
     c.core_regs[(0x1EEE388u32 - CORE_BASE).to_u64() / 4u64] = 0x07FFFFFFu32
+    // USB: a fresh controller; a plugged cable stays plugged.
+    c.usb = Usb.new()
+    c.usb_next = NEVER
+    c.usb_period = 0u64
+    if was_usb_cable {
+        Chip.usb_attach(mut c)
+    }
     .Some(cause)
 }

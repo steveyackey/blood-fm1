@@ -15,7 +15,9 @@ threads, random source or filesystem.
 | `periph.blood` | SPI1 (screen stream + IRQ 16), SPI2 (key scan stream + IRQ 37), UART1 (MIDI RX DMA/timeout + IRQ 20), ALNK0 (audio halves + IRQ 11), SARADC (conversion timing + IRQ 24) |
 | `flash.blood` | SPI0 flash controller, 1 MiB SPI NOR chip image, JEDEC/read/erase/program command state machine, SFCENC XIP unscrambling, power-cut injection |
 | `p33.blood` | P33 byte-serial port, watchdog control, soft reset, reset cause |
+| `usb.blood` | USB device controller (Mentor MUSB FS byte map at 0x11800) + deterministic host: attach/detach, 1 ms frames/SOF, bus reset, descriptor-driven enumeration, control EP0, USB-MIDI bulk endpoints, packet conversion, snapshot serialization |
 | `chip_tests.blood` | Unit tests for all of the above |
+| `usb_tests.blood` | USB SOF/IRQ, enumeration, bulk MIDI both ways, sysex packets, reset retention |
 
 Device bases are the real AC791N/fm1-emu bases (`hardware.md`): the SFR window
 is `0x00010000..0x00014000`, SPI0 flash at `0x00011C00` (CS = PD0 at
@@ -46,6 +48,14 @@ Constructors / setup:
 - `Chip.set_rand_seed(seed)`, `Chip.set_adc_input(channel, value)`.
 - `Chip.set_hz`, `Chip.set_gpio_low(port, bits)` (board hook: bits read low in
   the port's IN register), `Chip.gpio_out(port)`, `Chip.gpio_in(port)`.
+- USB: `Chip.usb_attach()` / `Chip.usb_detach()` (cable; frames start at the
+  next 1 ms boundary), `Chip.usb_attached()`, `Chip.usb_configured()`,
+  `Chip.usb_failed()`, `Chip.usb_vid()`, `Chip.usb_pid()`,
+  `Chip.usb_product()`. USB-MIDI host side: `Chip.usb_midi_send(msg)` queues
+  a complete MIDI message on bulk OUT, `Chip.usb_midi_pending()` returns queued
+  packet count, `Chip.usb_midi_take()` / `Chip.usb_midi_recv()` drain complete
+  messages received on bulk IN. Offline helper `usb_midi_packets(msg)` returns
+  flattened 4-byte USB-MIDI event packets.
 - Flash configuration: `Chip.set_flash_part(jedec)` / `Chip.flash_part()`
   with `FLASH_JEDEC_PUYA` (0x856014, default) and `FLASH_JEDEC_UC25HQ80`
   (0xB36014); `Chip.set_flash_cut(op)` / `Chip.flash_cut_reached()`;
@@ -203,9 +213,24 @@ Reset:
   and any in-flight command are cleared, while the flash image, JEDEC part,
   WEL, op count, change state and SFCENC settings survive (fm1-emu keeps the
   flash power).
-- USB (0x11800..3F) is store-only; Bluetooth region returns 0 except the
-  `0x2FC44` window word. HWDSP/EQ/SRC (FFT etc) are not mapped yet and log as
-  unknown.
+- USB device at `0x11800..0x1183f` (fm1-emu `usb.rs` semantics): CON0
+  (on/SIE reset/SOF+SIE IRQ enables/pending bits/DMA enables), CON1 SIE
+  index/data port with timed done bit (`sie_cycles = hz / 1e6`, min 1),
+  EP_CNT/EP0_ADR/endpoint IN/OUT buffer registers 0x11808..0x1183f, endpoint
+  SIE registers (FADDR, POWER, INTRTX/RX/USB, enables, FRAME, INDEX, TXMAXP,
+  CSR0/TXCSR/RXMAXP/RXCSR/COUNT). Endpoint DMA reads/writes Chip memory. D+
+  pull-up is pinmux word `0x51000` bit 6; device visible when cable, pull-up
+  and CON0 bit 0 are set. `Chip.advance` runs a USB frame every 1 ms
+  (`usb_period = hz / 1000`): SOF pending, bus reset after 100 ms debounce +
+  20 ms, enumeration from the firmware's own descriptors (device,
+  configuration, strings, SET_ADDRESS at its status stage,
+  SET_CONFIGURATION, MIDI bulk endpoint discovery), then one bulk OUT packet
+  and one bulk IN poll per frame. IRQs: SOF 8 and SIE/control 9, selected in
+  the shared priority order per core bank; acknowledged through CON0 bit 12
+  (SOF) and SIE register reads/writes. Chip reset replaces the controller
+  (keeping the cable plugged). USB audio recording is not modelled yet.
+- Bluetooth region returns 0 except the `0x2FC44` window word.
+  HWDSP/EQ/SRC (FFT etc) are not mapped yet and log as unknown.
 - EMU_CON (0x1EEF0D0) and EMU_MSG (0x1EEF0D4) are mirrored in `emu_con_reg`,
   `emu_msg`, `emu_cause`. Because the CPU package keeps its own `emu_con` /
   `emu_msg` fields, the emulator integration must mirror them in both
@@ -213,13 +238,15 @@ Reset:
 
 ## Tests
 
-`blood test chip` (20 tests) covers memory map/unknown log/peek, TIMER4/5
+`blood test chip` (24 tests) covers memory map/unknown log/peek, TIMER4/5
 counting and IRQ 63, interrupt controller enable/priority/pending/latch/OS
 tick, GPIO/pinmux/pin events/core/cycle counter, SPI1/SPI2 streams and IRQ
 timing, ADC pot/battery completion and IRQ 24, CRC-16 vectors, deterministic
 random, P33 watchdog/feed/soft reset/cause, ALNK0 halves/IRQ 11, UART1
-MIDI DMA/timeout/IRQ 20, reset retention, and the flash model: JEDEC ids for
+MIDI DMA/timeout/IRQ 20, reset retention, the flash model: JEDEC ids for
 both parts, unique id, SPI0 handshake, WREN/status, page-program AND/0xFF
 semantics, sector/block/chip erase, alignment and wraparound, power cuts
 during erase/program, SFCENC unscramble/window reread, and flash reset
-retention.
+retention; and USB: SOF frame/IRQ acknowledge, descriptor enumeration with
+VID/PID/product string, bulk MIDI in/out, sysex packet conversion, and
+controller reset retention.
