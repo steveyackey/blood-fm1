@@ -4,7 +4,8 @@ A [Blood](https://github.com/anomalyco/blood) workspace for an M-VAVE FM-1
 emulator and custom firmware, managed with
 [blood-nix](https://github.com/steveyackey/blood-nix).
 
-Both packages are placeholders for now.
+Both packages are placeholders for now. The plan for the emulator is in
+[docs/emulator](docs/emulator/README.md).
 
 | Package | Contents |
 | --- | --- |
