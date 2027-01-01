@@ -27,7 +27,7 @@ pub fn Chip.read_io(mut c: Chip, a: u32) -> Option<u32> {
             return .Some(v)
         }
         if a >= 0x11C00u32 && a <= 0x11C1Fu32 {
-            return .Some(Chip.sfr_get(c, a)) // SPI0 flash (minimal)
+            return .Some(Chip.read_spi0(c, a))
         }
         if a >= 0x11D00u32 && a <= 0x11D1Fu32 {
             return Chip.read_spi1(c, a)
@@ -147,7 +147,7 @@ pub fn Chip.peek_io(c: Chip, a: u32) -> Option<u32> {
             return .Some(v)
         }
         if a >= 0x11C00u32 && a <= 0x11C1Fu32 {
-            return .Some(Chip.sfr_get(c, a))
+            return .Some(Chip.read_spi0(c, a))
         }
         if a >= 0x11D00u32 && a <= 0x11D1Fu32 {
             return Chip.peek_spi1(c, a)
@@ -259,8 +259,7 @@ pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
             return true
         }
         if a >= 0x11C00u32 && a <= 0x11C1Fu32 {
-            Chip.sfr_set(mut c, a, v)
-            return true
+            return Chip.write_spi0(mut c, a, v)
         }
         if a >= 0x11D00u32 && a <= 0x11D1Fu32 {
             return Chip.write_spi1(mut c, a, v)
@@ -302,6 +301,10 @@ pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
         if reg == 0u64 {
             let old: u32 = c.gpio_regs[idx]
             c.gpio_regs[idx] = v
+            // PD0 (port D bit 0) is the flash chip select, active low.
+            if port == 3u64 {
+                Chip.flash_set_cs(mut c, (v & 1u32) == 0u32)
+            }
             if old != v {
                 c.pin_events.push(PinEvent {
                     port: port.to_u8(),
@@ -340,12 +343,7 @@ pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
         return false
     }
     if a >= SFCENC_BASE && a < SFCENC_END {
-        let idx: u64 = ((a - SFCENC_BASE) / 4u32).to_u64()
-        if idx < c.sfcenc_regs.len() {
-            c.sfcenc_regs[idx] = v
-            return true
-        }
-        return false
+        return Chip.write_sfcenc(mut c, a, v)
     }
 
     if a >= CORE_BASE && a < CORE_END {
@@ -637,6 +635,7 @@ pub fn Chip.take_reset(mut c: Chip) -> Option<u8> {
     c.spi1_irq_at = NEVER
     c.spi2_pending = false
     c.spi2_next = NEVER
+    Chip.flash_chip_reset(mut c)
     c.adc_con = 0u32
     c.adc_done = false
     c.adc_irq = false

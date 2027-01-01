@@ -6,10 +6,10 @@ namespace chip
 // time is `cycles`, and no host clock, random source or filesystem is used.
 // The memory map matches fm1-emu's `Soc`:
 //   RAM            0x01C00000 (512 KiB default, configurable)
-//   XIP flash      0x02000000 (1 MiB image from the package, read-only)
-//   SFR window     0x00010000..0x00014000 (clocks, timers, SPI, UART, ALNK, ADC,
-//                  CRC, random, P33, analog)
-//   GPIO           0x00050000..0x00050200 (ports A..H, 0x40 bytes each)
+//   XIP flash      0x02000000 (window on the 1 MiB SPI NOR flash at 0x4000)
+//   SFR window     0x00010000..0x00014000 (clocks, timers, SPI0/SPI1/SPI2, UART,
+//                  ALNK, ADC, CRC, random, P33, analog)
+//   GPIO           0x00050000..0x00050200 (ports A..H, 0x40 bytes each; PD0 = flash CS)
 //   pinmux         0x00051000..0x00051040
 //   SFC / SFCENC   0x00040200.., 0x00040300..
 //   core control   0x01EEE000..0x01EEE400 (cycle counter, guards, cache)
@@ -194,6 +194,29 @@ pub struct Chip {
     // SFC registers and SFCENC
     pub sfc_regs: Vec<u32>
     pub sfcenc_regs: Vec<u32>
+    pub sfc_key: u16
+    pub sfc_key_valid: bool
+    pub sfc_from_flash: Vec<bool>
+    pub xip_flash: bool
+
+    // SPI0 + external 1 MiB SPI NOR flash (see flash.blood)
+    pub flash: Vec<u8>
+    pub flash_jedec: u32
+    pub flash_con: u32
+    pub flash_buf: u32
+    pub flash_cs_low: bool
+    pub flash_cmd: u8
+    pub flash_nbytes: u32
+    pub flash_addr: u32
+    pub flash_wel: bool
+    pub flash_pending: Vec<u8>
+    pub flash_changed: bool
+    pub flash_changed_lo: u32
+    pub flash_changed_hi: u32
+    pub flash_revision: u32
+    pub flash_ops: u32
+    pub flash_cut_at: u32
+    pub flash_cut: bool
 
     // P33 port / watchdog / reset
     pub bt_window: u32
@@ -203,7 +226,7 @@ pub struct Chip {
     pub reset_cause: u8
     pub resets: u32
 
-    // SPI1 (screen), SPI0 (flash, minimal storage), SPI2 (key scan)
+    // SPI1 (screen), SPI0 flash controller state (see flash.blood), SPI2 (key scan)
     pub spi1_pending: bool
     pub spi1_done_at: u64
     pub spi1_irq_at: u64
@@ -272,8 +295,37 @@ pub fn Chip.with_xip(xip: Vec<u8>) -> Chip {
     Chip.with_memory(DEFAULT_RAM_SIZE, xip)
 }
 
-/// Main constructor: RAM size in bytes and the XIP image (read-only flash window).
+/// Constructor with a full 1 MiB flash chip image (as stored: header masked,
+/// app area scrambled) and the installed XIP window shown at 0x02000000.
+pub fn Chip.with_flash_image(ram_size: u64, xip: Vec<u8>, flash: Vec<u8>) -> Chip {
+    let c: Chip = Chip.with_memory(ram_size, xip)
+    let i: u64 = 0u64
+    while i < c.flash.len() {
+        c.flash[i] = 0xFFu8
+        i = i + 1u64
+    }
+    let n: u64 = min_u64(flash.len(), FLASH_SIZE)
+    let j: u64 = 0u64
+    while j < n {
+        c.flash[j] = flash[j]
+        j = j + 1u64
+    }
+    c.xip_flash = true
+    c
+}
+
+/// Main constructor: RAM size in bytes and the XIP image (flash window).
+/// The 1 MiB flash chip starts erased (0xFF); the XIP window is copied into
+/// it at flash offset 0x4000 so controller reads and XIP agree.
 pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
+    let flash: Vec<u8> = Vec.filled<u8>(FLASH_SIZE, 0xFFu8)
+    let ncopy: u64 = min_u64(xip.len(), FLASH_SIZE - 0x4000u64)
+    let j: u64 = 0u64
+    while j < ncopy {
+        flash[0x4000u64 + j] = xip[j]
+        j = j + 1u64
+    }
+    let sfc_blocks: u64 = (ncopy + 31u64) / 32u64
     let sfr: Vec<u32> = Vec.filled<u32>(4096u64, 0u32)
     // PLL0 as the bootloaders leave it running (FM-1 audio driver checks it).
     let i0: u64 = (PLL0_CON0 - 0x10000u32).to_u64() / 4u64
@@ -338,6 +390,27 @@ pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
         pinmux_events: Vec.new<PinEvent>(),
         sfc_regs: Vec.filled<u32>(16u64, 0u32),
         sfcenc_regs: Vec.filled<u32>(4u64, 0u32),
+        sfc_key: 0u16,
+        sfc_key_valid: false,
+        sfc_from_flash: Vec.filled<bool>(sfc_blocks, false),
+        xip_flash: true,
+        flash: flash,
+        flash_jedec: FLASH_JEDEC_PUYA,
+        flash_con: 0u32,
+        flash_buf: 0u32,
+        flash_cs_low: false,
+        flash_cmd: 0u8,
+        flash_nbytes: 0u32,
+        flash_addr: 0u32,
+        flash_wel: false,
+        flash_pending: Vec.new<u8>(),
+        flash_changed: false,
+        flash_changed_lo: 0u32,
+        flash_changed_hi: 0u32,
+        flash_revision: 0u32,
+        flash_ops: 0u32,
+        flash_cut_at: 0u32,
+        flash_cut: false,
         bt_window: 0x01C09E7Cu32,
         p33: P33.new(),
         wdt_at: NEVER,
@@ -540,6 +613,11 @@ pub fn Chip.read32_opt(mut c: Chip, addr: u32) -> Option<u32> {
     if xoff.to_u64() < c.xip.len() {
         return .Some(read_le_padded(c.xip, xoff.to_u64(), 4u64))
     }
+    // Past the installed window the XIP region still shows the flash chip.
+    let fxoff: u64 = xoff.to_u64() + 0x4000u64
+    if c.xip_flash && fxoff < FLASH_SIZE {
+        return .Some(read_le_padded(c.flash, fxoff, 4u64))
+    }
     // Devices (32-bit registers live on 4-byte boundaries).
     let a: u32 = addr & 0xFFFFFFFCu32
     match Chip.read_io(mut c, a) {
@@ -585,6 +663,10 @@ pub fn Chip.read8(mut c: Chip, addr: u32) -> u8 {
     if xoff.to_u64() < c.xip.len() {
         return c.xip[xoff.to_u64()]
     }
+    let fxoff: u64 = xoff.to_u64() + 0x4000u64
+    if c.xip_flash && fxoff < FLASH_SIZE {
+        return c.flash[fxoff]
+    }
     let a: u32 = addr & 0xFFFFFFFCu32
     match Chip.read32_opt(mut c, a) {
         .Some(v) => {
@@ -611,6 +693,12 @@ pub fn Chip.fetch32(c: Chip, addr: u32) -> u32 {
         let rem: u64 = c.xip.len() - xoff.to_u64()
         let w: u64 = if rem < 4u64 { rem } else { 4u64 }
         return read_le_padded(c.xip, xoff.to_u64(), w)
+    }
+    let fxoff: u64 = xoff.to_u64() + 0x4000u64
+    if c.xip_flash && fxoff < FLASH_SIZE {
+        let rem: u64 = FLASH_SIZE - fxoff
+        let w: u64 = if rem < 4u64 { rem } else { 4u64 }
+        return read_le_padded(c.flash, fxoff, w)
     }
     0u32
 }
@@ -739,6 +827,12 @@ pub fn Chip.peek32(c: Chip, addr: u32) -> u32 {
         let w: u64 = if rem < 4u64 { rem } else { 4u64 }
         return read_le_padded(c.xip, xoff.to_u64(), w)
     }
+    let fxoff: u64 = xoff.to_u64() + 0x4000u64
+    if c.xip_flash && fxoff < FLASH_SIZE {
+        let rem: u64 = FLASH_SIZE - fxoff
+        let w: u64 = if rem < 4u64 { rem } else { 4u64 }
+        return read_le_padded(c.flash, fxoff, w)
+    }
     match Chip.peek_io(c, addr & 0xFFFFFFFCu32) {
         .Some(v) => v,
         .None => 0u32,
@@ -768,6 +862,10 @@ pub fn Chip.peek8(c: Chip, addr: u32) -> u8 {
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
     if xoff.to_u64() < c.xip.len() {
         return c.xip[xoff.to_u64()]
+    }
+    let fxoff: u64 = xoff.to_u64() + 0x4000u64
+    if c.xip_flash && fxoff < FLASH_SIZE {
+        return c.flash[fxoff]
     }
     let v: u32 = Chip.peek32(c, addr & 0xFFFFFFFCu32)
     ((v >> ((addr & 3u32) * 8u32)) & 0xFFu32).to_u8()

@@ -618,3 +618,393 @@ test "reset clears peripheral state but keeps RAM" {
     assert c.read32(0x119A0u32) == 0x45400203u32
     assert c.read32(0x1EEE004u32) == 2u32
 }
+
+// ---------------------------------------------------------------------------
+// Flash (SPI0 NOR) tests.
+
+priv fn t_flash_cs(mut c: Chip, low: bool) {
+    if low {
+        c.write32(FLASH_CS_GPIO, 0u32)
+    } else {
+        c.write32(FLASH_CS_GPIO, 1u32)
+    }
+}
+
+priv fn t_flash_tx(mut c: Chip, b: u8) {
+    let con: u32 = c.read32(SPI0_CON)
+    c.write32(SPI0_CON, con & 0xFFFFEFFFu32)
+    c.write32(SPI0_BUF, b.to_u32())
+}
+
+priv fn t_flash_rx(mut c: Chip) -> u8 {
+    let con: u32 = c.read32(SPI0_CON)
+    c.write32(SPI0_CON, con | 0x1000u32)
+    c.write32(SPI0_BUF, 0xFFu32)
+    c.read32(SPI0_BUF).to_u8()
+}
+
+priv fn t_flash_cmd(mut c: Chip, cmd: u8) {
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, cmd)
+    t_flash_cs(mut c, false)
+}
+
+priv fn t_flash_wren(mut c: Chip) {
+    t_flash_cmd(mut c, 0x06u8)
+}
+
+priv fn t_flash_status(mut c: Chip) -> u8 {
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, 0x05u8)
+    let v: u8 = t_flash_rx(mut c)
+    t_flash_cs(mut c, false)
+    v
+}
+
+priv fn t_flash_addr3(mut c: Chip, addr: u32) {
+    t_flash_tx(mut c, ((addr >> 16u32) & 0xFFu32).to_u8())
+    t_flash_tx(mut c, ((addr >> 8u32) & 0xFFu32).to_u8())
+    t_flash_tx(mut c, (addr & 0xFFu32).to_u8())
+}
+
+priv fn t_flash_erase_cmd(mut c: Chip, cmd: u8, addr: u32) {
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, cmd)
+    t_flash_addr3(mut c, addr)
+    t_flash_cs(mut c, false)
+}
+
+priv fn t_flash_erase(mut c: Chip, cmd: u8, addr: u32) {
+    t_flash_wren(mut c)
+    t_flash_erase_cmd(mut c, cmd, addr)
+}
+
+priv fn t_flash_page(mut c: Chip, addr: u32, bytes: [u8]) {
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, 0x02u8)
+    t_flash_addr3(mut c, addr)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        t_flash_tx(mut c, bytes[i])
+        i = i + 1u64
+    }
+    t_flash_cs(mut c, false)
+}
+
+priv fn t_flash_program(mut c: Chip, addr: u32, bytes: [u8]) {
+    t_flash_wren(mut c)
+    t_flash_page(mut c, addr, bytes)
+}
+
+priv fn t_flash_read(mut c: Chip, addr: u32, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, 0x03u8)
+    t_flash_addr3(mut c, addr)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t_flash_rx(mut c))
+        i = i + 1u64
+    }
+    t_flash_cs(mut c, false)
+    out
+}
+
+priv fn t_flash_jedec(mut c: Chip) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, 0x9Fu8)
+    out.push(t_flash_rx(mut c))
+    out.push(t_flash_rx(mut c))
+    out.push(t_flash_rx(mut c))
+    out.push(t_flash_rx(mut c))
+    t_flash_cs(mut c, false)
+    out
+}
+
+priv fn t_flash_scramble(plain: [u8], at: u32, key: u16) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < plain.len() {
+        out.push(plain[i])
+        i = i + 1u64
+    }
+    let n: u64 = plain.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let remain: u64 = n - pos
+        let blklen: u64 = if remain < 32u64 { remain } else { 32u64 }
+        let rel: u64 = at.to_u64() + pos - 0x4000u64
+        let off: u32 = (rel >> 2u64).to_u32()
+        let kstart: u16 = key ^ (off & 0xFFFFu32).to_u16()
+        let k: u32 = kstart.to_u32()
+        let j: u64 = 0u64
+        while j < blklen {
+            let x: u8 = (k & 0xFFu32).to_u8()
+            out[pos + j] = out[pos + j] ^ x
+            let high: bool = (k & 0x8000u32) != 0u32
+            k = (k << 1u32) & 0xFFFFu32
+            if high {
+                k = k ^ 0x1021u32
+            }
+            j = j + 1u64
+        }
+        pos = pos + 32u64
+    }
+    out
+}
+
+test "flash JEDEC id both parts and SPI0 handshake" {
+    let c: Chip = Chip.new()
+    assert c.flash_part() == FLASH_JEDEC_PUYA
+    let id: Vec<u8> = t_flash_jedec(mut c)
+    assert id[0] == 0x85u8 && id[1] == 0x60u8 && id[2] == 0x14u8 && id[3] == 0xFFu8
+    // BUF write sets CON bit 15; bit 14 write clears it; peek has no effect
+    assert (c.read32(SPI0_CON) & 0x8000u32) != 0u32
+    let con: u32 = c.read32(SPI0_CON)
+    c.write32(SPI0_CON, con | 0x4000u32)
+    assert (c.read32(SPI0_CON) & 0x8000u32) == 0u32
+    assert c.peek32(SPI0_BUF) == 0xFFu32
+    assert c.peek32(SPI0_CON) == c.read32(SPI0_CON)
+    // newer UC25HQ80 part
+    c.set_flash_part(FLASH_JEDEC_UC25HQ80)
+    assert c.flash_part() == FLASH_JEDEC_UC25HQ80
+    let id2: Vec<u8> = t_flash_jedec(mut c)
+    assert id2[0] == 0xB3u8 && id2[1] == 0x60u8 && id2[2] == 0x14u8 && id2[3] == 0xFFu8
+    // unique id 4B: 4 dummy bytes then "FM1-"
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, 0x4Bu8)
+    let d0: u8 = t_flash_rx(mut c)
+    let d1: u8 = t_flash_rx(mut c)
+    let d2: u8 = t_flash_rx(mut c)
+    let d3: u8 = t_flash_rx(mut c)
+    let u0: u8 = t_flash_rx(mut c)
+    let u1: u8 = t_flash_rx(mut c)
+    let u2: u8 = t_flash_rx(mut c)
+    let u3: u8 = t_flash_rx(mut c)
+    t_flash_cs(mut c, false)
+    assert d0 == 0xFFu8 && d1 == 0xFFu8 && d2 == 0xFFu8 && d3 == 0xFFu8
+    assert u0 == 0x46u8 && u1 == 0x4Du8 && u2 == 0x31u8 && u3 == 0x2Du8
+    // WREN/WRDI and status 1 / status 2
+    assert t_flash_status(mut c) == 0x00u8
+    t_flash_wren(mut c)
+    assert t_flash_status(mut c) == 0x02u8
+    t_flash_cmd(mut c, 0x04u8)
+    assert t_flash_status(mut c) == 0x00u8
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, 0x35u8)
+    let sr2: u8 = t_flash_rx(mut c)
+    t_flash_cs(mut c, false)
+    assert sr2 == 0x00u8
+}
+
+test "flash page program WREN and 0xFF programming semantics" {
+    let xip: Vec<u8> = Vec.filled<u8>(0x1000u64, 0xFFu8)
+    let c: Chip = Chip.with_xip(xip)
+    assert c.read8(XIP_BASE) == 0xFFu8
+    assert c.flash_ops == 0u32 && !c.flash_changed
+    // program without WREN is ignored (no bits cleared, no op counted)
+    t_flash_page(mut c, 0x004010u32, b"\xF0")
+    assert c.flash[0x4010u64] == 0xFFu8
+    assert c.flash_ops == 0u32 && !c.flash_changed
+    // valid page program
+    t_flash_program(mut c, 0x004010u32, b"\xF0\x0F\xAA")
+    assert !c.flash_wel
+    assert t_flash_status(mut c) == 0x00u8
+    let got: Vec<u8> = t_flash_read(mut c, 0x004010u32, 3u64)
+    assert got[0] == 0xF0u8 && got[1] == 0x0Fu8 && got[2] == 0xAAu8
+    // XIP read, fetch and peek agree (flash 0x4010 -> XIP offset 0x10)
+    assert c.read8(XIP_BASE + 0x10u32) == 0xF0u8
+    assert c.peek8(XIP_BASE + 0x11u32) == 0x0Fu8
+    assert c.fetch32(XIP_BASE + 0x10u32) == 0xFFAA0FF0u32
+    assert c.peek32(XIP_BASE + 0x10u32) == 0xFFAA0FF0u32
+    // changed event / range / revision
+    assert c.flash_changed
+    assert c.flash_changed_lo == 0x4010u32 && c.flash_changed_hi == 0x4013u32
+    assert c.flash_revision == 1u32 && c.flash_ops == 1u32
+    assert c.take_flash_changed()
+    assert !c.flash_changed
+    assert !c.take_flash_changed()
+    // programming only clears bits (AND) and 0xFF is a no-op
+    t_flash_program(mut c, 0x004010u32, b"\x0F\xFF\x00")
+    assert c.flash[0x4010u64] == 0x00u8
+    assert c.flash[0x4011u64] == 0x0Fu8
+    assert c.flash[0x4012u64] == 0x00u8
+    assert c.read8(XIP_BASE + 0x10u32) == 0x00u8
+    assert c.flash_changed && c.flash_revision == 2u32 && c.flash_ops == 2u32
+    // fast read 0B has one dummy byte after the address
+    t_flash_cs(mut c, true)
+    t_flash_tx(mut c, 0x0Bu8)
+    t_flash_addr3(mut c, 0x004010u32)
+    t_flash_tx(mut c, 0xFFu8) // dummy (tx direction)
+    let f0: u8 = t_flash_rx(mut c)
+    let f1: u8 = t_flash_rx(mut c)
+    t_flash_cs(mut c, false)
+    assert f0 == 0x00u8 && f1 == 0x0Fu8
+}
+
+test "flash sector block and chip erase plus alignment and wrap" {
+    let img: Vec<u8> = Vec.filled<u8>(FLASH_SIZE, 0xAAu8)
+    let xip: Vec<u8> = Vec.filled<u8>(0x10000u64, 0xAAu8)
+    let c: Chip = Chip.with_flash_image(0x1000u64, xip, img)
+    assert c.read8(XIP_BASE) == 0xAAu8
+    // sector erase at unaligned 0x004123 -> 0x4000..0x5000 only
+    t_flash_erase(mut c, 0x20u8, 0x004123u32)
+    assert c.flash[0x3FFFu64] == 0xAAu8
+    assert c.flash[0x4000u64] == 0xFFu8
+    assert c.flash[0x4FFFu64] == 0xFFu8
+    assert c.flash[0x5000u64] == 0xAAu8
+    assert c.read8(XIP_BASE) == 0xFFu8
+    assert c.peek8(XIP_BASE + 0x0FFFu32) == 0xFFu8
+    assert c.read8(XIP_BASE + 0x1000u32) == 0xAAu8
+    assert c.flash_changed_lo == 0x4000u32 && c.flash_changed_hi == 0x5000u32
+    assert c.flash_revision == 1u32 && c.flash_ops == 1u32
+    // WEL cleared after erase: another erase without WREN does nothing
+    t_flash_erase_cmd(mut c, 0x20u8, 0x005000u32)
+    assert c.flash[0x5000u64] == 0xAAu8
+    assert c.flash_ops == 1u32
+    // block erase 0xD8 at 0x001234 -> 0x00000..0x10000
+    t_flash_erase(mut c, 0xD8u8, 0x001234u32)
+    assert c.flash[0x3FFFu64] == 0xFFu8
+    assert c.flash[0x4000u64] == 0xFFu8
+    assert c.flash[0xFFFFu64] == 0xFFu8
+    assert c.flash[0x10000u64] == 0xAAu8
+    // XIP covers flash 0x4000..0x14000; the rest shows the chip past the image
+    assert c.read32(XIP_BASE) == 0xFFFFFFFFu32
+    assert c.peek32(XIP_BASE + 0xBFFCu32) == 0xFFFFFFFFu32
+    assert c.fetch32(XIP_BASE + 0xBFFCu32) == 0xFFFFFFFFu32
+    assert c.read8(XIP_BASE + 0xC000u32) == 0xAAu8 // flash 0x10000
+    assert c.read8(XIP_BASE + 0x10000u32) == 0xAAu8 // flash 0x14000
+    // sector erase at the top of the chip, then a page program wrapping past the end
+    t_flash_erase(mut c, 0x20u8, 0x0FF123u32)
+    assert c.flash[0xFEFFFu64] == 0xAAu8
+    assert c.flash[0xFF000u64] == 0xFFu8
+    assert c.flash[0xFFFFFu64] == 0xFFu8
+    t_flash_program(mut c, 0xFFFFEu32, b"\x11\x22\x33\x44")
+    assert c.flash[0xFFFFEu64] == 0x11u8
+    assert c.flash[0xFFFFFu64] == 0x22u8
+    assert c.flash[0u64] == 0x33u8
+    assert c.flash[1u64] == 0x44u8
+    assert c.read8(XIP_BASE + 0xFBFFEu32) == 0x11u8
+    assert c.flash_changed_lo == 0xFFFFEu32 && c.flash_changed_hi == 0x100000u32
+    // chip erase 0xC7 needs WREN and wipes the whole chip
+    t_flash_cmd(mut c, 0xC7u8)
+    assert c.flash[0xFFFFEu64] == 0x11u8
+    t_flash_wren(mut c)
+    t_flash_cmd(mut c, 0xC7u8)
+    assert c.flash[0u64] == 0xFFu8
+    assert c.flash[0xFFFFEu64] == 0xFFu8
+    assert c.flash[0x4000u64] == 0xFFu8
+    assert c.read8(XIP_BASE) == 0xFFu8
+    assert c.read8(XIP_BASE + 0x10000u32) == 0xFFu8
+    assert c.read8(XIP_BASE + 0xFBFFEu32) == 0xFFu8
+    // failed erases not counted: 2 sector, 1 block, 1 program, 1 chip erase
+    assert c.flash_ops == 5u32
+}
+
+test "flash power loss during erase and page program" {
+    let img: Vec<u8> = Vec.filled<u8>(FLASH_SIZE, 0xAAu8)
+    let xip: Vec<u8> = Vec.filled<u8>(0x1000u64, 0xAAu8)
+    let c: Chip = Chip.with_flash_image(0x1000u64, xip, img)
+    c.set_flash_cut(2u32)
+    t_flash_erase(mut c, 0x20u8, 0x004010u32) // op 1: whole erase
+    assert c.flash[0x4000u64] == 0xFFu8 && c.flash[0x4FFFu64] == 0xFFu8
+    assert !c.flash_cut_reached()
+    t_flash_program(mut c, 0x004010u32, b"\x12\x34\x56\x78") // op 2: cut half
+    assert c.flash_cut_reached()
+    assert c.flash[0x4010u64] == 0x12u8
+    assert c.flash[0x4011u64] == 0x34u8
+    assert c.flash[0x4012u64] == 0xFFu8
+    assert c.flash[0x4013u64] == 0xFFu8
+    assert c.read8(XIP_BASE + 0x10u32) == 0x12u8
+    assert c.read8(XIP_BASE + 0x11u32) == 0x34u8
+    assert c.read8(XIP_BASE + 0x12u32) == 0xFFu8
+    t_flash_erase(mut c, 0x20u8, 0x005000u32) // op 3: dropped
+    assert c.flash[0x5000u64] == 0xAAu8
+    assert c.read8(XIP_BASE + 0x1000u32) == 0xAAu8
+    assert c.flash_ops == 3u32
+    assert c.flash_cut == true
+    // clone carries the flash image and power-cut state
+    let c2: Chip = c.clone()
+    assert c2.flash[0x4010u64] == 0x12u8 && c2.flash_cut && c2.flash_ops == 3u32
+    // erase cut: op 1 erases only the first half of the sector
+    let c3: Chip = Chip.with_flash_image(0x1000u64, Vec.filled<u8>(0x1000u64, 0xAAu8), Vec.filled<u8>(FLASH_SIZE, 0xAAu8))
+    c3.set_flash_cut(1u32)
+    t_flash_erase(mut c3, 0x20u8, 0x004000u32)
+    assert c3.flash[0x4000u64] == 0xFFu8
+    assert c3.flash[0x47FFu64] == 0xFFu8
+    assert c3.flash[0x4800u64] == 0xAAu8
+    assert c3.flash[0x4FFFu64] == 0xAAu8
+    assert c3.read8(XIP_BASE) == 0xFFu8
+    assert c3.read8(XIP_BASE + 0x7FFu32) == 0xFFu8
+    assert c3.read8(XIP_BASE + 0x800u32) == 0xAAu8
+    assert c3.flash_cut_reached()
+}
+
+test "flash SFCENC unscramble and SFCENC window reread" {
+    let key: u16 = 0x980Fu16
+    let plain: Vec<u8> = Vec.new<u8>()
+    let i: u32 = 0u32
+    while i < 0x1000u32 {
+        plain.push(((i * 7u32 + 3u32) & 0xFFu32).to_u8())
+        i = i + 1u32
+    }
+    let scr5000: Vec<u8> = t_flash_scramble(plain.view_of(), 0x5000u32, key)
+    let scr7000: Vec<u8> = t_flash_scramble(plain.view_of(), 0x7000u32, key)
+    let img: Vec<u8> = Vec.filled<u8>(FLASH_SIZE, 0xFFu8)
+    let xip: Vec<u8> = Vec.filled<u8>(0x6000u64, 0xFFu8)
+    let c: Chip = Chip.with_flash_image(0x1000u64, xip, img)
+    c.sfc_boot(key, 0x7000u32)
+    assert c.read8(0x40300u32) == 3u8
+    assert c.read32(0x4030Cu32) == XIP_BASE + 0x3000u32
+    assert c.read32(0x40308u32) == 0x07FFFFFFu32
+    // scrambled block below the plain window: decoded into XIP
+    t_flash_program(mut c, 0x005000u32, scr5000.view_of())
+    assert c.read8(XIP_BASE + 0x1000u32) == plain[0]
+    assert c.peek8(XIP_BASE + 0x1007u32) == plain[7]
+    assert c.read8(XIP_BASE + 0x1FFFu32) == plain[0xFFF]
+    // block inside the plain window (start 0x7000): shown as stored
+    t_flash_program(mut c, 0x007000u32, scr7000.view_of())
+    assert c.read8(XIP_BASE + 0x3000u32) == scr7000[0]
+    assert c.read8(XIP_BASE + 0x3FFFu32) == scr7000[0xFFF]
+    // raw bytes past the installed window still show through XIP
+    t_flash_program(mut c, 0x00A000u32, b"\x12\x34\x56\x78")
+    assert c.read32(XIP_BASE + 0x6000u32) == 0x78563412u32
+    // move the plain window from flash 0x7000 to 0x8000 (Felucca's setup)
+    let con: u32 = c.read32(0x40300u32)
+    c.write8(0x40300u32, (con & 0xFFFFFFFDu32).to_u8())
+    c.write32(0x4030Cu32, XIP_BASE + 0x4000u32)
+    c.write32(0x40308u32, 0x07FFFFFFu32)
+    let con2: u32 = c.read32(0x40300u32)
+    c.write8(0x40300u32, (con2 | 2u32).to_u8())
+    assert c.read8(0x40300u32) == 3u8
+    // 0x7000 is now below the window: reread decodes it to plain
+    assert c.read8(XIP_BASE + 0x3000u32) == plain[0]
+    assert c.read8(XIP_BASE + 0x3FFFu32) == plain[0xFFF]
+    // 0x5000 stays decoded; 0xA000 is now inside the plain window (raw)
+    assert c.read8(XIP_BASE + 0x1000u32) == plain[0]
+    assert c.read32(XIP_BASE + 0x6000u32) == 0x78563412u32
+}
+
+test "flash reset keeps image and part id but drops controller state" {
+    let c: Chip = Chip.with_xip(Vec.filled<u8>(0x100u64, 0xFFu8))
+    c.set_flash_part(FLASH_JEDEC_UC25HQ80)
+    t_flash_program(mut c, 0x004000u32, b"\xAB\xCD")
+    assert c.read8(XIP_BASE) == 0xABu8
+    assert c.flash_revision == 1u32
+    // leave the controller mid-transfer with a pending byte
+    c.write32(SPI0_CON, 0x1008u32)
+    c.write32(SPI0_BUF, 0x55u32)
+    c.write32(FLASH_CS_GPIO, 0u32)
+    assert (c.read32(SPI0_CON) & 0x8000u32) != 0u32
+    c.request_reset(P33_RST_SOFT)
+    let cause: Option<u8> = c.take_reset()
+    assert cause is .Some
+    assert c.flash_con == 0u32 && c.flash_buf == 0u32 && !c.flash_cs_low
+    assert c.flash[0x4000u64] == 0xABu8
+    assert c.read8(XIP_BASE) == 0xABu8
+    assert c.flash_part() == FLASH_JEDEC_UC25HQ80
+    // controller works again after reset: JEDEC id still 0xB36014
+    let id: Vec<u8> = t_flash_jedec(mut c)
+    assert id[0] == 0xB3u8 && id[1] == 0x60u8 && id[2] == 0x14u8
+}

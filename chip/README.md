@@ -13,15 +13,17 @@ threads, random source or filesystem.
 | `io.blood` | MMIO register dispatch (`read_io`/`peek_io`/`write_io`), GPIO, pinmux, core control/guards/cycle counter, SFC/SFCENC storage, CRC-16, random generator, reset bookkeeping |
 | `timers.blood` | TIMER4/TIMER5, OS-tick block, interrupt controller (both banks), software pending, pending priority selection, watchdog deadline, `advance`/`tick` |
 | `periph.blood` | SPI1 (screen stream + IRQ 16), SPI2 (key scan stream + IRQ 37), UART1 (MIDI RX DMA/timeout + IRQ 20), ALNK0 (audio halves + IRQ 11), SARADC (conversion timing + IRQ 24) |
+| `flash.blood` | SPI0 flash controller, 1 MiB SPI NOR chip image, JEDEC/read/erase/program command state machine, SFCENC XIP unscrambling, power-cut injection |
 | `p33.blood` | P33 byte-serial port, watchdog control, soft reset, reset cause |
 | `chip_tests.blood` | Unit tests for all of the above |
 
 Device bases are the real AC791N/fm1-emu bases (`hardware.md`): the SFR window
-is `0x00010000..0x00014000`, GPIO `0x00050000`, pinmux `0x00051000`, SFC
-`0x00040200` / SFCENC `0x00040300`. They do **not** have a `0x01C` prefix;
-`0x01C00000` is RAM (so `0x01C10000` is RAM, not clocks). RAM is at
-`0x01C00000` (default 512 KiB, configurable), XIP at `0x02000000` (read-only
-image, default empty; pass the 1 MiB un-scrambled image).
+is `0x00010000..0x00014000`, SPI0 flash at `0x00011C00` (CS = PD0 at
+`0x000500C0`), GPIO `0x00050000`, pinmux `0x00051000`, SFC `0x00040200` /
+SFCENC `0x00040300`. They do **not** have a `0x01C` prefix; `0x01C00000` is
+RAM (so `0x01C10000` is RAM, not clocks). RAM is at `0x01C00000` (default
+512 KiB, configurable); the 1 MiB flash chip is owned as `Chip.flash` (offset
+0 is the chip's address 0; XIP `0x02000000` shows flash offset `0x4000`).
 
 ## Public API
 
@@ -29,14 +31,28 @@ Constructors / setup:
 
 - `Chip.new()` — 512 KiB zeroed RAM, empty XIP image.
 - `Chip.with_ram_size(ram_size)`, `Chip.with_xip(xip)`,
-  `Chip.with_memory(ram_size, xip)` — the main constructor.
+  `Chip.with_memory(ram_size, xip)` — the main constructor. A 1 MiB flash
+  chip image (`flash`, erased to 0xFF) is owned by `Chip`; the supplied XIP
+  window is copied into it at flash offset `0x4000` so controller reads and
+  XIP agree.
+- `Chip.with_flash_image(ram_size, xip, flash)` — load a full as-stored
+  1 MiB flash image (header masked, app area scrambled) plus the installed
+  XIP window (e.g. from `package.build_flash`).
 - `Chip.set_hz(hz)` — CPU cycles per second, default 240 MHz (compat profile;
   device profile can set 360/320 MHz); timer/baud/audio periods follow `hz`.
-- `Chip.put_bytes(addr, bytes)`, `Chip.put32(addr, value)`, `Chip.put_xip(addr, bytes)`
-  — test/setup RAM/XIP writes with no bus side effects.
+- `Chip.put_bytes(addr, bytes)`, `Chip.put32(addr, value)`, `Chip.put_xip(addr, bytes)`,
+  `Chip.put_flash(off, bytes)` — test/setup RAM/XIP/flash writes with no bus
+  side effects (raw flash write does not update XIP).
 - `Chip.set_rand_seed(seed)`, `Chip.set_adc_input(channel, value)`.
 - `Chip.set_hz`, `Chip.set_gpio_low(port, bits)` (board hook: bits read low in
   the port's IN register), `Chip.gpio_out(port)`, `Chip.gpio_in(port)`.
+- Flash configuration: `Chip.set_flash_part(jedec)` / `Chip.flash_part()`
+  with `FLASH_JEDEC_PUYA` (0x856014, default) and `FLASH_JEDEC_UC25HQ80`
+  (0xB36014); `Chip.set_flash_cut(op)` / `Chip.flash_cut_reached()`;
+  `Chip.set_sfc_key(key)`, `Chip.sfc_boot(key, app_end)`.
+  Flash change notification: fields `flash_changed`, `flash_changed_lo/hi`
+  (last changed flash range), `flash_revision`, `flash_ops`, `flash_cut`;
+  `Chip.take_flash_changed() -> bool`, `Chip.clear_flash_changed()`.
 
 Bus access:
 
@@ -149,11 +165,47 @@ Reset:
   PC-window checks, bus-invalid cause bits and SRAM2/cache RAM/0x01F00000 are
   not modelled yet. PLL0 reset words are set to the bootloader values
   `0x45400203`/`0x3F503026`.
-- SPI0 flash and SFC/SFCENC are store-only (no NOR command state machine,
-  JEDEC, erase/program or on-the-fly descrambling; XIP reads the supplied
-  image directly). USB (0x11800..3F) is store-only; Bluetooth region returns
-  0 except the `0x2FC44` window word. HWDSP/EQ/SRC (FFT etc) are not mapped
-  yet and log as unknown.
+- SPI0 flash at `0x00011C00` (CON +0, BUF +8; CS = GPIO PD0 at `0x000500C0`,
+  active low) drives a 1 MiB SPI NOR chip image, following fm1-emu's
+  `spiflash.rs`: CON bit 15 = transfer pending (read-only), bit 14 = clear
+  pending (write), bit 12 = direction (1 = rx), bit 3 = enable; a BUF write
+  exchanges one byte. Commands: `9F` JEDEC id (3 bytes + 0xFF; default
+  `85 60 14`, or `B3 60 14`), `4B` unique id (4 dummy bytes then repeating
+  `"FM1-"`), `05` status 1 (bit 1 WEL, bit 0 WIP = 0), `35` status 2 (0),
+  `06` WREN, `04` WRDI, `03` read, `0B` fast read (one dummy byte), `20`
+  4 KiB sector erase, `D8` 64 KiB block erase, `02` page program (commits on
+  CS release; bits only go 1→0, 0xFF is a no-op), `C7` chip erase (extends
+  fm1-emu, commits on CS release). WEL is required for erase/program and
+  clears after them (fm1-emu only required it for erase). Erase addresses
+  align down to the sector/block; program/read addresses wrap modulo 1 MiB
+  and page programs run linearly across pages. Erase/program complete
+  immediately (status never reports busy). Only the SPI0 controller changes
+  `flash`: CPU writes to XIP/0x02000000 remain logged unknown writes.
+- Flash updates sync the XIP window in place (`xip`, so read/fetch/peek agree
+  immediately); the full flash is `Chip.flash` (1 MiB, copied by `.clone()`;
+  copy-on-write for the shared image can come later). Integration should
+  call `take_flash_changed()` (or watch `flash_revision`/`flash_changed`)
+  and invalidate any CPU predecode cache — `chip` does not know about the
+  CPU cache. `xip_flash` (default true) makes reads past the installed XIP
+  image show `flash` at `XIP_FLASH_OFFSET + offset` (XIP 0x02000000 is flash
+  offset `0x4000`), zero-padding at the flash end.
+- SFC `0x00040200..40` is store-only (fm1-emu does not map it). SFCENC
+  `0x00040300..0F` is modelled as in fm1-emu: `0x40300` CON (bit 0 decrypt,
+  bit 1 enable plain window), `0x4030C` UNENC_L, `0x40308` UNENC_H; with a
+  chip key (`set_sfc_key`/`sfc_boot`, key `0x980F`) XIP blocks that show the
+  chip are unscrambled in 32-byte blocks with `key ^ ((off - 0x4000) >> 2)`
+  and re-decoded when SFCENC changes. `with_memory`'s XIP copy is plain
+  (use `with_flash_image` for scrambled as-stored images).
+- Power cut: `set_flash_cut(N)` cuts the Nth erase/program (1-based) half
+  way and drops later ones, as fm1-emu's `FM1_FLASH_CUT`; deterministic and
+  part of `Chip` state (`flash_ops`, `flash_cut`).
+- Chip reset (`take_reset`) calls the flash controller reset: SPI0 CON/BUF
+  and any in-flight command are cleared, while the flash image, JEDEC part,
+  WEL, op count, change state and SFCENC settings survive (fm1-emu keeps the
+  flash power).
+- USB (0x11800..3F) is store-only; Bluetooth region returns 0 except the
+  `0x2FC44` window word. HWDSP/EQ/SRC (FFT etc) are not mapped yet and log as
+  unknown.
 - EMU_CON (0x1EEF0D0) and EMU_MSG (0x1EEF0D4) are mirrored in `emu_con_reg`,
   `emu_msg`, `emu_cause`. Because the CPU package keeps its own `emu_con` /
   `emu_msg` fields, the emulator integration must mirror them in both
@@ -161,9 +213,13 @@ Reset:
 
 ## Tests
 
-`blood test chip` (14 tests) covers memory map/unknown log/peek, TIMER4/5
+`blood test chip` (20 tests) covers memory map/unknown log/peek, TIMER4/5
 counting and IRQ 63, interrupt controller enable/priority/pending/latch/OS
 tick, GPIO/pinmux/pin events/core/cycle counter, SPI1/SPI2 streams and IRQ
 timing, ADC pot/battery completion and IRQ 24, CRC-16 vectors, deterministic
 random, P33 watchdog/feed/soft reset/cause, ALNK0 halves/IRQ 11, UART1
-MIDI DMA/timeout/IRQ 20, and reset retention.
+MIDI DMA/timeout/IRQ 20, reset retention, and the flash model: JEDEC ids for
+both parts, unique id, SPI0 handshake, WREN/status, page-program AND/0xFF
+semantics, sector/block/chip erase, alignment and wraparound, power cuts
+during erase/program, SFCENC unscramble/window reread, and flash reset
+retention.
