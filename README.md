@@ -22,6 +22,7 @@ All packages are placeholders for now. The plan for the emulator is in
 nix develop               # Blood compiler, Clang, WASM tools and the agent skill
 blood check && blood test # every package
 blood run emulator.main
+blood run emulator.main -- fetch 386dx a22  # fetch + verify packages into the cache (--cache, FM1_CACHE, ~/.cache/fm1/packages)
 nix build                 # ./result/bin/fm1
 nix run
 nix flake check -L        # tests in the Nix sandbox

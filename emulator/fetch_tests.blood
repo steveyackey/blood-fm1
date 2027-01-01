@@ -1,0 +1,148 @@
+namespace emulator
+
+test "catalogue has 527 entries and known manifests" {
+    let entries = load_catalogue()?
+    assert entries.len() == 527u64
+    assert CATALOGUE_COUNT == 527u64
+    match find_entry_index(entries, "386dx") {
+        .Some(i) => {
+            assert entries[i].package == "2ba90c24c0586c75"
+            assert entries[i].audio == "246c37b2002a00fb"
+            assert entries[i].audio_bytes == 1384448u64
+            assert entries[i].url == "https://thefirmwarehub.com/fw/386dx-2.0.fwsc"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match find_entry_index(entries, "a22") {
+        .Some(i) => {
+            assert entries[i].package == "67ee678ce779baf1"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match find_entry_index(entries, "abyss") {
+        .Some(i) => {
+            assert entries[i].package == "fd31ece289b12f30"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match find_entry_index(entries, "felucca") {
+        .Some(i) => {
+            assert entries[i].package == "c4d82ec1a7f9fc2b"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match find_entry_index(entries, "april") {
+        .Some(i) => {
+            assert entries[i].package == "fde9df40daa9821f"
+            assert entries[i].url == ""
+            assert entries[i].embedded == "DEFAULT_FIRMWARE"
+            assert entries[i].installer == "https://beashoko.github.io/april-os/"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match find_entry_index(entries, "no-such-package") {
+        .None => {}
+        .Some(_) => {
+            assert false
+        }
+    }
+}
+
+test "sha256 prefix and verification" {
+    let abc = std.bytes.of_str("abc")
+    assert sha256_prefix(abc) == "ba7816bf8f01cfea"
+    assert hash_matches(abc, "ba7816bf8f01cfea")
+    assert !hash_matches(abc, "0000000000000000")
+    assert !hash_matches(abc, "BA7816BF8F01CFEA")
+}
+
+test "parse fetch arguments" {
+    match parse_fetch_args(["386dx", "a22", "--json", "--cache", "/tmp/fm1"]) {
+        FetchParse.Fetch { ids, all, json, cache } => {
+            assert ids.len() == 2u64
+            assert ids[0] == "386dx"
+            assert ids[1] == "a22"
+            assert !all
+            assert json
+            match cache {
+                .Some(dir) => {
+                    assert dir == "/tmp/fm1"
+                }
+                .None => {
+                    assert false
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fetch_args(["--all"]) {
+        FetchParse.Fetch { ids, all, json, cache } => {
+            assert ids.is_empty()
+            assert all
+            assert !json
+            assert cache is .None
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fetch_args(["--cache=/tmp/x", "--json"]) {
+        FetchParse.Fetch { ids, all, json, cache } => {
+            assert ids.is_empty()
+            assert !all
+            assert json
+            match cache {
+                .Some(dir) => {
+                    assert dir == "/tmp/x"
+                }
+                .None => {
+                    assert false
+                }
+            }
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fetch_args(["--help"]) {
+        FetchParse.Help => {}
+        _ => {
+            assert false
+        }
+    }
+    match parse_fetch_args(["--cache"]) {
+        FetchParse.Usage { .. } => {}
+        _ => {
+            assert false
+        }
+    }
+    match parse_fetch_args(["--nope"]) {
+        FetchParse.Usage { .. } => {}
+        _ => {
+            assert false
+        }
+    }
+    match parse_fetch_args([]) {
+        FetchParse.Fetch { ids, all, json, cache } => {
+            assert ids.is_empty()
+            assert !all
+            assert !json
+            assert cache is .None
+        }
+        _ => {
+            assert false
+        }
+    }
+}

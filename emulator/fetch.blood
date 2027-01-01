@@ -1,0 +1,398 @@
+namespace emulator
+
+pub const FETCH_USAGE: str = "usage: fm1 fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n  ID...       catalogue package ids to fetch\n  --all       fetch every catalogue package\n  --cache DIR cache directory (default: $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --json      print machine-readable JSON\n"
+
+@derive(std.Json)
+pub struct FetchResult {
+    id: str
+    status: str
+    path: str
+    hash: str
+    bytes: u64
+    @std.Json(omit_empty) actual: str
+    @std.Json(omit_empty) reason: str
+}
+
+pub enum FetchParse {
+    Help,
+    Usage { message: str },
+    Fetch { ids: Vec<str>, all: bool, json: bool, cache: Option<str> },
+}
+
+pub fn parse_fetch_args(args: [str]) -> FetchParse {
+    let ids = Vec.new<str>()
+    let all = false
+    let json = false
+    let cache: Option<str> = .None
+    let i = 0u64
+    let n = args.len()
+    while i < n {
+        let a = args[i]
+        if a == "--help" || a == "-h" {
+            return FetchParse.Help
+        } else if a == "--all" {
+            all = true
+        } else if a == "--json" {
+            json = true
+        } else if a == "--cache" {
+            if i + 1u64 >= n {
+                return FetchParse.Usage { message: "--cache needs a directory" }
+            }
+            i = i + 1u64
+            let dir = args[i]
+            if dir.is_empty() {
+                return FetchParse.Usage { message: "--cache needs a non-empty directory" }
+            }
+            cache = .Some(dir.clone())
+        } else if a.starts_with("--cache=") {
+            let dir = a[8..a.len()]
+            if dir.is_empty() {
+                return FetchParse.Usage { message: "--cache= needs a non-empty directory" }
+            }
+            cache = .Some(dir.clone())
+        } else if a.starts_with("-") {
+            return FetchParse.Usage { message: "unknown option '$a'" }
+        } else {
+            ids.push(a.clone())
+        }
+        i = i + 1u64
+    }
+    FetchParse.Fetch { ids: ids, all: all, json: json, cache: cache }
+}
+
+pub fn find_entry_index(entries: [CatalogueEntry], id: str) -> Option<u64> {
+    let i = 0u64
+    let n = entries.len()
+    while i < n {
+        if entries[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+pub fn sha256_prefix(bytes: [u8]) -> str {
+    let digest = std.crypto.sha256(bytes)
+    let full = std.enc.hex_32(digest)
+    full[0..16].clone()
+}
+
+pub fn hash_matches(bytes: [u8], expected: str) -> bool {
+    sha256_prefix(bytes) == expected
+}
+
+fn cache_file_name(entry: CatalogueEntry) -> str {
+    "${entry.id}-${entry.package}.fwsc"
+}
+
+fn make_result(
+    entry: CatalogueEntry,
+    status: str,
+    path: str,
+    bytes: u64,
+    actual: str,
+    reason: str,
+) -> FetchResult {
+    FetchResult {
+        id: entry.id.clone(),
+        status: status.clone(),
+        path: path.clone(),
+        hash: entry.package.clone(),
+        bytes: bytes,
+        actual: actual.clone(),
+        reason: reason.clone(),
+    }
+}
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return .None
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return .None } }
+    .Some(bytes)
+}
+
+fn remove_if_exists(path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+fn unknown_id_reason(entries: [CatalogueEntry], id: str) -> str {
+    let msg = "unknown package id '$id'."
+    let n = entries.len()
+    let i = 0u64
+    let shown = 0u64
+    while i < n && shown < 3u64 {
+        if entries[i].id.contains(id) {
+            msg.push(" did you mean '")
+            msg.push(entries[i].id)
+            msg.push("'?")
+            shown = shown + 1u64
+        }
+        i = i + 1u64
+    }
+    msg.push(" Available (")
+    std.text.push_u64(mut msg, n)
+    msg.push("):")
+    let limit = if n < 8u64 { n } else { 8u64 }
+    let j = 0u64
+    while j < limit {
+        msg.push(" ")
+        msg.push(entries[j].id)
+        j = j + 1u64
+    }
+    if n > limit {
+        msg.push(" ...")
+    }
+    msg.push("; try 'fm1 fetch --all' for every package")
+    msg
+}
+
+pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
+    let filename = cache_file_name(entry)
+    let final_path = std.path.join(cache_dir, filename)
+
+    // Reuse a cached package only when its bytes match the pinned prefix.
+    let cached = read_file(final_path)
+    if cached is .Some(bytes) {
+        let actual = sha256_prefix(bytes)
+        if actual == entry.package {
+            let n = bytes.len()
+            return make_result(entry, "kept", final_path, n, "", "")
+        }
+        // Never leave a hash-mismatched package in the cache.
+        remove_if_exists(final_path)
+    }
+
+    // Entries without a pinned package URL cannot be fetched yet.
+    if !entry.embedded.is_empty() {
+        let reason = "embedded installer not yet supported (embedded: ${entry.embedded} at ${entry.installer})"
+        return make_result(entry, "gap", final_path, 0u64, "", reason)
+    }
+    if entry.url.is_empty() {
+        let reason = if entry.hub.is_empty() {
+            "no download URL for this entry"
+        } else {
+            "hub-only entry not yet supported (hub: ${entry.hub})"
+        }
+        return make_result(entry, "gap", final_path, 0u64, "", reason)
+    }
+
+    // Download beside the final path so the verified rename is atomic.
+    try { std.sys.Fs.make_dir_all(cache_dir)? } catch { e => {
+        let reason = "cannot create cache directory $cache_dir: $e"
+        return make_result(entry, "failed", final_path, 0u64, "", reason)
+    } }
+    let seed = std.sys.Fs.temp_seed(final_path)
+    let pid = seed.0
+    let nonce = seed.1
+    let temp_path = "${final_path}.${pid}.${nonce}.part"
+    remove_if_exists(temp_path)
+
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--retry")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "20")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, temp_path)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, entry.url)
+
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => {
+        remove_if_exists(temp_path)
+        let reason = "cannot run curl: $e"
+        return make_result(entry, "failed", final_path, 0u64, "", reason)
+    } }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    let http = out.stdout.trim().clone()
+    if !ok {
+        remove_if_exists(temp_path)
+        let reason = if http == "404" {
+            "pinned package unavailable (HTTP 404): ${entry.url}"
+        } else if !http.is_empty() && http != "000" {
+            "pinned package download failed (HTTP $http): ${entry.url}"
+        } else {
+            let err = out.stderr.trim().clone()
+            "curl failed for ${entry.url}: $err"
+        }
+        return make_result(entry, "failed", final_path, 0u64, "", reason)
+    }
+
+    // Verify the bytes before exposing them at the final path.
+    let downloaded = read_file(temp_path)
+    if downloaded is .Some(bytes) {
+        let actual = sha256_prefix(bytes)
+        let n = bytes.len()
+        if actual != entry.package {
+            remove_if_exists(temp_path)
+            let reason = "hash mismatch: expected ${entry.package}, got $actual"
+            return make_result(entry, "failed", final_path, 0u64, actual, reason)
+        }
+        try { std.sys.Fs.rename(temp_path, final_path)? } catch { e => {
+            remove_if_exists(temp_path)
+            let reason = "cannot store $final_path: $e"
+            return make_result(entry, "failed", final_path, 0u64, actual, reason)
+        } }
+        return make_result(entry, "fetched", final_path, n, "", "")
+    }
+    remove_if_exists(temp_path)
+    let reason = "download completed but temporary file $temp_path is missing"
+    make_result(entry, "failed", final_path, 0u64, "", reason)
+}
+
+fn resolve_cache_dir(flag: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if flag is .Some(dir) {
+        return .Some(dir.clone())
+    }
+    if std.sys.Env.var_non_empty("FM1_CACHE") is .Some(v) {
+        return .Some(v.clone())
+    }
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(v) {
+        return .Some(std.path.join(v, "fm1/packages"))
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(v) {
+        return .Some(std.path.join(v, ".cache/fm1/packages"))
+    }
+    .None
+}
+
+pub fn say(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn fetch_with_cache(ids: [str], all: bool, json: bool, cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cat_result = try load_catalogue()
+    match cat_result {
+        .Ok(entries) => {
+            let results = Vec.new<FetchResult>()
+            if all {
+                let i = 0u64
+                let n = entries.len()
+                while i < n {
+                    let res = fetch_one(entries[i], cache_dir)
+                    results.push(move res)
+                    i = i + 1u64
+                }
+            } else {
+                let i = 0u64
+                let n = ids.len()
+                while i < n {
+                    let id = ids[i]
+                    match find_entry_index(entries, id) {
+                        .Some(idx) => {
+                            let res = fetch_one(entries[idx], cache_dir)
+                            results.push(move res)
+                        }
+                        .None => {
+                            let reason = unknown_id_reason(entries, id)
+                            let res = FetchResult {
+                                id: id.clone(),
+                                status: "failed",
+                                path: "",
+                                hash: "",
+                                bytes: 0u64,
+                                actual: "",
+                                reason: reason,
+                            }
+                            results.push(move res)
+                        }
+                    }
+                    i = i + 1u64
+                }
+            }
+
+            let fetched = 0u64
+            let kept = 0u64
+            let failed = 0u64
+            let gaps = 0u64
+            let k = 0u64
+            let m = results.len()
+            while k < m {
+                let st = results[k].status
+                if st == "fetched" {
+                    fetched = fetched + 1u64
+                } else if st == "kept" {
+                    kept = kept + 1u64
+                } else if st == "gap" {
+                    gaps = gaps + 1u64
+                } else {
+                    failed = failed + 1u64
+                }
+                k = k + 1u64
+            }
+
+            if json {
+                let text = std.json.encode<Vec<FetchResult>>(results)
+                say(text)
+                say("\n")
+            } else {
+                let p = 0u64
+                while p < results.len() {
+                    let r = results[p]
+                    if r.status == "fetched" {
+                        say("fetched ${r.id} ${r.hash} ${r.path} (${r.bytes} bytes)\n")
+                    } else if r.status == "kept" {
+                        say("kept ${r.id} ${r.hash} ${r.path} (${r.bytes} bytes)\n")
+                    } else if r.status == "gap" {
+                        say("gap ${r.id}: ${r.reason}\n")
+                    } else {
+                        say("failed ${r.id}: ${r.reason}\n")
+                    }
+                    p = p + 1u64
+                }
+                say("fetched $fetched, kept $kept, failed $failed, gaps $gaps; cache $cache_dir\n")
+            }
+
+            if failed > 0u64 {
+                return 1u8
+            }
+            if gaps > 0u64 {
+                return 3u8
+            }
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fm1 fetch: cannot load built-in catalogue: $e")
+            1u8
+        }
+    }
+}
+
+pub fn fetch_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let parsed = parse_fetch_args(args)
+    match parsed {
+        FetchParse.Help => {
+            say(FETCH_USAGE)
+            0u8
+        }
+        FetchParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 fetch: $message")
+            std.sys.Stdio.eprintln(FETCH_USAGE)
+            2u8
+        }
+        FetchParse.Fetch { ids, all, json, cache } => {
+            if !all && ids.is_empty() {
+                std.sys.Stdio.eprintln(FETCH_USAGE)
+                return 2u8
+            }
+            let cache_opt = resolve_cache_dir(cache)
+            match cache_opt {
+                .Some(cache_dir) => fetch_with_cache(ids, all, json, cache_dir),
+                .None => {
+                    std.sys.Stdio.eprintln("fm1 fetch: cannot determine cache directory; use --cache DIR or set FM1_CACHE, XDG_CACHE_HOME or HOME")
+                    1u8
+                }
+            }
+        }
+    }
+}
