@@ -25,7 +25,9 @@ blood run emulator.main
 blood run emulator.main -- fetch 386dx a22  # fetch + verify packages into the cache (--cache, FM1_CACHE, ~/.cache/fm1/packages)
 blood run emulator.main -- run app.fwsc --steps 100 --json  # step-2 CPU run, JSON result and canonical state hash
 blood run emulator.main -- run prog.bin --raw --entry 0x01C30000 --steps 10 --json
-blood run emulator.main -- fw build firmware.blink.entry  # Blood firmware -> build/fw/fw.elf + fw.bin (devshell provides pi32v2-llvm)
+blood run emulator.main -- fw build firmware.blink.entry --fwsc  # Blood firmware -> build/fw/fw.{elf,bin,fwsc} (devshell provides pi32v2-llvm)
+blood run emulator.main -- run build/fw/fw.fwsc --steps 100000 --json
+nix build .#firmware-blink        # hermetic Blood firmware build (fw.elf/fw.bin/fw.fwsc)
 nix build                 # ./result/bin/fm1
 nix run
 nix flake check -L        # tests in the Nix sandbox

@@ -29,7 +29,10 @@ Inside `nix develop` (the devshell puts `pi32v2-llvm` on the path and sets
 
 ```sh
 fm1 fw build firmware.blink.entry             # -> build/fw/fw.elf, build/fw/fw.bin
+fm1 fw build firmware.blink.entry --fwsc      # also -> build/fw/fw.fwsc (installable package)
 fm1 run build/fw/fw.bin --raw --entry 0x02000120 --steps 100000 --json
+fm1 run build/fw/fw.fwsc --steps 100000 --json
+nix build .#firmware-blink                    # hermetic Nix package of the above
 ```
 
 Or from source without installing:
@@ -103,5 +106,8 @@ program when an entry is selected.
   the TLS address intrinsic with a normal global and `mmio.c` supplies the
   no-op hooks and TLS storage. Keep module constants simple for now.
 - Trap paths (`__blood_trap_*`) are not linked yet; use wrapping arithmetic.
-- Output is `fw.elf`/`fw.bin`; `.fwsc` packaging and ELF loading in
-  `fm1 run` are later steps.
+- Output is `fw.elf`/`fw.bin` (and `fw.fwsc` with `--fwsc`, built by
+  `package.wrap_app`). ELF loading in `fm1 run` is a later step; use
+  `fw.bin --raw` or `fw.fwsc`.
+- Packages have no type-101 resource region or type-102 extra region yet;
+  self-contained app images work.
