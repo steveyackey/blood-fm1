@@ -24,6 +24,8 @@
             version = "0.1.0";
             src = ./.;
             programs = [ { name = "fm1"; entry = "emulator.main"; } ];
+            # Host compiler: LLVM 22 (see docs/emulator/README.md, LLVM: stay current).
+            llvmPackages = pkgs.llvmPackages_22;
             # After `blood pkg add` creates package.lock, build once with
             # `pkgCacheHash = pkgs.lib.fakeHash;`, then paste the hash Nix prints.
             # pkgCacheHash = "sha256-…";
@@ -37,6 +39,7 @@
             pname = "blood-fm1";
             version = "0.1.0";
             src = ./.;
+            llvmPackages = pkgs.llvmPackages_22;
           };
         }
       );
@@ -47,6 +50,7 @@
             # Link the version-matched Blood agent skill into .claude/skills
             # and .agents/skills on shell entry.
             installSkill = true;
+            llvmPackages = pkgs.llvmPackages_22;
           };
         }
       );

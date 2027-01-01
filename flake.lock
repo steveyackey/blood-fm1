@@ -5,11 +5,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1798829586,
-        "narHash": "sha256-PUkO4YC6NgSbPStOH1p5vwxJ4uYawS71Rxgw1XnCyzc=",
+        "lastModified": 1798831177,
+        "narHash": "sha256-G6SgBV2s/cDpa3Y5o7l3ynmgN+2tdK1aSIpYqkXr6Fc=",
         "owner": "steveyackey",
         "repo": "blood-nix",
-        "rev": "2fda98afe65f30c3fd68f0c28d50e44f64f014eb",
+        "rev": "624192b4e94268072054e455bca1d950d7bc076f",
         "type": "github"
       },
       "original": {
