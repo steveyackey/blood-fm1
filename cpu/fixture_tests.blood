@@ -1,0 +1,321 @@
+namespace cpu
+
+// Tests for the committed hardware-replay fixture and its pure parser.
+// These use `std.sys.Fs` (cpu/package.blood has `test_caps: [.Fs]`); the fixture path is
+// relative to the workspace root, where `blood test` runs.  No Python or recording files
+// are needed at test time.
+
+fn fixture_load() -> ReplayFixture needs { std.sys.Fs } fails { std.sys.IoError, FixtureError } {
+    let bytes = std.sys.Fs.read("cpu/fixtures/hw_replay.bin")?
+    parse_replay_fixture(bytes.view_of())?
+}
+
+fn fixture_expected_group(name: str) -> u64 {
+    match name {
+        "dsp" => 5647u64,
+        "memory" => 1794u64,
+        "branches" => 1552u64,
+        "fpu" => 856u64,
+        "multiply" => 848u64,
+        "arithmetic" => 775u64,
+        "shifts" => 758u64,
+        "stack" => 408u64,
+        "logic" => 373u64,
+        "bitops" => 286u64,
+        "constants" => 185u64,
+        "moves" => 173u64,
+        "cache" => 48u64,
+        "control" => 30u64,
+        "jumps" => 24u64,
+        "returns" => 12u64,
+        _ => 0u64,
+    }
+}
+
+@overflow(wrap)
+fn fixture_batch_hash(fx: ReplayFixture, b: u16) -> u64 {
+    let h = 0xCBF29CE484222325u64
+    let i = 0u64
+    while i < FIXTURE_BATCH_WORDS {
+        h = (h ^ fx.batch_word(b, i).to_u64()) * 0x100000001B3u64
+        i = i + 1u64
+    }
+    h
+}
+
+test "replay fixture header, counts and run labels" {
+    provide { std.sys.Host } {
+        let fx = fixture_load()?
+        assert fx.case_count() == 13769u64
+        assert fx.form_count() == 975u64
+        assert fx.run_count() == 6u64
+        assert fx.string_count() == 981u64
+        assert fx.batch_count() == 121u64
+        assert fx.bytes_len() > 1000000u64
+        assert fx.bytes_len() < 2u64 * 1024u64 * 1024u64
+        assert fx.run_name(0u8) == "fm1-2026-10-24"
+        assert fx.run_name(1u8) == "fm1-2026-10-24-v2"
+        assert fx.run_name(2u8) == "fm1-2026-10-24-v3"
+        assert fx.run_name(3u8) == "fm1-2026-10-24-v4"
+        assert fx.run_name(4u8) == "fm1-2026-10-24-v5"
+        assert fx.run_name(5u8) == "fm1-2026-11-14-bit12"
+        assert fx.run_name(6u8) == ""
+        assert fx.form_id(0u16) == "add.rrr.l"
+        assert fx.form_id(975u16) == ""
+        assert fx.batch(0u16).word_count == FIXTURE_BATCH_WORDS
+    }
+}
+
+test "replay fixture cases, runs, categories and deduplicated batches" {
+    provide { std.sys.Host } {
+        let fx = fixture_load()?
+        let per_run = Vec.filled<u64>(6u64, 0u64)
+        let groups = Vec.filled<u64>(16u64, 0u64)
+        let isa_forms = Vec.filled<u16>(fx.form_count(), 0u16)
+        let fi = 0u64
+        while fi < fx.form_count() {
+            let isa_f = isa.form_by_id(fx.form_id(fi.to_u16())) ?? 65535u16
+            assert isa_f != 65535u16
+            isa_forms[fi] = isa_f
+            fi = fi + 1u64
+        }
+        let fmt1 = 0u64
+        let fmt2 = 0u64
+        let pairs = 0u64
+        let tolerance = 0u64
+        let history = 0u64
+        let undecoded = 0u64
+        let max_code = 0u64
+        let i = 0u64
+        while i < fx.case_count() {
+            let c = fx.case(i)
+            assert c.index == i
+            assert c.form.to_u64() < fx.form_count()
+            assert c.run.to_u64() < fx.run_count()
+            assert (c.flags & 0x1Fu8) == c.flags
+            assert c.code_len >= 2u8 && c.code_len <= 8u8
+            if c.code_len.to_u64() > max_code {
+                max_code = c.code_len.to_u64()
+            }
+            per_run[c.run.to_u64()] = per_run[c.run.to_u64()] + 1u64
+            let isa_f = isa_forms[c.form.to_u64()]
+            groups[isa.form_group(isa_f).to_u64()] = groups[isa.form_group(isa_f).to_u64()] + 1u64
+            if c.is_format2() {
+                fmt2 = fmt2 + 1u64
+                assert c.batch.to_u64() < fx.batch_count()
+                assert c.rets_out & 0x07FFFFFEu32 == c.rets_out
+                assert c.exit == 0u8 || c.exit == 1u8
+            } else {
+                fmt1 = fmt1 + 1u64
+                assert c.batch == 0u16
+                assert c.exit == 0u8
+                assert c.sp_in == FMT1_SP && c.sp_out == FMT1_SP
+                assert c.rets_in == 0u32 && c.rets_out == 0u32
+                assert c.stub == FMT1_STUB && c.scratch == FMT1_SP
+                assert c.mem_count == 0u8
+            }
+            if c.is_pair() {
+                pairs = pairs + 1u64
+            }
+            if c.is_copex_tolerance() {
+                tolerance = tolerance + 1u64
+            }
+            if c.is_copex_history() {
+                history = history + 1u64
+            }
+            if c.is_undecoded() {
+                undecoded = undecoded + 1u64
+            }
+            i = i + 1u64
+        }
+        assert per_run[0u64] == 6204u64
+        assert per_run[1u64] == 5025u64
+        assert per_run[2u64] == 2284u64
+        assert per_run[3u64] == 36u64
+        assert per_run[4u64] == 28u64
+        assert per_run[5u64] == 192u64
+        let g = 0u64
+        while g < 16u64 {
+            assert groups[g] == fixture_expected_group(isa.group_name(g.to_u8()))
+            g = g + 1u64
+        }
+        assert fmt1 == 6204u64
+        assert fmt2 == 7565u64
+        assert pairs == 2304u64
+        assert tolerance == 318u64
+        assert history == 46u64
+        assert undecoded == 48u64
+        assert max_code == 6u64
+
+        // Every interned form id is distinct.
+        let ids = Map.new<str, u64>()
+        let f = 0u64
+        while f < fx.form_count() {
+            let id = fx.form_id(f.to_u16())
+            assert !ids.contains(id)
+            ids.insert(id, f)
+            f = f + 1u64
+        }
+        assert ids.len() == 975u64
+
+        // Pattern batches are deduplicated by content (hash keeps this cheap; a collision is
+        // still checked by the generator, which compares the exact bytes).
+        let hashes = Map.new<u64, u64>()
+        let b = 0u64
+        while b < fx.batch_count() {
+            let h = fixture_batch_hash(fx, b.to_u16())
+            assert !hashes.contains(h)
+            hashes.insert(h, b)
+            b = b + 1u64
+        }
+        assert hashes.len() == 121u64
+    }
+}
+
+test "known replay cases match the raw recordings" {
+    provide { std.sys.Host } {
+        let fx = fixture_load()?
+
+        // First kept record: fm1-2026-10-24/followup-p.jsonl, format 1.
+        let c0 = fx.case(0u64)
+        assert fx.form_id(c0.form) == "add.rrr.l"
+        assert c0.flags == 0u8
+        assert c0.run == 0u8
+        assert c0.code_len == 4u8
+        assert fx.code_byte(c0, 0u64) == 0xB4u8
+        assert fx.code_byte(c0, 1u64) == 0xE0u8
+        assert fx.code_byte(c0, 2u64) == 0x60u8
+        assert fx.code_byte(c0, 3u64) == 0xC0u8
+        assert fx.code_byte(c0, 4u64) == 0u8
+        assert c0.flags_in == 5u8 && c0.flags_out == 6u8
+        assert fx.reg_in(c0, 0u64) == 2u32
+        assert fx.reg_in(c0, 12u64) == 1u32
+        assert fx.reg_in(c0, 14u64) == 65535u32
+        assert fx.changed_count(c0) == 1u64
+        assert c0.changed_mask == 0x1000u16
+        assert fx.out_reg(c0, 12u64) == 0u32
+        assert fx.out_reg(c0, 0u64) == 2u32
+        assert !c0.is_format2()
+        assert c0.sp_in == FMT1_SP && c0.sp_out == FMT1_SP
+        assert c0.rets_in == 0u32 && c0.rets_out == 0u32
+        assert c0.stub == FMT1_STUB && c0.scratch == FMT1_SP
+        assert c0.batch == 0u16 && c0.mem_count == 0u8
+
+        // First format-2 record after the format-1 wave: fm1-2026-10-24-v2/followup5-b.jsonl bc.cc.
+        let c1 = fx.case(6204u64)
+        assert fx.form_id(c1.form) == "bc.cc"
+        assert c1.is_format2() && !c1.is_pair()
+        assert c1.run == 1u8
+        assert c1.code_len == 4u8 && c1.code == 0x0002E9C0u64
+        assert c1.flags_in == 1u8 && c1.flags_out == 1u8
+        assert c1.sp_in == 0x01C2A1D0u32 && c1.sp_out == 0x01C2A1D0u32
+        assert c1.rets_in == 0x01C28230u32 && c1.rets_out == 0x01C28230u32
+        assert c1.stub == 0x01C282ECu32 && c1.scratch == 0x01C29E50u32
+        assert c1.batch == 0u16 && c1.exit == 1u8
+        assert fx.changed_count(c1) == 0u64 && c1.mem_count == 0u8
+
+        // A parallel pair with a partner store: fm1-2026-10-24-v3/iffstate.jsonl mov.rr.p + st.w.
+        let c2 = fx.case(11257u64)
+        assert fx.form_id(c2.form) == "mov.rr.p"
+        assert c2.is_format2() && c2.is_pair()
+        assert c2.code_len == 4u8
+        assert fx.code_byte(c2, 0u64) == 0x24u8 && fx.code_byte(c2, 1u64) == 0xD6u8
+        assert fx.code_byte(c2, 2u64) == 0xB4u8 && fx.code_byte(c2, 3u64) == 0x64u8
+        assert fx.code_byte(c2, 4u64) == 0u8
+        assert fx.reg_in(c2, 2u64) == 127u32
+        assert fx.changed_count(c2) == 1u64 && c2.changed_mask == 0x0010u16
+        assert fx.out_reg(c2, 4u64) == 127u32
+        assert c2.sp_in == 0x01C2A0E0u32 && c2.sp_out == 0x01C2A0E0u32
+        assert c2.rets_in == 0x01C28230u32 && c2.rets_out == 0x01C28230u32
+        assert c2.stub == 0x01C282ECu32 && c2.scratch == 0x01C29D60u32
+        assert c2.batch == 79u16 && c2.exit == 0u8
+        assert c2.mem_count == 1u8
+        assert fx.mem_addr(c2, 0u64) == 0x01C29E70u32
+        assert fx.mem_value(c2, 0u64) == 31u32
+        // the return slot (sp_in - 4) is the stub address; other words come from batch 79
+        assert fx.initial_scratch_word(c2, 223u64) == c2.stub
+        assert fx.initial_scratch_word(c2, 68u64) == fx.batch_word(79u16, 68u64)
+
+        // copex modes: n&31 in 0..14/16..30 is tolerance-comparable; 15/31 is history-dependent.
+        let tol = fx.case(575u64)
+        assert fx.form_id(tol.form) == "copex.ppi"
+        assert tol.is_copex_tolerance() && !tol.is_copex_history()
+        assert tol.code_len == 4u8 && fx.code_byte(tol, 2u64) == 0x00u8
+        assert fx.changed_count(tol) == 2u64
+        assert fx.out_reg(tol, 0u64) == 536870912u32
+        assert fx.out_reg(tol, 1u64) == 0u32
+        let hist = fx.case(610u64)
+        assert fx.form_id(hist.form) == "copex.ppi"
+        assert hist.is_copex_history() && !hist.is_copex_tolerance()
+        assert fx.code_byte(hist, 2u64) == 0x0Fu8
+        assert fx.out_reg(hist, 0u64) == 0u32 && fx.out_reg(hist, 1u64) == 0u32
+
+        // Last run: fm1-2026-11-14-bit12 ld.d.sp.l, including the optional undecoded note flag.
+        let c3 = fx.case(13577u64)
+        assert fx.form_id(c3.form) == "ld.d.sp.l"
+        assert c3.run == 5u8 && c3.is_format2()
+        assert c3.code_len == 4u8 && c3.code == 0x8030E9D0u64
+        assert c3.sp_in == 0x01C221F4u32 && c3.sp_out == 0x01C221F4u32
+        assert c3.rets_in == 0x01C20230u32 && c3.rets_out == 0x01C20230u32
+        assert c3.stub == 0x01C203A8u32 && c3.scratch == 0x01C21E74u32
+        assert c3.batch == 8u16 && c3.exit == 0u8
+        assert c3.changed_mask == 0x0300u16
+        assert fx.out_reg(c3, 8u64) == 29491760u32
+        assert fx.out_reg(c3, 9u64) == 29491760u32
+        assert fx.initial_scratch_word(c3, 223u64) == c3.stub
+        let c4 = fx.case(13578u64)
+        assert fx.form_id(c4.form) == "ld.d.sp.l"
+        assert c4.is_undecoded() && c4.code_len == 4u8
+        assert c4.code == 0x9030E9D0u64
+    }
+}
+
+test "replay fixture parser rejects bad and truncated input" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("cpu/fixtures/hw_replay.bin")?
+
+        let short = try parse_replay_fixture(bytes.slice(0u64, 10u64).view_of())
+        let short_ok = match short {
+            .Err(e) => match e {
+                FixtureError.TooShort { len, need } => len == 10u64 && need == FIXTURE_HEADER_LEN,
+                _ => false,
+            },
+            .Ok(_) => false,
+        }
+        assert short_ok
+
+        let bad_magic = bytes.slice(0u64, 64u64)
+        bad_magic[0u64] = 0u8
+        let magic = try parse_replay_fixture(bad_magic.view_of())
+        let magic_ok = match magic {
+            .Err(e) => match e {
+                FixtureError.BadMagic { .. } => true,
+                _ => false,
+            },
+            .Ok(_) => false,
+        }
+        assert magic_ok
+
+        let bad_version = bytes.slice(0u64, 64u64)
+        bad_version[8u64] = 2u8
+        let version = try parse_replay_fixture(bad_version.view_of())
+        let version_ok = match version {
+            .Err(e) => match e {
+                FixtureError.BadVersion { version } => version == 2u32,
+                _ => false,
+            },
+            .Ok(_) => false,
+        }
+        assert version_ok
+
+        let truncated = try parse_replay_fixture(bytes.slice(0u64, bytes.len() - 1u64).view_of())
+        let truncated_ok = match truncated {
+            .Err(e) => match e {
+                FixtureError.Truncated { file_len, .. } => file_len == bytes.len() - 1u64,
+                _ => false,
+            },
+            .Ok(_) => false,
+        }
+        assert truncated_ok
+    }
+}
