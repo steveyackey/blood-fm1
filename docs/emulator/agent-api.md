@@ -190,7 +190,7 @@ the same recipes as a skill, with tool names in place of commands. Otherwise the
 Both arms have a shell and file access. B has no `fm1` on its path, and A has no `fm1` server. Neither can see the
 planted bug's source or the answers.
 
-**Tasks:** six small programs, each with one planted bug and one known answer.
+**Tasks:** six small programs, each with one known answer. Five have a planted bug.
 
 | Task | The agent must name |
 | --- | --- |
@@ -223,7 +223,8 @@ cost. Use the model and agent that will do the real work.
 3. Otherwise it is a tie, and A wins: there is less to maintain, it works in any agent with a shell, and it is the one
    Steve leans towards.
 
-Thirty runs per arm only show large differences, so treat a close result as a tie. If nearly every run succeeds in both arms, the tasks are too easy, so make them harder and run again.
+Thirty runs per arm only show large differences, so a smaller lead in tasks solved does not count under rule 1. If nearly
+every run succeeds in both arms, the tasks are too easy, so make them harder and run again.
 
 Commit the tasks, the scripts and a table of every run under `docs/emulator/ab-test/`. Read a few failed runs from each
 arm to learn what to fix in the winner. Then finish the winner, and delete the other front. The step 3 repeat can
