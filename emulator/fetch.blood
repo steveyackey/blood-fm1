@@ -1,6 +1,9 @@
 namespace emulator
 
-pub const FETCH_USAGE: str = "usage: fm1 fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n  ID...       catalogue package ids to fetch\n  --all       fetch every catalogue package\n  --cache DIR cache directory (default: $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --json      print machine-readable JSON\n"
+pub const FETCH_USAGE: str = "usage: fm1 fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n  ID...       catalogue package ids to fetch\n  --all       fetch every catalogue package\n  --cache DIR cache directory (default: $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --json      print machine-readable JSON summary and results\nStale pinned URLs fall back to The Firmware Hub's current package. Such 'updated' packages are stored under their actual hash prefix and their catalogue audio hash is unchecked.\n"
+
+pub const HUB_ORIGIN: str = "https://thefirmwarehub.com"
+pub const HUB_CATALOG_URL: str = "https://thefirmwarehub.com/catalog.json"
 
 @derive(std.Json)
 pub struct FetchResult {
@@ -8,9 +11,54 @@ pub struct FetchResult {
     status: str
     path: str
     hash: str
+    @std.Json(omit_empty) expected: str
     bytes: u64
     @std.Json(omit_empty) actual: str
     @std.Json(omit_empty) reason: str
+}
+
+@derive(std.Json)
+pub struct FetchSummary {
+    cache: str
+    fetched: u64
+    kept: u64
+    updated: u64
+    failed: u64
+    gaps: u64
+    @std.Json(omit_empty) note: str
+    results: Vec<FetchResult>
+}
+
+@derive(std.Json)
+pub struct HubEntry {
+    id: str
+    pkg: str
+    version: str = ""
+    sha256: str = ""
+}
+
+@derive(std.Json)
+pub struct HubCatalog {
+    firmwares: Vec<HubEntry>
+}
+
+pub struct HubState {
+    loaded: bool
+    entries: Vec<HubEntry>
+    error: str
+}
+
+pub struct CurlCapture {
+    ok: bool
+    http: str
+    body: str
+    error: str
+}
+
+pub struct CurlFile {
+    ok: bool
+    http: str
+    error: str
 }
 
 pub enum FetchParse {
@@ -82,8 +130,119 @@ pub fn hash_matches(bytes: [u8], expected: str) -> bool {
     sha256_prefix(bytes) == expected
 }
 
+pub fn cache_file_name_for(id: str, prefix: str) -> str {
+    "${id}-${prefix}.fwsc"
+}
+
 fn cache_file_name(entry: CatalogueEntry) -> str {
-    "${entry.id}-${entry.package}.fwsc"
+    cache_file_name_for(entry.id, entry.package)
+}
+
+pub fn resolve_hub_url(pkg: str) -> str {
+    if pkg.starts_with("https://") {
+        return pkg.clone()
+    }
+    if pkg.starts_with("/") {
+        return "${HUB_ORIGIN}${pkg}"
+    }
+    "${HUB_ORIGIN}/${pkg}"
+}
+
+pub fn find_hub_index(entries: [HubEntry], hub_id: str, fallback_id: str) -> Option<u64> {
+    let n = entries.len()
+    if !hub_id.is_empty() {
+        let i = 0u64
+        while i < n {
+            if entries[i].id == hub_id {
+                return .Some(i)
+            }
+            i = i + 1u64
+        }
+    }
+    if !fallback_id.is_empty() && fallback_id != hub_id {
+        let i = 0u64
+        while i < n {
+            if entries[i].id == fallback_id {
+                return .Some(i)
+            }
+            i = i + 1u64
+        }
+    }
+    .None
+}
+
+pub fn new_hub_state() -> HubState {
+    HubState { loaded: false, entries: Vec.new<HubEntry>(), error: "" }
+}
+
+pub fn split_curl_capture(raw: str) -> (str, str) {
+    let n = raw.len()
+    if n >= 3u64 {
+        let code = raw[n - 3u64..n].clone()
+        let body = raw[0..n - 3u64].clone()
+        (code, body)
+    } else {
+        ("", raw.clone())
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+pub fn extract_embedded_payload(html: str, var_name: str) -> Option<str> {
+    if var_name.is_empty() {
+        return .None
+    }
+    let n = html.len()
+    let name_len = var_name.len()
+    let pos = 0u64
+    while pos < n {
+        let idx = html.find_from(var_name, pos) ?? n
+        if idx >= n {
+            return .None
+        }
+        let before_ok = if idx == 0u64 { true } else { !is_ident_byte(html.byte(idx - 1u64)) }
+        let after = idx + name_len
+        let after_ok = if after >= n { true } else { !is_ident_byte(html.byte(after)) }
+        if before_ok && after_ok {
+            let j = after
+            while j < n && is_space_byte(html.byte(j)) {
+                j = j + 1u64
+            }
+            if j < n && html.byte(j) == 61u8 {
+                j = j + 1u64
+                while j < n && is_space_byte(html.byte(j)) {
+                    j = j + 1u64
+                }
+                if j < n {
+                    let quote = html.byte(j)
+                    if quote == 34u8 || quote == 39u8 {
+                        let start = j + 1u64
+                        let k = start
+                        while k < n && html.byte(k) != quote {
+                            k = k + 1u64
+                        }
+                        if k < n {
+                            return .Some(html[start..k].clone())
+                        }
+                        return .None
+                    }
+                }
+            }
+        }
+        pos = idx + name_len
+    }
+    .None
+}
+
+pub fn decode_embedded_base64(payload: str) -> Option<Vec<u8>> {
+    let decoded = try { std.enc.base64_decode_vec(payload, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => { return .None } }
+    .Some(decoded)
 }
 
 fn make_result(
@@ -99,8 +258,37 @@ fn make_result(
         status: status.clone(),
         path: path.clone(),
         hash: entry.package.clone(),
+        expected: "",
         bytes: bytes,
         actual: actual.clone(),
+        reason: reason.clone(),
+    }
+}
+
+pub fn updated_reason(pinned_reason: str, url: str, version: str) -> str {
+    let reason = "$pinned_reason; updated from $url"
+    if !version.is_empty() {
+        reason.push(" (version $version)")
+    }
+    reason.push("; catalogue audio hash unchecked")
+    reason
+}
+
+pub fn make_updated(
+    entry: CatalogueEntry,
+    path: str,
+    bytes: u64,
+    actual: str,
+    reason: str,
+) -> FetchResult {
+    FetchResult {
+        id: entry.id.clone(),
+        status: "updated",
+        path: path.clone(),
+        hash: actual.clone(),
+        expected: entry.package.clone(),
+        bytes: bytes,
+        actual: "",
         reason: reason.clone(),
     }
 }
@@ -154,7 +342,224 @@ fn unknown_id_reason(entries: [CatalogueEntry], id: str) -> str {
     msg
 }
 
-pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
+fn curl_capture(url: str) -> CurlCapture needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--retry")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "20")
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, url)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => {
+        return CurlCapture { ok: false, http: "", body: "", error: "cannot run curl: $e" }
+    } }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    let parts = split_curl_capture(out.stdout)
+    let http = parts.0
+    let body = parts.1
+    if ok {
+        return CurlCapture { ok: true, http: http, body: body, error: "" }
+    }
+    let err = out.stderr.trim().clone()
+    let error = if err.is_empty() { "curl failed (HTTP $http)" } else { err }
+    CurlCapture { ok: false, http: http, body: body, error: error }
+}
+
+fn curl_to_file(url: str, path: str) -> CurlFile needs { std.sys.Process } {
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--retry")
+    std.sys.arg(mut cmd, "3")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "20")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, path)
+    std.sys.arg(mut cmd, "-w")
+    std.sys.arg(mut cmd, "%{http_code}")
+    std.sys.arg(mut cmd, url)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { e => {
+        return CurlFile { ok: false, http: "", error: "cannot run curl: $e" }
+    } }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    let http = out.stdout.trim().clone()
+    if ok {
+        return CurlFile { ok: true, http: http, error: "" }
+    }
+    let err = out.stderr.trim().clone()
+    let error = if err.is_empty() { "curl failed (HTTP $http)" } else { err }
+    CurlFile { ok: false, http: http, error: error }
+}
+
+fn ensure_hub_loaded(mut state: HubState) needs { std.sys.Process } {
+    if state.loaded {
+        return
+    }
+    state.loaded = true
+    let cap = curl_capture(HUB_CATALOG_URL)
+    if !cap.ok {
+        state.error = if cap.http == "404" {
+            "Firmware Hub catalog unavailable (HTTP 404): $HUB_CATALOG_URL"
+        } else if !cap.http.is_empty() && cap.http != "000" {
+            "Firmware Hub catalog download failed (HTTP ${cap.http})"
+        } else {
+            "cannot fetch Firmware Hub catalog: ${cap.error}"
+        }
+        return
+    }
+    let decoded = try { std.json.decode<HubCatalog>(cap.body)? } catch { e => {
+        state.error = "cannot parse Firmware Hub catalog: $e"
+        return
+    } }
+    state.entries = decoded.firmwares
+}
+
+fn fetch_embedded(
+    entry: CatalogueEntry,
+    cache_dir: str,
+    final_path: str,
+) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
+    if entry.installer.is_empty() {
+        let reason = "embedded installer has no installer URL"
+        return make_result(entry, "gap", final_path, 0u64, "", reason)
+    }
+    let cap = curl_capture(entry.installer)
+    if !cap.ok {
+        let reason = if cap.http == "404" {
+            "embedded installer unavailable (HTTP 404): ${entry.installer}"
+        } else if !cap.http.is_empty() && cap.http != "000" {
+            "embedded installer download failed (HTTP ${cap.http}): ${entry.installer}"
+        } else {
+            "cannot fetch embedded installer ${entry.installer}: ${cap.error}"
+        }
+        return make_result(entry, "failed", final_path, 0u64, "", reason)
+    }
+    let payload = match extract_embedded_payload(cap.body, entry.embedded) {
+        .Some(p) => p,
+        .None => {
+            let reason = "embedded variable '${entry.embedded}' not found in installer page: ${entry.installer}"
+            return make_result(entry, "failed", final_path, 0u64, "", reason)
+        }
+    }
+    let decoded = match decode_embedded_base64(payload) {
+        .Some(bytes) => bytes,
+        .None => {
+            let reason = "embedded variable '${entry.embedded}' is not valid base64: ${entry.installer}"
+            return make_result(entry, "failed", final_path, 0u64, "", reason)
+        }
+    }
+    let actual = sha256_prefix(decoded)
+    let n = decoded.len()
+    if actual != entry.package {
+        let reason = "embedded package hash mismatch: expected ${entry.package}, got $actual"
+        return make_result(entry, "failed", final_path, 0u64, actual, reason)
+    }
+    try { std.sys.Fs.make_dir_all(cache_dir)? } catch { e => {
+        let reason = "cannot create cache directory $cache_dir: $e"
+        return make_result(entry, "failed", final_path, 0u64, actual, reason)
+    } }
+    try { std.sys.Fs.write_atomic(final_path, decoded)? } catch { e => {
+        let reason = "cannot store $final_path: $e"
+        return make_result(entry, "failed", final_path, 0u64, actual, reason)
+    } }
+    make_result(entry, "fetched", final_path, n, "", "")
+}
+
+fn fetch_hub_updated(
+    entry: CatalogueEntry,
+    cache_dir: str,
+    mut hub: HubState,
+    pinned_reason: str,
+) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
+    let pinned_path = std.path.join(cache_dir, cache_file_name(entry))
+    ensure_hub_loaded(mut hub)
+    if !hub.error.is_empty() {
+        let reason = "$pinned_reason; hub fallback failed: ${hub.error}"
+        return make_result(entry, "failed", pinned_path, 0u64, "", reason)
+    }
+    let hub_name = if entry.hub.is_empty() { entry.id } else { entry.hub }
+    match find_hub_index(hub.entries, entry.hub, entry.id) {
+        .None => {
+            let reason = "$pinned_reason; hub fallback failed: no Firmware Hub catalog entry for '$hub_name'"
+            make_result(entry, "failed", pinned_path, 0u64, "", reason)
+        }
+        .Some(idx) => {
+            let he = hub.entries[idx]
+            if he.pkg.is_empty() {
+                let reason = "$pinned_reason; hub fallback failed: catalog entry '$hub_name' has no package URL"
+                return make_result(entry, "failed", pinned_path, 0u64, "", reason)
+            }
+            let url = resolve_hub_url(he.pkg)
+            let version = he.version.clone()
+            let hub_prefix = if he.sha256.len() >= 16u64 { he.sha256[0..16u64].clone() } else { "" }
+            if !hub_prefix.is_empty() {
+                let cached_path = std.path.join(cache_dir, cache_file_name_for(entry.id, hub_prefix))
+                let cached = read_file(cached_path)
+                if cached is .Some(bytes) {
+                    if hash_matches(bytes, hub_prefix) {
+                        let actual = sha256_prefix(bytes)
+                        let n = bytes.len()
+                        let reason = updated_reason(pinned_reason, url, version)
+                        return make_updated(entry, cached_path, n, actual, reason)
+                    }
+                    remove_if_exists(cached_path)
+                }
+            }
+            try { std.sys.Fs.make_dir_all(cache_dir)? } catch { e => {
+                let reason = "$pinned_reason; hub fallback failed: cannot create cache directory $cache_dir: $e"
+                return make_result(entry, "failed", pinned_path, 0u64, "", reason)
+            } }
+            let temp_base = std.path.join(cache_dir, "${entry.id}-hub.fwsc")
+            let seed = std.sys.Fs.temp_seed(temp_base)
+            let pid = seed.0
+            let nonce = seed.1
+            let temp_path = "${temp_base}.${pid}.${nonce}.part"
+            remove_if_exists(temp_path)
+            let out = curl_to_file(url, temp_path)
+            if !out.ok {
+                remove_if_exists(temp_path)
+                let detail = if out.http == "404" {
+                    "Hub package URL unavailable (HTTP 404): $url"
+                } else if !out.http.is_empty() && out.http != "000" {
+                    "Hub package download failed (HTTP ${out.http}): $url"
+                } else {
+                    "Hub package download failed for $url: ${out.error}"
+                }
+                let reason = "$pinned_reason; hub fallback failed: $detail"
+                return make_result(entry, "failed", pinned_path, 0u64, "", reason)
+            }
+            let downloaded = read_file(temp_path)
+            if downloaded is .Some(bytes) {
+                let actual = sha256_prefix(bytes)
+                let n = bytes.len()
+                let final_path = std.path.join(cache_dir, cache_file_name_for(entry.id, actual))
+                try { std.sys.Fs.rename(temp_path, final_path)? } catch { e => {
+                    remove_if_exists(temp_path)
+                    let reason = "$pinned_reason; hub fallback failed: cannot store $final_path: $e"
+                    return make_result(entry, "failed", pinned_path, 0u64, "", reason)
+                } }
+                let reason = updated_reason(pinned_reason, url, version)
+                return make_updated(entry, final_path, n, actual, reason)
+            }
+            remove_if_exists(temp_path)
+            let reason = "$pinned_reason; hub fallback failed: downloaded package file is missing"
+            make_result(entry, "failed", pinned_path, 0u64, "", reason)
+        }
+    }
+}
+
+pub fn fetch_one_with_hub(
+    entry: CatalogueEntry,
+    cache_dir: str,
+    mut hub: HubState,
+) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
     let filename = cache_file_name(entry)
     let final_path = std.path.join(cache_dir, filename)
 
@@ -169,10 +574,8 @@ pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { s
         remove_if_exists(final_path)
     }
 
-    // Entries without a pinned package URL cannot be fetched yet.
     if !entry.embedded.is_empty() {
-        let reason = "embedded installer not yet supported (embedded: ${entry.embedded} at ${entry.installer})"
-        return make_result(entry, "gap", final_path, 0u64, "", reason)
+        return fetch_embedded(entry, cache_dir, final_path)
     }
     if entry.url.is_empty() {
         let reason = if entry.hub.is_empty() {
@@ -194,39 +597,17 @@ pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { s
     let temp_path = "${final_path}.${pid}.${nonce}.part"
     remove_if_exists(temp_path)
 
-    let cmd = std.sys.command("curl")
-    std.sys.arg(mut cmd, "-fsSL")
-    std.sys.arg(mut cmd, "--retry")
-    std.sys.arg(mut cmd, "3")
-    std.sys.arg(mut cmd, "--connect-timeout")
-    std.sys.arg(mut cmd, "20")
-    std.sys.arg(mut cmd, "-o")
-    std.sys.arg(mut cmd, temp_path)
-    std.sys.arg(mut cmd, "-w")
-    std.sys.arg(mut cmd, "%{http_code}")
-    std.sys.arg(mut cmd, entry.url)
-
-    let out = try { std.sys.Process.run_status(cmd)? } catch { e => {
+    let out = curl_to_file(entry.url, temp_path)
+    if !out.ok {
         remove_if_exists(temp_path)
-        let reason = "cannot run curl: $e"
-        return make_result(entry, "failed", final_path, 0u64, "", reason)
-    } }
-    let ok = match out.status {
-        std.sys.Exit.Code { code } => code == 0u8,
-        _ => false,
-    }
-    let http = out.stdout.trim().clone()
-    if !ok {
-        remove_if_exists(temp_path)
-        let reason = if http == "404" {
+        let pinned_reason = if out.http == "404" {
             "pinned package unavailable (HTTP 404): ${entry.url}"
-        } else if !http.is_empty() && http != "000" {
-            "pinned package download failed (HTTP $http): ${entry.url}"
+        } else if !out.http.is_empty() && out.http != "000" {
+            "pinned package download failed (HTTP ${out.http}): ${entry.url}"
         } else {
-            let err = out.stderr.trim().clone()
-            "curl failed for ${entry.url}: $err"
+            "curl failed for ${entry.url}: ${out.error}"
         }
-        return make_result(entry, "failed", final_path, 0u64, "", reason)
+        return fetch_hub_updated(entry, cache_dir, mut hub, pinned_reason)
     }
 
     // Verify the bytes before exposing them at the final path.
@@ -249,6 +630,11 @@ pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { s
     remove_if_exists(temp_path)
     let reason = "download completed but temporary file $temp_path is missing"
     make_result(entry, "failed", final_path, 0u64, "", reason)
+}
+
+pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
+    let hub = new_hub_state()
+    fetch_one_with_hub(entry, cache_dir, mut hub)
 }
 
 fn resolve_cache_dir(flag: Option<str>) -> Option<str> needs { std.sys.Env } {
@@ -276,11 +662,12 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
     match cat_result {
         .Ok(entries) => {
             let results = Vec.new<FetchResult>()
+            let hub = new_hub_state()
             if plan.all {
                 let i = 0u64
                 let n = entries.len()
                 while i < n {
-                    let res = fetch_one(entries[i], cache_dir)
+                    let res = fetch_one_with_hub(entries[i], cache_dir, mut hub)
                     results.push(move res)
                     i = i + 1u64
                 }
@@ -291,7 +678,7 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
                     let id = plan.ids[i]
                     match find_entry_index(entries, id) {
                         .Some(idx) => {
-                            let res = fetch_one(entries[idx], cache_dir)
+                            let res = fetch_one_with_hub(entries[idx], cache_dir, mut hub)
                             results.push(move res)
                         }
                         .None => {
@@ -301,6 +688,7 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
                                 status: "failed",
                                 path: "",
                                 hash: "",
+                                expected: "",
                                 bytes: 0u64,
                                 actual: "",
                                 reason: reason,
@@ -314,6 +702,7 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
 
             let fetched = 0u64
             let kept = 0u64
+            let updated = 0u64
             let failed = 0u64
             let gaps = 0u64
             let k = 0u64
@@ -324,6 +713,8 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
                     fetched = fetched + 1u64
                 } else if st == "kept" {
                     kept = kept + 1u64
+                } else if st == "updated" {
+                    updated = updated + 1u64
                 } else if st == "gap" {
                     gaps = gaps + 1u64
                 } else {
@@ -331,9 +722,24 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
                 }
                 k = k + 1u64
             }
+            let note = if updated > 0u64 {
+                "updated packages come from The Firmware Hub; their catalogue audio hash is unchecked"
+            } else {
+                ""
+            }
 
             if plan.json {
-                let text = std.json.encode<Vec<FetchResult>>(results)
+                let summary = FetchSummary {
+                    cache: cache_dir.clone(),
+                    fetched: fetched,
+                    kept: kept,
+                    updated: updated,
+                    failed: failed,
+                    gaps: gaps,
+                    note: note,
+                    results: results,
+                }
+                let text = std.json.encode<FetchSummary>(summary)
                 say(text)
                 say("\n")
             } else {
@@ -344,6 +750,8 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
                         say("fetched ${r.id} ${r.hash} ${r.path} (${r.bytes} bytes)\n")
                     } else if r.status == "kept" {
                         say("kept ${r.id} ${r.hash} ${r.path} (${r.bytes} bytes)\n")
+                    } else if r.status == "updated" {
+                        say("updated ${r.id} ${r.hash} (expected ${r.expected}; ${r.path}; ${r.bytes} bytes): ${r.reason}\n")
                     } else if r.status == "gap" {
                         say("gap ${r.id}: ${r.reason}\n")
                     } else {
@@ -351,7 +759,10 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
                     }
                     p = p + 1u64
                 }
-                say("fetched $fetched, kept $kept, failed $failed, gaps $gaps; cache $cache_dir\n")
+                say("fetched $fetched, kept $kept, updated $updated, failed $failed, gaps $gaps; cache $cache_dir\n")
+                if updated > 0u64 {
+                    say("note: $note\n")
+                }
             }
 
             if failed > 0u64 {

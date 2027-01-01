@@ -146,3 +146,119 @@ test "parse fetch arguments" {
         }
     }
 }
+
+fn sample_entry() -> CatalogueEntry {
+    CatalogueEntry {
+        id: "felucca",
+        name: "Felucca",
+        version: "1.8.5",
+        author: "Leo Kuroshita",
+        license: "GPL-3.0",
+        repo: "https://github.com/hugelton/Felucca",
+        url: "https://thefirmwarehub.com/fw/felucca-1.8.5.fwsc",
+        installer: "",
+        embedded: "",
+        hub: "felucca",
+        package: "c4d82ec1a7f9fc2b",
+        audio: "6fb85daf11fd3337",
+        audio_bytes: 1384448u64,
+    }
+}
+
+test "embedded payload extraction and decoding" {
+    match extract_embedded_payload("const DEFAULT_FIRMWARE=\"QUJD\"; atob(DEFAULT_FIRMWARE);", "DEFAULT_FIRMWARE") {
+        .Some(p) => {
+            assert p == "QUJD"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match extract_embedded_payload("const DEFAULT_FIRMWARE = 'QUJD'\n", "DEFAULT_FIRMWARE") {
+        .Some(p) => {
+            assert p == "QUJD"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match extract_embedded_payload("const NOT_DEFAULT_FIRMWARE=\"bad\"; foo(DEFAULT_FIRMWARE); const DEFAULT_FIRMWARE = \"good\"", "DEFAULT_FIRMWARE") {
+        .Some(p) => {
+            assert p == "good"
+        }
+        .None => {
+            assert false
+        }
+    }
+    match extract_embedded_payload("const OTHER=\"x\"", "DEFAULT_FIRMWARE") {
+        .None => {}
+        .Some(_) => {
+            assert false
+        }
+    }
+    match extract_embedded_payload("const FOO=\"unclosed", "FOO") {
+        .None => {}
+        .Some(_) => {
+            assert false
+        }
+    }
+    match decode_embedded_base64("QUJD") {
+        .Some(bytes) => {
+            assert bytes.len() == 3u64
+            assert bytes[0] == 65u8
+            assert bytes[1] == 66u8
+            assert bytes[2] == 67u8
+        }
+        .None => {
+            assert false
+        }
+    }
+    match decode_embedded_base64("not base64!!") {
+        .None => {}
+        .Some(_) => {
+            assert false
+        }
+    }
+}
+
+test "curl capture splitting, hub URL, filename and updated status" {
+    let p = split_curl_capture("hello200")
+    assert p.0 == "200"
+    assert p.1 == "hello"
+    let q = split_curl_capture("404")
+    assert q.0 == "404"
+    assert q.1 == ""
+    let r = split_curl_capture("")
+    assert r.0 == ""
+    assert r.1 == ""
+
+    assert resolve_hub_url("fw/felucca-1.8.6.fwsc") == "https://thefirmwarehub.com/fw/felucca-1.8.6.fwsc"
+    assert resolve_hub_url("/fw/x.fwsc") == "https://thefirmwarehub.com/fw/x.fwsc"
+    let abs = "https://github.com/MichaelAPerry/MIKU-FM1/releases/download/v1.0/miku-fm-1.0.fwsc"
+    assert resolve_hub_url(abs) == abs
+    assert cache_file_name_for("felucca", "65e71cbb4c46e25f") == "felucca-65e71cbb4c46e25f.fwsc"
+
+    let hubs = [
+        HubEntry { id: "salt", pkg: "fw/salt-0.9-salt14.fwsc", version: "0.9-salt14", sha256: "" },
+        HubEntry { id: "felucca", pkg: "fw/felucca-1.8.6.fwsc", version: "1.8.6", sha256: "" },
+    ]
+    assert find_hub_index(hubs, "salt", "felucca-salt") == .Some(0u64)
+    assert find_hub_index(hubs, "missing", "felucca") == .Some(1u64)
+    assert find_hub_index(hubs, "felucca-salt", "felucca-salt") == .None
+
+    let e = sample_entry()
+    let reason = updated_reason(
+        "pinned package unavailable (HTTP 404): https://thefirmwarehub.com/fw/felucca-1.8.5.fwsc",
+        "https://thefirmwarehub.com/fw/felucca-1.8.6.fwsc",
+        "1.8.6",
+    )
+    let updated = make_updated(e, "/tmp/felucca-65e71cbb4c46e25f.fwsc", 612216u64, "65e71cbb4c46e25f", reason)
+    assert updated.status == "updated"
+    assert updated.hash == "65e71cbb4c46e25f"
+    assert updated.expected == "c4d82ec1a7f9fc2b"
+    assert updated.path == "/tmp/felucca-65e71cbb4c46e25f.fwsc"
+    assert updated.bytes == 612216u64
+    assert updated.reason.contains("version 1.8.6")
+    assert updated.reason.contains("catalogue audio hash unchecked")
+    assert updated.reason.contains("https://thefirmwarehub.com/fw/felucca-1.8.6.fwsc")
+}
