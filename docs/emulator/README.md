@@ -6,7 +6,7 @@ from research only: no emulator code exists yet.
 | File | What it holds |
 | --- | --- |
 | This file | Goal, decisions, architecture, build order |
-| [agent-api.md](agent-api.md) | The commands and MCP tools agents use to drive and debug it |
+| [agent-api.md](agent-api.md) | How agents drive and debug it, and the A/B test of CLI plus skill against MCP |
 | [hardware.md](hardware.md) | What the chip and board do, and where each fact comes from |
 
 ## Goal
@@ -50,6 +50,10 @@ from the chip so they stay possible.
    access is recorded with its address, value and PC, and shown in every run summary.
 7. **Our own debug API first, GDB later.** Stock GDB has no support for this CPU, and no evidence was found that the
    LLVM fork's LLDB does. A GDB stub would have no client today.
+8. **Test the agent interface early, then pick one.** CLI plus skill and MCP are both thin layers over the same core,
+   compared on the same debugging tasks at step 2b. The results decide. See [the A/B test](agent-api.md#ab-test).
+9. **A session is files on disk, not a background process.** Separate commands share one machine by loading and saving
+   it, which took 3 ms in a test. See [sessions](agent-api.md#sessions).
 
 ### Where this differs from the background document
 
@@ -87,7 +91,7 @@ The emulator loads finished packages and ELF files, so the compiler that made a 
 ## Architecture
 
 ```text
-emulator   program: the `fm1` command, `fm1 mcp`, files, PNG/WAV. Later a window
+emulator   program: the `fm1` command, session files, PNG/WAV. `fm1 mcp` for the A/B test. Later a window
    |
 debug      sessions, run-until, breakpoints, trace, snapshots, rewind, symbols   caps: []
    |
@@ -138,7 +142,8 @@ so use `v[i]` or a view. There are no mutable globals. Copying 512 KiB of RAM to
 
 Each step has a check. Do not start the next until it passes. Write the result in the pull request.
 
-**0. Ground work.** Move the host to LLVM 22. Add the workspace members with `caps`. Add `fm1 fetch`, which downloads
+**0. Ground work.** Move the host to LLVM 22. Add the workspace members with `caps`. Rename the built program from
+`fm1-emulator` to `fm1` in `flake.nix` and `.gitignore`. Add `fm1 fetch`, which downloads
 catalogue packages into a cache outside the repo and verifies each hash.
 *Check:* `blood check`, `blood test` and `nix flake check` pass. Ten packages fetch with matching hashes.
 
@@ -151,9 +156,14 @@ tests.
 *Check:* all replayable single-instruction recordings match (about 14,000 exist). Each exception is listed with a
 reason. Speed is measured on the Mac.
 
-**3. First boot, with the debug core and MCP.** Interrupts, TIMER4, TIMER5, SPI1 screen, the key scan, and audio DMA.
+**2b. Pick the agent interface.** Build session files and seven operations, as both an `fm1` command with a skill and an
+MCP server. Run the [A/B test](agent-api.md#ab-test), then keep the winner.
+*Check:* all 60 runs are recorded, and the choice follows the rules written down before the first run.
+
+**3. First boot, with the debug core.** Interrupts, TIMER4, TIMER5, SPI1 screen, the key scan, and audio DMA.
 Breakpoints, memory, registers, disassembly, trace, snapshots and screen in [agent-api.md](agent-api.md).
-*Check:* Felucca boots to its home screen, plays a note from a key press, and an agent does both through MCP alone.
+*Check:* Felucca boots to its home screen, plays a note from a key press, and an agent does both using
+only the chosen interface. A smaller A/B repeat with screen and audio tasks confirms the choice.
 
 **4. Single-core catalogue.** UART MIDI, the ADC, flash reads and writes, CRC unit, watchdog, resets.
 *Check:* report the count. Audio hashes match `tests/catalog.json` for single-core firmwares, or the first
@@ -209,4 +219,6 @@ before outside code is ported in.
 - fm1-emu's `docs/stock-firmware.md` says two-core audio can differ between its JIT and interpreter, while its
   catalogue check requires them to match. Settle which holds before trusting two-core hashes.
 - How opencode passes an image from an MCP tool to the model is not documented. Every screen result therefore also
-  gives a file path.
+  gives a file path. Its docs do say the read tool passes PNG files to the model.
+- The sizes and limits in the A/B test are estimates. The pilot should correct them before the full run.
+- The 3 ms session figure is for a plain 1.6 MB block, not a real machine state.
