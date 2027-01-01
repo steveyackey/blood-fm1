@@ -1,1 +1,715 @@
 namespace isa
+
+// Pure pi32v2 decode table and disassembler.
+//
+// The data in generated_table.blood is generated from the CC0-1.0 table
+// `isa/pi32v2.toml` of tidelands/pi32v2-isa @ afcf24b4e16b646df32c6c36028f14056d91d513
+// (sha256 c706796b41e9c1060c271bfe9eeb7fbe9f3c14bcf59c4a7ec362f639933f3641).
+// Formatting restates the rules of pi32v2-isa's MIT-0 `codec.py`; examples are exact
+// objdump text from the table.
+
+/// Field kind codes stored in the generated field table.
+pub const KIND_GPR: u8 = 0
+pub const KIND_GPR_LO: u8 = 1
+pub const KIND_GPR_HI: u8 = 2
+pub const KIND_PAIR: u8 = 3
+pub const KIND_PAIR_REGS: u8 = 4
+pub const KIND_SR: u8 = 5
+pub const KIND_UIMM: u8 = 6
+pub const KIND_SIMM: u8 = 7
+pub const KIND_BIT: u8 = 8
+pub const KIND_INVBIT: u8 = 9
+pub const KIND_MODIMM: u8 = 10
+pub const KIND_ENUM: u8 = 11
+pub const KIND_RLIST4: u8 = 12
+pub const KIND_RMASK: u8 = 13
+pub const KIND_SRMASK: u8 = 14
+
+/// Form flag bits stored in the generated form table.
+pub const FLAG_PAIR: u8 = 1
+pub const FLAG_ASM_NO_SYNTAX: u8 = 2
+pub const FLAG_BLOCK: u8 = 4
+pub const FLAG_BODY: u8 = 8
+
+/// Hardware note codes (AC791N chip notes in the table).
+pub const HW_NONE: u8 = 0
+pub const HW_RESETS: u8 = 1
+pub const HW_NOP: u8 = 2
+pub const HW_UNPREDICTABLE: u8 = 3
+pub const HW_AS: u8 = 4
+
+/// Maximum number of fields on one form.
+pub const MAX_FIELDS: u64 = 8
+
+const NO_FIELD: u8 = 255
+
+const SR_NAMES: [str; 16] = [
+    "reti", "rete", "retx", "rets", "sr4", "psr", "cnum", "uspn",
+    "sspn", "icfgn", "icfgs", "icfg", "usp", "ssp", "sp", "pc",
+]
+
+/// A decode failure. `needed == 0` means no form matched; otherwise a form matched but
+/// more bytes were required than were available (`needed` is its length in bytes).
+@derive(Copy, Eq)
+pub struct DecodeError {
+    pub raw: u64
+    pub available: u8
+    pub needed: u8
+}
+
+/// One decoded instruction: stable form index/base, length, flags, and raw field values
+/// in the form's field order (up to 8 fields).
+@derive(Copy, Eq)
+pub struct Decoded {
+    pub form: u16
+    pub base: u16
+    pub length: u8
+    pub group: u8
+    pub flags: u8
+    pub count: u8
+    pub raw: [u32; 8]
+}
+
+/// One structured field of a decoded instruction. `raw` is the encoded field value;
+/// `value` is the decoded value: scaled/signed numeric for `uimm`/`simm` (with `zero_as`),
+/// the bit value for `bit`/`invbit`, the (possibly inverted) modified immediate for `modimm`,
+/// raw+8 for `gpr_hi`, and the raw value otherwise.
+@derive(Copy, Eq)
+pub struct Field {
+    pub name: u8
+    pub kind: u8
+    pub width: u8
+    pub raw: u32
+    pub value: i64
+}
+
+/// A decoded instruction with its disassembly text.
+pub struct Instruction {
+    pub decoded: Decoded
+    pub length: u8
+    pub text: str
+}
+
+/// One instruction in a disassembled stream.
+pub struct Line {
+    pub offset: u64
+    pub decoded: Decoded
+    pub length: u8
+    pub text: str
+}
+
+// ---------------------------------------------------------------------------
+// Form metadata.
+
+pub fn form_id(form: u16) -> str {
+    FORM_IDS[form.to_u64()].clone()
+}
+
+pub fn form_base(form: u16) -> u16 {
+    FORM_BASE[form.to_u64()]
+}
+
+pub fn form_length(form: u16) -> u8 {
+    FORM_LEN[form.to_u64()]
+}
+
+pub fn form_mask(form: u16) -> u64 {
+    FORM_MASK[form.to_u64()]
+}
+
+pub fn form_match(form: u16) -> u64 {
+    FORM_MATCH[form.to_u64()]
+}
+
+pub fn form_group(form: u16) -> u8 {
+    FORM_GROUP[form.to_u64()]
+}
+
+pub fn form_flags(form: u16) -> u8 {
+    FORM_FLAGS[form.to_u64()]
+}
+
+pub fn form_is_pair(form: u16) -> bool {
+    (FORM_FLAGS[form.to_u64()] & FLAG_PAIR) != 0
+}
+
+pub fn form_field_count(form: u16) -> u8 {
+    FORM_FIELD_COUNT[form.to_u64()]
+}
+
+pub fn group_name(code: u8) -> str {
+    GROUP_NAMES[code.to_u64()].clone()
+}
+
+pub fn form_group_name(form: u16) -> str {
+    group_name(FORM_GROUP[form.to_u64()])
+}
+
+/// Find a form index by its stable id, or `.None`.
+pub fn form_by_id(id: str) -> Option<u16> {
+    for i in 0..FORM_COUNT.to_u64() {
+        if FORM_IDS[i] == id {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Field metadata and values.
+
+pub fn field_name(form: u16, index: u8) -> u8 {
+    FIELD_NAME[field_table_index(form, index)]
+}
+
+pub fn field_kind(form: u16, index: u8) -> u8 {
+    FIELD_KIND[field_table_index(form, index)]
+}
+
+pub fn field_width(form: u16, index: u8) -> u8 {
+    FIELD_WIDTH[field_table_index(form, index)]
+}
+
+/// Find a field's local index in a form by its (base-canonical) name byte, e.g. `'r'`.
+pub fn field_index(form: u16, name: u8) -> Option<u8> {
+    let start: u64 = FORM_FIELD_START[form.to_u64()].to_u64()
+    let count: u64 = FORM_FIELD_COUNT[form.to_u64()].to_u64()
+    for i in 0..count {
+        if FIELD_NAME[start + i] == name {
+            return .Some(i.to_u8())
+        }
+    }
+    .None
+}
+
+priv fn field_table_index(form: u16, index: u8) -> u64 {
+    let start: u64 = FORM_FIELD_START[form.to_u64()].to_u64()
+    start + index.to_u64()
+}
+
+/// One field of a decoded instruction by local index.
+pub fn field_at(decoded: Decoded, index: u8) -> Field requires index.to_u64() < decoded.count.to_u64() {
+    let fi: u64 = field_table_index(decoded.form, index)
+    let kind: u8 = FIELD_KIND[fi]
+    let width: u8 = FIELD_WIDTH[fi]
+    let raw: u32 = decoded.raw[index.to_u64()]
+    let value: i64 = if kind == KIND_UIMM || kind == KIND_SIMM {
+        numeric_value(
+            kind,
+            raw,
+            width,
+            FIELD_SCALE[fi],
+            FIELD_ADD[fi],
+            FIELD_ZERO_AS[fi],
+        )
+    } else if kind == KIND_GPR_HI {
+        raw.to_i64() + 8
+    } else if kind == KIND_BIT {
+        (1u64 << raw.to_u64()).to_i64()
+    } else if kind == KIND_INVBIT {
+        (0xFFFFFFFFu64 ^ (1u64 << raw.to_u64())).to_i64()
+    } else if kind == KIND_MODIMM {
+        let v: u32 = modimm_value(raw)
+        if (FIELD_FLAGS[fi] & 1) != 0 {
+            (v ^ 0xFFFFFFFF).to_i64()
+        } else {
+            v.to_i64()
+        }
+    } else {
+        raw.to_i64()
+    }
+    Field {
+        name: FIELD_NAME[fi],
+        kind,
+        width,
+        raw,
+        value,
+    }
+}
+
+/// One field of a decoded instruction by name byte, or `.None`.
+pub fn field_named(decoded: Decoded, name: u8) -> Option<Field> {
+    for i in 0..decoded.count.to_u64() {
+        let fi: u64 = field_table_index(decoded.form, i.to_u8())
+        if FIELD_NAME[fi] == name {
+            return .Some(field_at(decoded, i.to_u8()))
+        }
+    }
+    .None
+}
+
+/// Raw value of a field by name byte, or `.None`.
+pub fn field_raw_named(decoded: Decoded, name: u8) -> Option<u32> {
+    for i in 0..decoded.count.to_u64() {
+        let fi: u64 = field_table_index(decoded.form, i.to_u8())
+        if FIELD_NAME[fi] == name {
+            return .Some(decoded.raw[i])
+        }
+    }
+    .None
+}
+
+/// Numeric value of a field by name byte, or `.None`.
+pub fn field_value_named(decoded: Decoded, name: u8) -> Option<i64> {
+    for i in 0..decoded.count.to_u64() {
+        let fi: u64 = field_table_index(decoded.form, i.to_u8())
+        if FIELD_NAME[fi] == name {
+            return .Some(field_at(decoded, i.to_u8()).value)
+        }
+    }
+    .None
+}
+
+/// The field holding a block opener's body length in bytes (e.g. `rep`), if any.
+pub fn body_field(form: u16) -> Option<u8> {
+    let local: u8 = FORM_BODY[form.to_u64()]
+    if local == NO_FIELD { .None } else { .Some(local) }
+}
+
+/// The field holding an `if`-block opener's then-part unit count, if any.
+pub fn block_then_field(form: u16) -> Option<u8> {
+    let local: u8 = FORM_BLOCK_THEN[form.to_u64()]
+    if local == NO_FIELD { .None } else { .Some(local) }
+}
+
+/// The field holding an `if`-block opener's else-part unit count, if any.
+pub fn block_else_field(form: u16) -> Option<u8> {
+    let local: u8 = FORM_BLOCK_ELSE[form.to_u64()]
+    if local == NO_FIELD { .None } else { .Some(local) }
+}
+
+pub fn body_length(decoded: Decoded) -> Option<i64> {
+    match body_field(decoded.form) {
+        .Some(index) => .Some(field_at(decoded, index).value),
+        .None => .None,
+    }
+}
+
+pub fn block_then_units(decoded: Decoded) -> Option<i64> {
+    match block_then_field(decoded.form) {
+        .Some(index) => .Some(field_at(decoded, index).value),
+        .None => .None,
+    }
+}
+
+pub fn block_else_units(decoded: Decoded) -> Option<i64> {
+    match block_else_field(decoded.form) {
+        .Some(index) => .Some(field_at(decoded, index).value),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware notes.
+
+/// Static AC791N hardware note code for a form.
+pub fn hw_kind(form: u16) -> u8 {
+    FORM_HW[form.to_u64()]
+}
+
+/// Target form index for `HW_AS`, else 65535.
+pub fn hw_target(form: u16) -> u16 {
+    FORM_HW_TARGET[form.to_u64()]
+}
+
+/// Hardware note code for a decoded instruction, applying a scoped condition if present.
+pub fn hw_kind_of(decoded: Decoded) -> u8 {
+    let form: u64 = decoded.form.to_u64()
+    let kind: u8 = FORM_HW[form]
+    if kind == HW_UNPREDICTABLE {
+        let local: u8 = FORM_HW_FIELD[form]
+        if local != NO_FIELD {
+            let raw: u32 = decoded.raw[local.to_u64()]
+            let masked: u32 = raw & FORM_HW_MASK[form].to_u32()
+            let values: u64 = FORM_HW_VALUES[form]
+            if ((values >> masked.to_u64()) & 1) == 0 {
+                return HW_NONE
+            }
+        }
+    }
+    kind
+}
+
+// ---------------------------------------------------------------------------
+// Decode.
+
+/// Decode a little-endian 6-byte instruction window (bytes 0..5 in bits 0..47, zero-padded).
+/// Forms are checked in table order; no form matching fails explicitly.
+pub fn decode_window(win: u64) -> Decoded fails { DecodeError } {
+    let form: u16 = match find_form(win) {
+        .Some(f) => f,
+        .None => fail DecodeError { raw: win, available: 6, needed: 0 },
+    }
+    build_decoded(form.to_u64(), win)
+}
+
+priv fn find_form(win: u64) -> Option<u16> {
+    for i in 0..FORM_COUNT.to_u64() {
+        if (win & FORM_MASK[i]) == FORM_MATCH[i] {
+            return .Some(i.to_u16())
+        }
+    }
+    .None
+}
+
+/// Decode the instruction at `bytes[offset..]` (reads at most 6 bytes).
+pub fn decode_at(bytes: [u8], offset: u64) -> Instruction fails { DecodeError } {
+    let decoded = decode_bytes_at(bytes, offset)?
+    Instruction {
+        decoded,
+        length: decoded.length,
+        text: format(decoded),
+    }
+}
+
+/// Decode the instruction at the start of `bytes`.
+pub fn decode_bytes(bytes: [u8]) -> Decoded fails { DecodeError } {
+    decode_bytes_at(bytes, 0)?
+}
+
+priv fn decode_bytes_at(bytes: [u8], offset: u64) -> Decoded fails { DecodeError } {
+    let len: u64 = bytes.len()
+    if offset >= len {
+        fail DecodeError { raw: 0, available: 0, needed: 0 }
+    }
+    let avail: u64 = len - offset
+    let n: u64 = if avail < 6 { avail } else { 6 }
+    let win: u64 = window_of(bytes, offset, n)
+    let form: u16 = match find_form(win) {
+        .Some(f) => f,
+        .None => fail DecodeError {
+            raw: win,
+            available: n.to_u8(),
+            needed: 0,
+        },
+    }
+    let decoded: Decoded = build_decoded(form.to_u64(), win)
+    if decoded.length.to_u64() > n {
+        fail DecodeError {
+            raw: win,
+            available: n.to_u8(),
+            needed: decoded.length,
+        }
+    }
+    decoded
+}
+
+/// Build a 6-byte little-endian window from up to 6 bytes.
+pub fn window_of(bytes: [u8], offset: u64, n: u64) -> u64 {
+    let count: u64 = if n < 6 { n } else { 6 }
+    let win: u64 = 0
+    for i in 0..count {
+        let b: u64 = bytes[offset + i].to_u64()
+        let shift: u64 = i * 8
+        win |= b << shift
+    }
+    win
+}
+
+priv fn build_decoded(form: u64, win: u64) -> Decoded {
+    let start: u64 = FORM_FIELD_START[form].to_u64()
+    let count: u64 = FORM_FIELD_COUNT[form].to_u64()
+    let raws: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for j in 0..count {
+        raws[j] = raw_field(start + j, win)
+    }
+    Decoded {
+        form: form.to_u16(),
+        base: FORM_BASE[form],
+        length: FORM_LEN[form],
+        group: FORM_GROUP[form],
+        flags: FORM_FLAGS[form],
+        count: count.to_u8(),
+        raw: raws,
+    }
+}
+
+priv fn raw_field(fi: u64, win: u64) -> u32 {
+    let width: u64 = FIELD_WIDTH[fi].to_u64()
+    let start: u64 = FIELD_BITS_START[fi].to_u64()
+    let raw: u32 = 0
+    for k in 0..width {
+        let bit: u64 = FIELD_BITS[start + k].to_u64()
+        raw = (raw << 1) | ((win >> bit) & 1).to_u32()
+    }
+    raw
+}
+
+// ---------------------------------------------------------------------------
+// Formatting (exact pi32v2-isa codec.format rules).
+
+/// Disassembly text for a decoded instruction.
+pub fn format(decoded: Decoded) -> str {
+    let form: u64 = decoded.form.to_u64()
+    let out = std.bytes.Bytes.new()
+    let tok_start: u64 = FORM_TOK_START[form].to_u64()
+    let tok_count: u64 = FORM_TOK_COUNT[form].to_u64()
+    for k in 0..tok_count {
+        let ti: u64 = tok_start + k
+        let kind: u8 = TOK_KIND[ti]
+        let arg: u64 = TOK_ARG[ti].to_u64()
+        if kind == 0 {
+            let ls: u64 = LIT_START[arg].to_u64()
+            let ll: u64 = LIT_LEN[arg].to_u64()
+            out.push_str(LIT_BLOB[ls..ls + ll])
+        } else {
+            let raw: u32 = decoded.raw[arg]
+            let text: str = field_operand(form, arg, raw)
+            if kind == 2 {
+                if text != "0" {
+                    out.push_byte('+')
+                    out.push_str(text)
+                }
+            } else {
+                out.push_str(text)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Operand text of one field of a form from its raw value.
+pub fn field_operand(form: u64, local: u64, raw: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    push_operand(mut out, form, local, raw)
+    out.to_str() ?? ""
+}
+
+priv fn push_operand(mut out: std.bytes.Bytes, form: u64, local: u64, raw: u32) {
+    let fi: u64 = field_table_index(form.to_u16(), local.to_u8())
+    let kind: u8 = FIELD_KIND[fi]
+    let width: u64 = FIELD_WIDTH[fi].to_u64()
+    if kind == KIND_GPR || kind == KIND_GPR_LO {
+        out.push_byte('r')
+        out.push_u64(raw.to_u64())
+    } else if kind == KIND_GPR_HI {
+        out.push_byte('r')
+        out.push_u64(raw.to_u64() + 8)
+    } else if kind == KIND_PAIR {
+        let n: u64 = raw.to_u64()
+        out.push_byte('r')
+        out.push_u64(2 * n + 1)
+        out.push_str("_r")
+        out.push_u64(2 * n)
+    } else if kind == KIND_PAIR_REGS {
+        let r: u64 = raw.to_u64()
+        let pair: u64 = r >> 2
+        let a: u64 = 2 * pair + ((r >> 1) & 1)
+        let b: u64 = 2 * pair + (r & 1)
+        out.push_byte('r')
+        out.push_u64(a)
+        out.push_str(",r")
+        out.push_u64(b)
+    } else if kind == KIND_SR {
+        out.push_str(SR_NAMES[raw.to_u64()])
+    } else if kind == KIND_BIT {
+        out.push_u64(1u64 << raw.to_u64())
+    } else if kind == KIND_INVBIT {
+        out.push_u64(0xFFFFFFFFu64 ^ (1u64 << raw.to_u64()))
+    } else if kind == KIND_RLIST4 {
+        push_rlist4(mut out, raw.to_u64())
+    } else if kind == KIND_RMASK {
+        push_rmask(mut out, fi, raw)
+    } else if kind == KIND_MODIMM {
+        let v: u32 = modimm_value(raw)
+        let flags: u8 = FIELD_FLAGS[fi]
+        if (flags & 1) != 0 {
+            v ^= 0xFFFFFFFF
+        }
+        if (flags & 2) != 0 {
+            out.push_u64(v.to_u64())
+        } else {
+            out.push_str("0x")
+            push_hex_u32(mut out, v)
+        }
+    } else if kind == KIND_ENUM {
+        let start: u64 = FIELD_ENUM_START[fi].to_u64()
+        let idx: u64 = ENUM_INDEX[start + raw.to_u64()].to_u64()
+        out.push_str(ENUM_STRINGS[idx])
+    } else if kind == KIND_SRMASK {
+        push_srmask(mut out, raw, width)
+    } else {
+        let value: i64 = numeric_value(
+            kind,
+            raw,
+            width.to_u8(),
+            FIELD_SCALE[fi],
+            FIELD_ADD[fi],
+            FIELD_ZERO_AS[fi],
+        )
+        out.push_i64(value)
+    }
+}
+
+priv fn numeric_value(
+    kind: u8,
+    raw: u32,
+    width: u8,
+    scale: i16,
+    add: i16,
+    zero_as: i16,
+) -> i64 {
+    let v: i64 = raw.to_i64()
+    if kind == KIND_SIMM {
+        let w: u64 = width.to_u64()
+        if (raw.to_u64() & (1u64 << (w - 1))) != 0 {
+            let span: i64 = 1i64 << width.to_i64()
+            v -= span
+        }
+    }
+    if kind == KIND_UIMM && raw == 0 && zero_as >= 0 {
+        return zero_as.to_i64()
+    }
+    v * scale.to_i64() + add.to_i64()
+}
+
+/// Decode a 12-bit modified immediate (before any `invert` option).
+pub fn modimm_value(raw: u32) -> u32 {
+    if (raw >> 10) == 0 {
+        let xy: u32 = raw & 0xFF
+        let sel: u32 = (raw >> 8) & 3
+        if sel == 0 {
+            xy
+        } else if sel == 1 {
+            xy * 0x00010001
+        } else if sel == 2 {
+            xy * 0x01000100
+        } else {
+            xy * 0x01010101
+        }
+    } else {
+        let rot: u32 = raw >> 7
+        let byte: u32 = 0x80 | (raw & 0x7F)
+        byte.rotate_right(rot)
+    }
+}
+
+priv fn push_hex_u32(mut out: std.bytes.Bytes, v: u32) {
+    let digits: str = "0123456789ABCDEF"
+    let started = false
+    for i in 0..8 {
+        let sh: u64 = (7 - i) * 4
+        let nib: u8 = ((v.to_u64() >> sh) & 0xF).to_u8()
+        if nib != 0 || started || i == 7 {
+            started = true
+            out.push_byte(digits.byte(nib.to_u64()))
+        }
+    }
+}
+
+priv fn push_reg(mut out: std.bytes.Bytes, r: u64) {
+    out.push_byte('r')
+    out.push_u64(r)
+}
+
+priv fn push_rlist4(mut out: std.bytes.Bytes, raw: u64) {
+    let hi: u64 = if raw < 4 { 3 } else { raw }
+    let lo: u64 = if raw < 4 { raw } else { 4 }
+    let count: u64 = hi - lo + 1
+    if count >= 3 {
+        push_reg(mut out, hi)
+        out.push_str("-r")
+        out.push_u64(lo)
+    } else if count == 2 {
+        push_reg(mut out, hi)
+        out.push_str(", ")
+        push_reg(mut out, lo)
+    } else {
+        push_reg(mut out, hi)
+    }
+}
+
+priv fn push_rmask(mut out: std.bytes.Bytes, fi: u64, raw: u32) {
+    let lead: u8 = FIELD_LEAD[fi]
+    if raw == 0 {
+        if lead != 0 {
+            out.push_str(LEAD_NAMES[(lead - 1).to_u64()])
+        }
+        return
+    }
+    if lead != 0 {
+        out.push_str(LEAD_NAMES[(lead - 1).to_u64()])
+        out.push_str(", ")
+    }
+    let first = true
+    let r: i64 = 15
+    while r >= 0 {
+        let bitu: u64 = (raw.to_u64() >> r.to_u64()) & 1
+        if bitu != 0 {
+            let start: i64 = r
+            let end: i64 = r
+            while end > 0 {
+                let below: u64 = (end - 1).to_u64()
+                if ((raw.to_u64() >> below) & 1) != 0 {
+                    end -= 1
+                } else {
+                    break
+                }
+            }
+            let len: i64 = start - end + 1
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            if len >= 3 {
+                push_reg(mut out, start.to_u64())
+                out.push_str("-r")
+                out.push_u64(end.to_u64())
+            } else {
+                let k: i64 = 0
+                while k < len {
+                    if k > 0 {
+                        out.push_str(", ")
+                    }
+                    push_reg(mut out, (start - k).to_u64())
+                    k += 1
+                }
+            }
+            r = end - 1
+        } else {
+            r -= 1
+        }
+    }
+}
+
+priv fn push_srmask(mut out: std.bytes.Bytes, raw: u32, width: u64) {
+    let first = true
+    let j: u64 = 0
+    while j < width {
+        let r: u64 = width - 1 - j
+        if ((raw.to_u64() >> r) & 1) != 0 {
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            out.push_str(SR_NAMES[r])
+        }
+        j += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream disassembly.
+
+/// Disassemble a whole byte stream from offset 0.
+pub fn disassemble(bytes: [u8]) -> Vec<Line> fails { DecodeError } {
+    disassemble_from(bytes, 0)?
+}
+
+/// Disassemble from `offset` to the end of `bytes`.
+pub fn disassemble_from(bytes: [u8], offset: u64) -> Vec<Line> fails { DecodeError } {
+    let out: Vec<Line> = []
+    let off: u64 = offset
+    while off < bytes.len() {
+        let ins = decode_at(bytes, off)?
+        let line: Line = Line {
+            offset: off,
+            decoded: ins.decoded,
+            length: ins.length,
+            text: ins.text,
+        }
+        out.push(line)
+        off += ins.length.to_u64()
+    }
+    out
+}

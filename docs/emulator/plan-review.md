@@ -108,7 +108,11 @@ below are the changes needed to keep the checks honest and to avoid rework.
   missing/rebuilt packages as unchecked (fm1-emu's `--max-unchecked` pattern) rather than fail
   or silently accept the new build. Step 3's Felucca check should use a fetched current
   package with semantic screen/audio checks, not the 1.8.5 audio hash. Long-term reproducibility
-  needs an archive/mirror of the hashed packages.
+  needs an archive/mirror of the hashed packages. A full `fm1 fetch --all` on 2027-01-01
+  fetched **416 of 527** matching packages, failed **110** with HTTP 404 (stale pinned URLs) and
+  reported **1** gap (`april`, embedded installer). The catalogue gate's real denominator is
+  therefore "hashed packages still available" plus a Hub-fallback/archive plan; report the
+  counts separately.
 
 ## Build-order and step notes
 
