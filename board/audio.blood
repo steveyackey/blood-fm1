@@ -1,0 +1,188 @@
+namespace board
+
+// FM-1 audio sink: stereo 32-bit words, 24-bit signed samples in the low bits,
+// two halves in RAM (ALNK0 DMA). The board owns a bounded ring of captured
+// words and counts halves that played without being refilled.
+
+pub const AUDIO_RATE_T4: u64 = 544u64
+pub const AUDIO_T4_HZ: u64 = 24_000_000u64
+pub const AUDIO_DEFAULT_RING_WORDS: u64 = 65536u64
+pub const AUDIO_FLAT_THRESHOLD: i64 = 4i64 * 256i64
+
+@derive(Copy, Eq)
+pub struct HalfMark {
+    pub valid: bool
+    pub addr: u32
+    pub words: u32
+    pub hash: u64
+    pub flat: bool,
+}
+
+pub struct Audio {
+    /// Bounded ring of raw 32-bit stereo words (L, R interleaved).
+    pub ring: Vec<u32>,
+    pub head: u64,
+    pub count: u64,
+    pub capacity: u64,
+    /// Words accepted since start and oldest words overwritten when the ring was full.
+    pub total_words: u64,
+    pub overwritten: u64,
+    pub halves: u64,
+    pub dropouts: u64,
+    /// Largest absolute 24-bit sample value seen.
+    pub peak: u32,
+    pub marks: [HalfMark; 2],
+    pub next_slot: u8,
+    pub last_half_cycle: u64,
+}
+
+pub fn Audio.new() -> Audio {
+    Audio.with_capacity(AUDIO_DEFAULT_RING_WORDS)
+}
+
+pub fn Audio.with_capacity(cap: u64) -> Audio {
+    let c: u64 = if cap == 0u64 { 1u64 } else { cap }
+    let empty: HalfMark = HalfMark {
+        valid: false,
+        addr: 0u32,
+        words: 0u32,
+        hash: 0u64,
+        flat: true,
+    }
+    Audio {
+        ring: Vec.filled<u32>(c, 0u32),
+        head: 0u64,
+        count: 0u64,
+        capacity: c,
+        total_words: 0u64,
+        overwritten: 0u64,
+        halves: 0u64,
+        dropouts: 0u64,
+        peak: 0u32,
+        marks: [empty, empty],
+        next_slot: 0u8,
+        last_half_cycle: 0u64,
+    }
+}
+
+/// Sign-extend a 24-bit sample stored in the low bits of a 32-bit word.
+pub fn sign_extend24(word: u32) -> i32 {
+    let lo: u32 = word & 0x00FFFFFFu32
+    if (lo & 0x00800000u32) != 0u32 {
+        return (lo | 0xFF000000u32).to_i32()
+    }
+    lo.to_i32()
+}
+
+@overflow(wrap)
+fn Audio.push_word(mut a: Audio, w: u32) {
+    if a.count < a.capacity {
+        let idx: u64 = (a.head + a.count) % a.capacity
+        a.ring[idx] = w
+        a.count = a.count + 1u64
+    } else {
+        a.ring[a.head] = w
+        a.head = (a.head + 1u64) % a.capacity
+        a.overwritten = a.overwritten + 1u64
+    }
+    a.total_words = a.total_words + 1u64
+    let s: i32 = sign_extend24(w)
+    let ab: u32 = if s < 0i32 {
+        (0i32 - s).to_u32()
+    } else {
+        s.to_u32()
+    }
+    if ab > a.peak {
+        a.peak = ab
+    }
+}
+
+/// Pop the oldest captured word (None when the ring is empty).
+pub fn Audio.pop_word(mut a: Audio) -> Option<u32> {
+    if a.count == 0u64 {
+        return .None
+    }
+    let w: u32 = a.ring[a.head]
+    a.head = (a.head + 1u64) % a.capacity
+    a.count = a.count - 1u64
+    .Some(w)
+}
+
+/// Word at ring position i (0 = oldest), 0 when out of range.
+pub fn Audio.word_at(a: Audio, i: u64) -> u32 {
+    if i >= a.count {
+        return 0u32
+    }
+    a.ring[(a.head + i) % a.capacity]
+}
+
+/// Consume a finished ALNK0 half buffer: copy its words from chip RAM into
+/// the ring and update dropout detection.
+@overflow(wrap)
+pub fn Audio.accept_half(mut a: Audio, c: chip.Chip, addr: u32, words: u32, cycle: u64) {
+    let h: u64 = 0xCBF29CE484222325u64 ^ words.to_u64()
+    let prime: u64 = 0x100000001B3u64
+    let min0: i64 = 0x7FFFFFFFi64
+    let max0: i64 = -0x7FFFFFFFi64
+    let min1: i64 = 0x7FFFFFFFi64
+    let max1: i64 = -0x7FFFFFFFi64
+    let i: u32 = 0u32
+    while i < words {
+        let w: u32 = chip.Chip.peek32(c, addr.wrapping_add(i.wrapping_mul(4u32)))
+        h = (h ^ w.to_u64()).wrapping_mul(prime)
+        let s: i64 = sign_extend24(w).to_i64()
+        if (i & 1u32) == 0u32 {
+            if s < min0 { min0 = s }
+            if s > max0 { max0 = s }
+        } else {
+            if s < min1 { min1 = s }
+            if s > max1 { max1 = s }
+        }
+        a.push_word(w)
+        i = i + 1u32
+    }
+    let flat: bool = if words == 0u32 {
+        true
+    } else {
+        (max0 - min0) <= AUDIO_FLAT_THRESHOLD && (max1 - min1) <= AUDIO_FLAT_THRESHOLD
+    }
+    // Match a mark for this address.
+    if a.marks[0].valid && a.marks[0].addr == addr {
+        if a.marks[0].hash == h && a.marks[0].words == words && !flat {
+            a.dropouts = a.dropouts + 1u64
+        }
+        a.marks[0].hash = h
+        a.marks[0].words = words
+        a.marks[0].flat = flat
+    } else if a.marks[1].valid && a.marks[1].addr == addr {
+        if a.marks[1].hash == h && a.marks[1].words == words && !flat {
+            a.dropouts = a.dropouts + 1u64
+        }
+        a.marks[1].hash = h
+        a.marks[1].words = words
+        a.marks[1].flat = flat
+    } else {
+        let slot: u64 = a.next_slot.to_u64()
+        a.marks[slot] = HalfMark {
+            valid: true,
+            addr: addr,
+            words: words,
+            hash: h,
+            flat: flat,
+        }
+        a.next_slot = (a.next_slot + 1u8) & 1u8
+    }
+    a.halves = a.halves + 1u64
+    a.last_half_cycle = cycle
+}
+
+/// Reset the ring and dropout marks (a new capture), keeping counters.
+pub fn Audio.clear_sink(mut a: Audio) {
+    a.head = 0u64
+    a.count = 0u64
+    a.overwritten = 0u64
+    a.peak = 0u32
+    a.marks[0].valid = false
+    a.marks[1].valid = false
+    a.next_slot = 0u8
+}

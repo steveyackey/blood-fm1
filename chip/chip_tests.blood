@@ -1,0 +1,620 @@
+namespace chip
+
+// ---------------------------------------------------------------------------
+// Chip unit tests: memory map, timers, interrupts, GPIO, SPI, ADC, ALNK,
+// UART, CRC, random, P33 watchdog/reset.
+
+priv fn t_p33_xfer(mut c: Chip, b: u8) -> u8 {
+    c.write32(P33_DAT, b.to_u32())
+    let con: u32 = c.read32(P33_CON)
+    c.write32(P33_CON, con | 0x10u32)
+    c.read32(P33_DAT).to_u8()
+}
+
+priv fn t_p33_op(mut c: Chip, op: u8, addr: u8, data: u8) {
+    let con: u32 = c.read32(P33_CON)
+    c.write32(P33_CON, (con & 0xFFFFFEFFu32) | 1u32)
+    t_p33_xfer(mut c, (((op.to_u32() << 5u32) | ((addr.to_u32() >> 8u32) & 3u32)) & 0xFFu32).to_u8())
+    t_p33_xfer(mut c, addr)
+    t_p33_xfer(mut c, data)
+    let con2: u32 = c.read32(P33_CON)
+    c.write32(P33_CON, con2 & 0xFFFFFEFEu32)
+}
+
+priv fn t_p33_read(mut c: Chip, addr: u8) -> u8 {
+    let con: u32 = c.read32(P33_CON)
+    c.write32(P33_CON, (con & 0xFFFFFEFFu32) | 1u32)
+    t_p33_xfer(mut c, (0x80u32 | ((addr.to_u32() >> 8u32) & 3u32)).to_u8())
+    t_p33_xfer(mut c, addr)
+    let v: u8 = t_p33_xfer(mut c, 0x5Eu8)
+    let con2: u32 = c.read32(P33_CON)
+    c.write32(P33_CON, con2 & 0xFFFFFEFEu32)
+    v
+}
+
+test "memory map RAM XIP and unknown logging" {
+    let img: Vec<u8> = Vec.filled<u8>(16u64, 0xAAu8)
+    img[0] = 0x11u8
+    img[1] = 0x22u8
+    img[2] = 0x33u8
+    img[3] = 0x44u8
+    let c: Chip = Chip.with_memory(0x1000u64, img)
+    assert c.ram.len() == 0x1000u64
+    // RAM little-endian word and lane reads/writes
+    c.write32(RAM_BASE + 0x100u32, 0x11223344u32)
+    assert c.read32(RAM_BASE + 0x100u32) == 0x11223344u32
+    assert c.read16(RAM_BASE + 0x100u32) == 0x3344u16
+    assert c.read8(RAM_BASE + 0x102u32) == 0x22u8
+    c.write16(RAM_BASE + 0x200u32, 0xABCDu16)
+    assert c.read16(RAM_BASE + 0x200u32) == 0xABCDu16
+    c.write8(RAM_BASE + 0x201u32, 0x55u8)
+    assert c.read32(RAM_BASE + 0x200u32) == 0x000055CDu32
+    // misaligned RAM 32-bit access aligns down (hardware rule)
+    assert c.read32(RAM_BASE + 0x101u32) == 0x11223344u32
+    assert c.alignment_traps(RAM_BASE + 0x101u32, 4u8)
+    assert !c.alignment_traps(RAM_BASE + 0x100u32, 4u8)
+    // RAM boundary
+    c.write32(RAM_BASE + 0xFFCu32, 0xDEADBEEFu32)
+    assert c.peek32(RAM_BASE + 0xFFCu32) == 0xDEADBEEFu32
+    // XIP reads (little-endian, read-only)
+    assert c.read32(XIP_BASE) == 0x44332211u32
+    assert c.read8(XIP_BASE + 2u32) == 0x33u8
+    assert c.unknown_count == 0u64
+    // XIP write is recorded, not swallowed
+    c.set_pc(0x02000120u32)
+    c.write32(XIP_BASE + 4u32, 0x12345678u32)
+    assert c.unknown_count == 1u64
+    assert c.unknown.len() == 1u64
+    let u: UnknownAccess = c.unknown[0]
+    assert u.write && u.addr == XIP_BASE + 4u32 && u.width == 4u8
+    assert u.value == 0x12345678u32 && u.pc == 0x02000120u32
+    // unknown read returns 0 and records width/address
+    c.set_pc(0x02000130u32)
+    assert c.read16(0x00001234u32) == 0u16
+    assert c.unknown_count == 2u64
+    let u2: UnknownAccess = c.unknown[1]
+    assert !u2.write && u2.addr == 0x1234u32 && u2.width == 2u8
+    // Fetch is zero-padded and never logs
+    let xb: Chip = Chip.with_xip(Vec.filled<u8>(4u64, 0x11u8))
+    assert xb.fetch32(XIP_BASE) == 0x11111111u32
+    assert xb.read8(XIP_BASE + 1u32) == 0x11u8
+    // Unknown log is capped but count keeps rising
+    let c3: Chip = Chip.new()
+    let i: u32 = 0u32
+    while i < 70u32 {
+        c3.read32(0x00002000u32 + i * 4u32)
+        i = i + 1u32
+    }
+    assert c3.unknown_count == 70u64
+    assert c3.unknown.len() == UNKNOWN_LOG_CAP
+}
+
+test "peek is side-effect free" {
+    let c: Chip = Chip.new()
+    c.set_adc_input(4u8, 777u16)
+    c.write32(0x13100u32, 0x450u32) // start conversion on ch4
+    assert c.adc_pending
+    let before: u64 = c.unknown_count
+    let r0: u32 = c.peek32(0x13B00u32)
+    let r1: u32 = c.peek32(0x13B00u32)
+    assert r0 == r1 // RNG not advanced by reading
+    assert c.peek32(0x13100u32) & 0x80u32 == 0u32 // conversion not advanced
+    assert c.peek32(0x13104u32) == 777u32
+    assert c.peek32(RAM_BASE + 0x1234u32) == 0u32
+    assert c.unknown_count == before
+    // peek of a device read that would log unknown does not log or advance
+    c.write32(0x13B00u32, 0u32)
+    let inc: u32 = c.peek32(0x1EEF100u32)
+    assert inc == 0u32
+}
+
+test "timer4 and timer5 counting and IRQ 63" {
+    let c: Chip = Chip.new()
+    c.set_hz(240_000_000u64)
+    // TIMER4 free running 24 MHz
+    c.write32(0x10808u32, 0xFFFFFFFFu32)
+    c.write32(0x10804u32, 0u32)
+    c.write32(0x10800u32, 0x19u32)
+    assert c.read32(0x10800u32) == 0x19u32
+    c.tick(240_000u64) // 1 ms at 240 MHz = 24000 T4 ticks
+    assert c.read32(0x10804u32) == 24_000u32
+    c.write32(0x10804u32, 0u32)
+    assert c.read32(0x10804u32) == 0u32
+    c.write32(0x10800u32, 0u32)
+    assert c.read32(0x10804u32) == 0u32
+
+    // TIMER5: 6 MHz source, PRD 600 = 10 kHz tick at 240 MHz (24000 cycles)
+    c.write32(0x10908u32, 600u32)
+    assert c.read32(0x10908u32) == 600u32
+    c.write32(0x10900u32, 0x4000u32) // clear pending, off
+    c.write32(0x10900u32, 0x4019u32) // enable + source bits
+    assert (c.read32(0x10900u32) & 0x8000u32) == 0u32
+    c.tick(12_000u64)
+    assert c.read32(0x10904u32) == 300u32
+    c.tick(11_999u64)
+    assert (c.read32(0x10900u32) & 0x8000u32) == 0u32
+    assert c.t5_ticks == 0u64
+    c.tick(1u64)
+    assert (c.read32(0x10900u32) & 0x8000u32) != 0u32
+    assert c.t5_ticks == 1u64
+    assert c.read32(0x10904u32) == 0u32
+    // Enable IRQ 63 at priority 1 (word 7, nibble 7)
+    c.write32(0x1EEF100u32 + 28u32, 0x30000000u32)
+    let irq: Option<Irq> = c.pending_irq()
+    assert irq is .Some
+    let got: Irq = irq ?? Irq { number: 0u8, priority: 0u8 }
+    assert got.number == 63u8 && got.priority == 1u8
+    assert c.irq_pending_level()
+    // Acknowledge pending with CON bit 14
+    c.write32(0x10900u32, 0x4019u32 | 0x4000u32)
+    assert (c.read32(0x10900u32) & 0x8000u32) == 0u32
+    assert c.pending_irq() is .None
+    // Another full period
+    c.tick(24_000u64)
+    assert c.t5_ticks == 2u64
+    assert (c.read32(0x10900u32) & 0x8000u32) != 0u32
+    // Disabling timer clears next deadline
+    c.write32(0x10900u32, 0x0u32)
+    c.tick(1_000_000u64)
+    assert c.t5_ticks == 2u64
+}
+
+test "interrupt controller enable priority pending and software latch" {
+    let c: Chip = Chip.new()
+    // Enable IRQ 63 prio 2 and IRQ 3 prio 5 (OS tick source via soft/extra)
+    c.set_irq_config(0u8, 63u8, 2u8, true)
+    c.set_irq_config(0u8, 3u8, 5u8, true)
+    assert c.irq_enabled(0u8, 63u8)
+    assert c.irq_priority(0u8, 63u8) == 2u8
+    assert !c.irq_enabled(1u8, 63u8)
+    // Software latch at 0x1EEF1A0/1A4: bit 0 = IRQ 120
+    c.set_irq_config(0u8, 120u8, 1u8, true)
+    c.write32(0x1EEF1A0u32, 1u32)
+    assert c.read32(0x1EEF1A0u32) == 1u32
+    assert c.read32(0x1EEF1A4u32) == 0u32
+    let irq: Option<Irq> = c.pending_irq()
+    assert irq is .Some
+    let a: Irq = irq ?? Irq { number: 0u8, priority: 0u8 }
+    assert a.number == 120u8 && a.priority == 1u8
+    // Raise higher prio source via extra pending
+    c.raise_irq(63u8)
+    let irq2: Option<Irq> = c.pending_irq()
+    let b: Irq = irq2 ?? Irq { number: 0u8, priority: 0u8 }
+    assert b.number == 63u8 && b.priority == 2u8
+    c.raise_irq(3u8)
+    let irq3: Option<Irq> = c.take_irq()
+    let d: Irq = irq3 ?? Irq { number: 0u8, priority: 0u8 }
+    assert d.number == 3u8 && d.priority == 5u8
+    c.clear_irq(3u8)
+    let irq4: Option<Irq> = c.take_irq()
+    let e: Irq = irq4 ?? Irq { number: 0u8, priority: 0u8 }
+    assert e.number == 63u8
+    // Pending bitmap at 0x1EEF180 + 4w: IRQ 63 is word 1 bit 31; 120 word 3 bit 24
+    assert (c.read32(0x1EEF184u32) & 0x80000000u32) != 0u32
+    assert (c.read32(0x1EEF18Cu32) & 0x01000000u32) != 0u32
+    // Clear software latch
+    c.write32(0x1EEF1A4u32, 1u32)
+    assert c.read32(0x1EEF1A0u32) == 0u32
+    assert c.read32(0x1EEF18Cu32) == 0u32
+    // Disabling IRQ 63 leaves nothing selected
+    c.set_irq_config(0u8, 63u8, 2u8, false)
+    c.clear_irq(63u8)
+    assert c.pending_irq() is .None
+    // Core 1 bank is independent
+    c.set_irq_config(1u8, 63u8, 7u8, true)
+    c.raise_irq(63u8)
+    assert c.pending_irq_for(0u8) is .None
+    assert c.pending_irq_for(1u8) is .Some
+    // OS tick at 0x1EEF0EC: 10 ms at 240 MHz, IRQ 3
+    c.set_irq_config(0u8, 3u8, 4u8, true)
+    c.write32(0x1EEF0F4u32, 240_000u32)
+    c.write32(0x1EEF0ECu32, 0x41u32) // clear + enable
+    c.tick(2_399_999u64)
+    assert !c.tick_pending
+    c.tick(1u64)
+    assert c.tick_pending
+    assert (c.read32(0x1EEF0ECu32) & 0x80u32) != 0u32
+    let t: Option<Irq> = c.pending_irq()
+    assert t is .Some
+    let ti: Irq = t ?? Irq { number: 0u8, priority: 0u8 }
+    assert ti.number == 3u8
+    c.write32(0x1EEF0ECu32, 0x41u32) // acknowledge bit 6, stay running
+    assert (c.read32(0x1EEF0ECu32) & 0x80u32) == 0u32
+}
+
+test "GPIO pinmux and pin events" {
+    let c: Chip = Chip.new()
+    c.write32(0x50000u32, 0x00000105u32) // PA out
+    assert c.read32(0x50000u32) == 0x105u32
+    assert c.read32(0x50004u32) == 0xFFFFu32
+    c.set_gpio_low(0u8, 0x21u32)
+    assert c.read32(0x50004u32) == 0xFFFFu32 ^ 0x21u32
+    assert c.gpio_in(0u8) == 0xFFFFu32 ^ 0x21u32
+    // Same value write emits no event; changed value emits one with cycle.
+    c.tick(100u64)
+    c.write32(0x50000u32, 0x00000105u32)
+    assert c.pin_events.len() == 1u64 // only the first write at cycle 0
+    c.write32(0x50000u32, 0x00000109u32)
+    assert c.pin_events.len() == 2u64
+    let ev: PinEvent = c.pin_events[1]
+    assert ev.port == 0u8 && ev.value == 0x109u32 && ev.cycle == 100u64
+    // PH out and PB out are independent ports
+    c.write32(0x501C0u32, 0x240u32)
+    assert c.read32(0x501C0u32) == 0x240u32
+    c.write32(0x50044u32, 0x00000080u32)
+    assert (c.read32(0x50044u32) & 0x80u32) != 0u32
+    c.set_gpio_low(1u8, 0x80u32)
+    assert (c.read32(0x50044u32) & 0x80u32) == 0u32
+    // Pinmux / IOMAP words store and read back
+    c.write32(0x51020u32, 0x10u32)
+    c.write32(0x51030u32, 0x1234u32)
+    assert c.read32(0x51020u32) == 0x10u32
+    assert c.read32(0x51030u32) == 0x1234u32
+    assert c.pinmux_events.len() == 2u64
+    // Core control defaults and cycle counter gated by DBG_CON bits
+    assert c.read32(0x1EEE004u32) == 2u32
+    assert c.read32(0x1EEE008u32) & 0x4000u32 != 0u32
+    assert c.read32(0x1EEE380u32) == 0x07FFFFFFu32
+    c.write32(0x1EEE344u32, 0x7u32)
+    c.tick(12345u64)
+    assert c.read32(0x1EEE218u32) == 12445u32
+    c.write32(0x1EEE344u32, 0x0u32)
+    assert c.read32(0x1EEE218u32) == 0u32
+    // C1_CON bit 3 release latch
+    c.write32(0x1EEE004u32, 0x0u32)
+    c.write32(0x1EEE004u32, 0x8u32)
+    assert c.cpu1_release
+    // PLL0 defaults from the bootloader
+    assert c.read32(0x119A0u32) == 0x45400203u32
+    assert c.read32(0x119A4u32) == 0x3F503026u32
+    // 0x10008 bit 3 releases core 1 once
+    let c2: Chip = Chip.new()
+    c2.write32(0x10008u32, 8u32)
+    assert c2.cpu1_release
+}
+
+test "SPI1 screen bytes handshake and IRQ 16" {
+    let c: Chip = Chip.new()
+    c.put_bytes(RAM_BASE + 0x400u32, b"\x11\x22\x33\x44")
+    // D/C low command byte, D/C high data byte
+    c.write32(0x50080u32, 0x0u32)
+    c.write32(0x11D08u32, 0x2Cu32)
+    c.write32(0x50080u32, 0x100u32)
+    c.write32(0x11D08u32, 0xA5u32)
+    assert c.spi1_bytes.len() == 2u64
+    let b0: SpiByte = c.spi1_bytes[0]
+    let b1: SpiByte = c.spi1_bytes[1]
+    assert b0.byte == 0x2Cu8 && !b0.dc
+    assert b1.byte == 0xA5u8 && b1.dc
+    // DMA transfer from RAM
+    c.write32(0x11D0Cu32, RAM_BASE + 0x400u32)
+    c.write32(0x11D10u32, 4u32)
+    assert c.spi1_bytes.len() == 6u64
+    assert c.spi1_bytes[5].byte == 0x44u8 && c.spi1_bytes[5].dc
+    assert c.read32(0x11D10u32) == 0u32
+    // Non-timed transfer: CON reads done bit set immediately
+    assert (c.read32(0x11D00u32) & 0x8000u32) != 0u32
+    // IRQ enabled: IRQ 16 arrives after the bytes' wire time (baud 4 => 12 MHz)
+    c.write32(0x11D04u32, 4u32)
+    c.write32(0x11D00u32, 0x6000u32) // EN + clear pending
+    c.write32(0x11D08u32, 0x01u32)
+    // 1 byte at 12 MHz: 8 * 240M / 12M = 160 cycles
+    assert !c.spi1_pending
+    c.tick(159u64)
+    assert !c.spi1_pending
+    c.tick(1u64)
+    assert c.spi1_pending
+    c.set_irq_config(0u8, IRQ_SPI1, 3u8, true)
+    let irq: Option<Irq> = c.pending_irq()
+    assert irq is .Some
+    let got: Irq = irq ?? Irq { number: 0u8, priority: 0u8 }
+    assert got.number == IRQ_SPI1
+    // Writing CON with bit14 clears pending
+    c.write32(0x11D00u32, 0x6000u32)
+    assert !c.spi1_pending
+    assert c.pending_irq() is .None
+    // Clearing bit13 cancels a due IRQ
+    c.write32(0x11D08u32, 0x02u32)
+    c.write32(0x11D00u32, 0x4000u32) // EN off
+    c.tick(10_000u64)
+    assert !c.spi1_pending
+    // Timed mode: done bit stays clear until wire time elapses
+    c.spi1_timed = true
+    c.write32(0x11D04u32, 4u32)
+    c.write32(0x11D08u32, 0x03u32)
+    assert (c.read32(0x11D00u32) & 0x8000u32) == 0u32
+    c.tick(160u64)
+    assert (c.read32(0x11D00u32) & 0x8000u32) != 0u32
+    let taken: Vec<SpiByte> = c.take_spi1_bytes()
+    assert taken.len() == 9u64
+    assert c.spi1_bytes.len() == 0u64
+}
+
+test "SPI2 shifts bytes and schedules IRQ 37" {
+    let c: Chip = Chip.new()
+    c.write32(0x11E08u32, 0x12u32)
+    c.write32(0x11E08u32, 0x34u32)
+    assert c.spi2_bytes.len() == 2u64
+    assert c.spi2_bytes[0] == 0x12u8 && c.spi2_bytes[1] == 0x34u8
+    // DMA up to 64 bytes from RAM
+    c.put_bytes(RAM_BASE + 0x100u32, b"\xAA\xBB\xCC")
+    c.write32(0x11E0Cu32, RAM_BASE + 0x100u32)
+    c.write32(0x11E10u32, 3u32)
+    assert c.spi2_bytes.len() == 5u64
+    assert c.spi2_bytes[4] == 0xCCu8
+    // CON done bit always reads set
+    assert (c.read32(0x11E00u32) & 0x8000u32) != 0u32
+    // IRQ 37 at the SPI2 byte time when bit13 enabled
+    c.write32(0x11E04u32, 0u32)
+    c.write32(0x11E00u32, 0x2000u32)
+    c.write32(0x11E08u32, 0x55u32)
+    // 1 byte * 16 * (0+1) clocks at 48 MHz = 16 / 48M s => 80 cycles at 240 MHz
+    assert !c.spi2_pending
+    c.tick(79u64)
+    assert !c.spi2_pending
+    c.tick(1u64)
+    assert c.spi2_pending
+    c.write32(0x11E00u32, 0x4000u32)
+    assert !c.spi2_pending
+    let bytes: Vec<u8> = c.take_spi2_bytes()
+    assert bytes.len() == 6u64
+}
+
+test "SARADC pot battery conversion done and IRQ 24" {
+    let c: Chip = Chip.new()
+    assert c.adc_in[4] == 900u16
+    assert c.adc_in[3] == 640u16
+    c.set_adc_input(4u8, 777u16)
+    assert c.adc_in[4] == 777u16
+    // Start conversion channel 4, bit6 start, bit4 enable, bit5 IRQ
+    c.write32(0x13100u32, 0x4000u32 | 0x400u32 | 0x10u32 | 0x40u32 | 0x20u32)
+    assert (c.read32(0x13100u32) & 0x80u32) == 0u32
+    // deterministic 40 us delay = 9600 cycles at 240 MHz
+    c.tick(9599u64)
+    assert (c.read32(0x13100u32) & 0x80u32) == 0u32
+    c.tick(1u64)
+    assert (c.read32(0x13100u32) & 0x80u32) != 0u32
+    assert c.read32(0x13104u32) == 777u32
+    assert c.adc_irq
+    c.set_irq_config(0u8, IRQ_SARADC, 5u8, true)
+    let irq: Option<Irq> = c.pending_irq()
+    assert irq is .Some
+    let got: Irq = irq ?? Irq { number: 0u8, priority: 0u8 }
+    assert got.number == IRQ_SARADC
+    // Acknowledge: CON = 0x40 clears done and IRQ
+    c.write32(0x13100u32, 0x40u32)
+    assert (c.read32(0x13100u32) & 0x80u32) == 0u32
+    assert !c.adc_irq
+    assert c.pending_irq() is .None
+    // Battery channel 3
+    c.write32(0x13100u32, 0x40u32 | 0x300u32 | 0x10u32 | 0x40u32)
+    c.tick(9600u64)
+    assert c.read32(0x13104u32) == 640u32
+    // Reading RES and CON does not clear done
+    assert (c.read32(0x13100u32) & 0x80u32) != 0u32
+}
+
+test "CRC16 known vectors and register semantics" {
+    assert crc16(b"123456789") == 0x31C3u16
+    let c: Chip = Chip.new()
+    let msg: [u8; 9] = [0x31u8, 0x32u8, 0x33u8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        c.write32(0x13500u32, msg[i].to_u32())
+        i = i + 1u64
+    }
+    assert c.read32(0x13504u32) == 0x31C3u32
+    assert c.read32(0x13500u32) == 0u32
+    // Seed register then feed: CCITT-FALSE = 0x29B1
+    c.write32(0x13504u32, 0xFFFFu32)
+    let j: u64 = 0u64
+    while j < 9u64 {
+        c.write32(0x13500u32, msg[j].to_u32())
+        j = j + 1u64
+    }
+    assert c.read32(0x13504u32) == 0x29B1u32
+    // Only low byte of value is fed
+    c.write32(0x13504u32, 0u32)
+    c.write32(0x13500u32, 0x1234u32)
+    assert c.read32(0x13504u32) == crc16(b"4").to_u32()
+}
+
+test "random generator deterministic and nonzero" {
+    let a: Chip = Chip.new()
+    let b: Chip = Chip.new()
+    let v1: u32 = a.read32(0x13B00u32)
+    let v2: u32 = b.read32(0x13B00u32)
+    assert v1 == v2
+    assert v1 != 0u32
+    let h1: u32 = a.read32(0x13B04u32)
+    let h2: u32 = b.read32(0x13B04u32)
+    assert h1 == h2
+    assert h1 != 0u32
+    // Peek does not advance; a different seed gives different values
+    let p: u32 = a.peek32(0x13B00u32)
+    assert a.peek32(0x13B00u32) == p
+    let c: Chip = Chip.new()
+    c.set_rand_seed(1u64)
+    let d: Chip = Chip.new()
+    d.set_rand_seed(1u64)
+    let i: u32 = 0u32
+    while i < 32u32 {
+        assert c.read32(0x13B00u32) == d.read32(0x13B00u32)
+        i = i + 1u32
+    }
+    // Seed 0 is replaced by the default nonzero seed
+    let e: Chip = Chip.new()
+    e.set_rand_seed(0u64)
+    assert e.rand != 0u64
+    // Writes to RAND are ignored
+    e.write32(0x13B00u32, 0xFFFFFFFFu32)
+    assert e.read32(0x13B00u32) != 0u32
+}
+
+test "P33 watchdog period feed soft reset and reset cause" {
+    let c: Chip = Chip.new()
+    c.set_hz(240_000_000u64)
+    // P33 register write/read/or protocol
+    t_p33_op(mut c, 0u8, 0x05u8, 0x5Eu8)
+    assert t_p33_read(mut c, 0x05u8) == 0x5Eu8
+    t_p33_op(mut c, 1u8, 0x05u8, 0x01u8)
+    assert t_p33_read(mut c, 0x05u8) == 0x5Fu8
+    // Watchdog: period 1 ms (bits 0), enable bit 4, feed bit 6
+    t_p33_op(mut c, 0u8, 0x80u8, 0x00u8)
+    t_p33_op(mut c, 1u8, 0x80u8, 0x10u8)
+    assert c.wdt_at == 240_000u64
+    c.tick(100_000u64)
+    t_p33_op(mut c, 1u8, 0x80u8, 0x40u8) // feed: OR bit 6
+    assert c.wdt_at == 100_000u64 + 240_000u64
+    c.tick(239_999u64)
+    assert !c.reset_due()
+    c.tick(1u64)
+    assert c.reset_due()
+    assert c.reset_cause == P33_RST_WDT
+    assert c.read32(0x100C0u32) == 0u32
+    let cause: Option<u8> = c.take_reset()
+    assert cause is .Some
+    let got: u8 = cause ?? 0u8
+    assert got == P33_RST_WDT
+    assert c.resets == 1u32
+    assert c.reset_cause() == P33_RST_WDT
+    assert t_p33_read(mut c, 0x12u8) == P33_RST_WDT
+    assert t_p33_read(mut c, 0x80u8) == 0u8
+    assert !c.reset_due()
+    // Soft reset through PR_PWR bit 4
+    t_p33_op(mut c, 1u8, 0xA0u8, 0x10u8)
+    assert c.reset_due()
+    assert c.reset_cause == P33_RST_SOFT
+    let cause2: Option<u8> = c.take_reset()
+    assert cause2 is .Some
+    let got2: u8 = cause2 ?? 0u8
+    assert got2 == P33_RST_SOFT
+    assert t_p33_read(mut c, 0x12u8) == P33_RST_SOFT
+    assert c.resets == 2u32
+    // Stopping the watchdog cancels its deadline
+    t_p33_op(mut c, 0u8, 0x80u8, 0x0u8)
+    c.tick(10_000_000u64)
+    assert !c.reset_due()
+}
+
+test "ALNK0 audio half completion pending and IRQ 11" {
+    let c: Chip = Chip.new()
+    c.set_hz(240_000_000u64)
+    c.write32(0x12E04u32, 0x5000u32) // channels 3 (bits 12,14)
+    c.write32(0x12E0Cu32, 0x83u32)
+    c.write32(0x12E1Cu32, RAM_BASE + 0x1000u32)
+    c.write32(0x12E20u32, 256u32)
+    c.write32(0x12E00u32, 0x800u32) // enable DMA
+    // half period = 128 stereo frames * 544 T4 ticks = 696320 cycles at 240 MHz
+    assert c.alnk_half_period() == 696_320u64
+    assert (c.read32(0x12E00u32) & 0x8000u32) == 0u32
+    c.tick(696_319u64)
+    assert c.audio_events.len() == 0u64
+    c.tick(1u64)
+    assert c.audio_events.len() == 1u64
+    assert c.audio_halves == 1u64
+    let ev: AudioHalf = c.audio_events[0]
+    assert ev.addr == RAM_BASE + 0x1000u32 && ev.words == 256u32
+    assert ev.cycle == 696_320u64
+    assert (c.read32(0x12E00u32) & 0x8000u32) != 0u32 // half bit now 1
+    assert (c.read32(0x12E08u32) & 0x80u32) != 0u32
+    c.set_irq_config(0u8, IRQ_ALNK0, 6u8, true)
+    let irq: Option<Irq> = c.pending_irq()
+    assert irq is .Some
+    let got: Irq = irq ?? Irq { number: 0u8, priority: 0u8 }
+    assert got.number == IRQ_ALNK0 && got.priority == 6u8
+    // Acknowledge half (CON2 write bit 3 clears pending bit 7)
+    c.write32(0x12E08u32, 0x08u32)
+    assert (c.read32(0x12E08u32) & 0x80u32) == 0u32
+    assert c.pending_irq() is .None
+    // Second half goes to the second buffer
+    c.tick(696_320u64)
+    assert c.audio_events.len() == 2u64
+    let ev2: AudioHalf = c.audio_events[1]
+    assert ev2.addr == RAM_BASE + 0x1000u32 + 256u32 * 4u32
+    assert (c.read32(0x12E00u32) & 0x8000u32) == 0u32
+    // Stop DMA
+    c.write32(0x12E00u32, 0x0u32)
+    c.tick(5_000_000u64)
+    assert c.audio_events.len() == 2u64
+    let drained: Vec<AudioHalf> = c.take_audio_events()
+    assert drained.len() == 2u64
+    assert c.audio_events.len() == 0u64
+}
+
+test "UART1 MIDI input DMA ring timeout and IRQ 20" {
+    let c: Chip = Chip.new()
+    c.set_hz(240_000_000u64)
+    c.put_bytes(RAM_BASE + 0x2000u32, b"\x00\x00\x00\x00\x00\x00\x00\x00")
+    c.write32(0x1211Cu32, RAM_BASE + 0x2000u32) // RXSADR
+    c.write32(0x12120u32, RAM_BASE + 0x2008u32) // RXEADR
+    c.write32(0x12124u32, 2u32) // RXCNT (threshold)
+    c.write32(0x12110u32, 60000u32) // OTCNT
+    // Setup from bsp: RXDMA (0x40), RDC (0x80), clear R/OT, no IEs, then enable bit0
+    c.write32(0x12100u32, 0x40u32 | 0x80u32 | 0x1000u32 | 0x400u32)
+    let con0: u32 = c.read32(0x12100u32)
+    c.write32(0x12100u32, con0 | 1u32)
+    // enable RX IRQ (con0 bit 3) and timeout IRQ (bit 5)
+    let con1: u32 = c.read32(0x12100u32)
+    c.write32(0x12100u32, con1 | 0x08u32 | 0x20u32)
+    assert c.push_midi_byte(0x90u8)
+    assert c.push_midi_byte(0x3Cu8)
+    // 31250 baud: 10 bits/byte = 76800 cycles at 240 MHz
+    assert c.uart_byte_time() == 76_800u64
+    c.tick(76_799u64)
+    assert c.read8(RAM_BASE + 0x2000u32) == 0x00u8
+    assert c.uart_since == 0u32
+    c.tick(1u64)
+    assert c.read8(RAM_BASE + 0x2000u32) == 0x90u8
+    assert c.uart_since == 1u32
+    c.tick(76_800u64)
+    assert c.read8(RAM_BASE + 0x2001u32) == 0x3Cu8
+    assert c.uart_since == 2u32
+    // Latch count through CON bit 7, then clear pending bits
+    let cc: u32 = c.read32(0x12100u32)
+    c.write32(0x12100u32, cc | 0x80u32)
+    assert c.read32(0x12128u32) == 2u32 // HRXCNT
+    assert c.read32(0x12100u32) & 0x4000u32 != 0u32 // RPND bit 14
+    c.set_irq_config(0u8, IRQ_UART1, 4u8, true)
+    let irq: Option<Irq> = c.pending_irq()
+    assert irq is .Some
+    let got: Irq = irq ?? Irq { number: 0u8, priority: 0u8 }
+    assert got.number == IRQ_UART1
+    c.write32(0x12100u32, (c.read32(0x12100u32) & 0xFFFFu32)) // keep
+    // clear RPND via bit12 and check
+    let cnow: u32 = c.read32(0x12100u32)
+    c.write32(0x12100u32, cnow | 0x1000u32)
+    assert (c.read32(0x12100u32) & 0x4000u32) == 0u32
+    // timeout: 60000 UART clocks at 48 MHz = 300000 cycles
+    c.tick(299_999u64)
+    assert (c.read32(0x12100u32) & 0x800u32) == 0u32
+    c.tick(1u64)
+    assert (c.read32(0x12100u32) & 0x800u32) != 0u32
+    let cnow2: u32 = c.read32(0x12100u32)
+    c.write32(0x12100u32, cnow2 | 0x400u32)
+    assert (c.read32(0x12100u32) & 0x800u32) == 0u32
+    // TX count write sets TPND (bit 15)
+    c.write32(0x12118u32, 4u32)
+    assert (c.read32(0x12100u32) & 0x8000u32) != 0u32
+    // Bytes arriving with UART off are dropped, not written
+    let c2: Chip = Chip.new()
+    c2.push_midi_byte(0x55u8)
+    c2.tick(100_000u64)
+    assert c2.uart_dropped == 1u64
+}
+
+test "reset clears peripheral state but keeps RAM" {
+    let c: Chip = Chip.new()
+    c.put32(RAM_BASE + 0x100u32, 0xCAFEBABEu32)
+    c.write32(0x10800u32, 0x19u32)
+    c.write32(0x10900u32, 0x4019u32)
+    c.tick(1000u64)
+    c.request_reset(P33_RST_SOFT)
+    let cause: Option<u8> = c.take_reset()
+    assert cause is .Some
+    assert c.t4_con == 0u32
+    assert c.t5_con == 0u32
+    assert c.peek32(RAM_BASE + 0x100u32) == 0xCAFEBABEu32
+    assert c.read32(0x119A0u32) == 0x45400203u32
+    assert c.read32(0x1EEE004u32) == 2u32
+}

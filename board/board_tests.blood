@@ -1,0 +1,572 @@
+namespace board
+
+// ---------------------------------------------------------------------------
+// Board unit tests: ST7789 protocol/framebuffer, key matrix/encoders/LEDs,
+// ADC wiring, ALNK0 audio sink with dropouts, and snapshot determinism.
+
+priv fn b_shift_column(mut b: Board, mut c: chip.Chip, word: u16) {
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let shift: u32 = 15u32 - i
+        let bit: u32 = (word >> shift.to_u16()).to_u32() & 1u32
+        let base: u32 = b.pa_out & (0xFFFFFFFFu32 ^ ((1u32 << 3u32) | (1u32 << 4u32)))
+        let v0: u32 = base | (bit << 4u32)
+        c.write32(0x50000u32, v0)
+        b.sync(mut c)
+        let v1: u32 = v0 | (1u32 << 3u32)
+        c.write32(0x50000u32, v1)
+        b.sync(mut c)
+        i = i + 1u32
+    }
+    let base2: u32 = b.pa_out & (0xFFFFFFFFu32 ^ (1u32 << 1u32))
+    c.write32(0x50000u32, base2)
+    b.sync(mut c)
+    c.write32(0x50000u32, base2 | (1u32 << 1u32))
+    b.sync(mut c)
+    c.write32(0x50000u32, base2)
+    b.sync(mut c)
+}
+
+priv fn b_select_column(mut b: Board, mut c: chip.Chip, col: u32) {
+    let word: u16 = (0xFFFFu32 ^ (1u32 << col)).to_u16()
+    b_shift_column(mut b, mut c, word)
+}
+
+priv fn b_spi2_column(mut b: Board, mut c: chip.Chip, word: u16) {
+    let hi: u32 = (word.to_u32() >> 8u32) & 0xFFu32
+    let lo: u32 = word.to_u32() & 0xFFu32
+    c.write32(0x11E08u32, hi)
+    c.write32(0x11E08u32, lo)
+    b.sync(mut c)
+    let base: u32 = b.pa_out & (0xFFFFFFFFu32 ^ (1u32 << 1u32))
+    c.write32(0x50000u32, base)
+    c.write32(0x50000u32, base | (1u32 << 1u32))
+    c.write32(0x50000u32, base)
+    b.sync(mut c)
+}
+
+priv fn b_send_cmd(mut b: Board, mut c: chip.Chip, cmd: u8, args: [u8]) {
+    // D/C low command byte via SPI1 BUF
+    c.write32(0x50080u32, 0u32) // PC8=0
+    c.write32(0x11D08u32, cmd.to_u32())
+    if args.len() > 0u64 {
+        c.write32(0x50080u32, 0x100u32) // PC8=1
+        let i: u64 = 0u64
+        while i < args.len() {
+            c.write32(0x11D08u32, args[i].to_u32())
+            i = i + 1u64
+        }
+    }
+    b.sync(mut c)
+}
+
+test "ST7789 commands window pixel bytes and framebuffer" {
+    let s: Screen = Screen.new()
+    assert s.fb.len() == 57600u64
+    assert !s.display_on && !s.inverted && !s.dirty
+    // 2x2 window at (10, 20)
+    s.feed(0x2Au8, false)
+    s.feed(0u8, true)
+    s.feed(10u8, true)
+    s.feed(0u8, true)
+    s.feed(11u8, true)
+    s.feed(0x2Bu8, false)
+    s.feed(0u8, true)
+    s.feed(20u8, true)
+    s.feed(0u8, true)
+    s.feed(21u8, true)
+    s.feed(0x2Cu8, false)
+    // high byte first: 0xF8 0x00 = red 0xF800, 0x07 0xE0 = green
+    s.feed(0xF8u8, true)
+    assert s.peek_pixel(10u64, 20u64) == 0u16 // high byte held
+    s.feed(0x00u8, true)
+    assert s.peek_pixel(10u64, 20u64) == 0xF800u16
+    assert s.revision == 1u32
+    assert s.dirty
+    s.feed(0x07u8, true)
+    s.feed(0xE0u8, true)
+    assert s.peek_pixel(11u64, 20u64) == 0x07E0u16
+    // next row
+    s.feed(0x00u8, true)
+    s.feed(0x1Fu8, true)
+    assert s.peek_pixel(10u64, 21u64) == 0x001Fu16
+    s.feed(0x12u8, true)
+    s.feed(0x34u8, true)
+    assert s.peek_pixel(11u64, 21u64) == 0x1234u16
+    assert s.frames == 1u64 // window complete
+    assert s.revision == 4u32
+    let h1: u64 = s.hash64()
+    // Redraw same pixels: revision/hash unchanged, dirty can be cleared
+    s.clear_dirty()
+    s.feed(0x2Cu8, false)
+    s.feed(0xF8u8, true)
+    s.feed(0x00u8, true)
+    assert s.revision == 4u32
+    assert !s.dirty
+    assert s.hash64() == h1
+    // Changing a pixel changes revision and hash
+    s.feed(0xAAu8, true)
+    s.feed(0x55u8, true)
+    assert s.revision == 5u32 && s.dirty
+    assert s.hash64() != h1
+    assert s.peek_pixel(11u64, 20u64) == 0xAA55u16
+    // Pieces of the display command set
+    s.feed(0x36u8, false)
+    s.feed(0x12u8, true)
+    assert s.madctl == 0x12u8
+    s.feed(0x3Au8, false)
+    s.feed(0x55u8, true)
+    assert s.pixel_format == 0x55u8
+    s.feed(0x21u8, false)
+    assert s.inverted
+    s.feed(0x22u8, false)
+    assert !s.inverted
+    s.feed(0x29u8, false)
+    assert s.display_on
+    s.feed(0x28u8, false)
+    assert !s.display_on
+    // Reset command clears the framebuffer, turns display off, increments frames
+    let before_frames: u64 = s.frames
+    let before_rev: u32 = s.revision
+    s.feed(0x01u8, false)
+    assert s.peek_pixel(10u64, 20u64) == 0u16
+    assert s.revision == before_rev + 1u32
+    assert s.frames == before_frames + 1u64
+    assert !s.display_on && !s.inverted
+    // Window clamping and odd-size / invalid windows
+    s.feed(0x2Au8, false)
+    s.feed(0u8, true)
+    s.feed(250u8, true)
+    s.feed(0x01u8, true)
+    s.feed(0x00u8, true) // x0=250, x1 clamped to 239 -> invalid (x0 > x1)
+    s.feed(0x2Bu8, false)
+    s.feed(0u8, true)
+    s.feed(0u8, true)
+    s.feed(0u8, true)
+    s.feed(0u8, true)
+    s.feed(0x2Cu8, false)
+    s.feed(0xFFu8, true)
+    s.feed(0xFFu8, true)
+    assert s.peek_pixel(239u64, 0u64) == 0u16 // invalid window ignored
+    // Valid clamped window reaching the right edge
+    s.feed(0x2Au8, false)
+    s.feed(0u8, true)
+    s.feed(239u8, true)
+    s.feed(0x01u8, true)
+    s.feed(0x00u8, true) // x0=239, x1=239
+    s.feed(0x2Bu8, false)
+    s.feed(0u8, true)
+    s.feed(0u8, true)
+    s.feed(0u8, true)
+    s.feed(1u8, true)
+    s.feed(0x2Cu8, false)
+    s.feed(0x12u8, true)
+    s.feed(0x34u8, true)
+    s.feed(0x56u8, true)
+    s.feed(0x78u8, true)
+    assert s.peek_pixel(239u64, 0u64) == 0x1234u16
+    assert s.peek_pixel(239u64, 1u64) == 0x5678u16
+    // RGBA conversion helper
+    let rgba: [u8; 4] = rgb565_to_rgba(0xF800u16)
+    assert rgba[0] == 255u8 && rgba[1] == 0u8 && rgba[2] == 0u8 && rgba[3] == 255u8
+    let g: [u8; 4] = rgb565_to_rgba(0x07E0u16)
+    assert g[0] == 0u8 && g[1] == 255u8 && g[2] == 0u8
+    let full: Vec<u8> = s.to_rgba8()
+    assert full.len() == 57600u64 * 4u64
+}
+
+test "SPI1 DMA draws on screen and backlight follows PA2" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    assert b.backlight_on && !b.display_lit()
+    // Fill two pixels red/green in RAM at 0x01C00100
+    c.put_bytes(chip.RAM_BASE + 0x100u32, b"\xF8\x00\x07\xE0")
+    // Window x 0..1, y 0..0
+    b_send_cmd(mut b, mut c, 0x2Au8, [0u8, 0u8, 0u8, 1u8])
+    b_send_cmd(mut b, mut c, 0x2Bu8, [0u8, 0u8, 0u8, 0u8])
+    b_send_cmd(mut b, mut c, 0x2Cu8, [])
+    c.write32(0x50080u32, 0x100u32) // D/C high
+    c.write32(0x11D0Cu32, chip.RAM_BASE + 0x100u32)
+    c.write32(0x11D10u32, 4u32)
+    b.sync(mut c)
+    assert b.screen.peek_pixel(0u64, 0u64) == 0xF800u16
+    assert b.screen.peek_pixel(1u64, 0u64) == 0x07E0u16
+    assert b.screen.frames == 1u64
+    // Backlight PA2 active low
+    c.write32(0x50000u32, 0x4u32)
+    b.sync(mut c)
+    assert !b.backlight_on
+    b_send_cmd(mut b, mut c, 0x29u8, [])
+    assert b.screen.display_on
+    assert !b.display_lit() // display on but backlight off
+    c.write32(0x50000u32, 0u32)
+    b.sync(mut c)
+    assert b.backlight_on && b.display_lit()
+}
+
+test "key matrix columns rows and encoders" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    // Initial latched 0xFFFF: no column selected -> all rows high
+    assert b.keys.latched == 0xFFFFu16
+    assert b.keys.rows_low() == 0u32
+    assert (c.read32(0x50004u32) & 0xFFFFu32) == 0xFFFFu32
+    // Press key 0 (row4/PA8, col0)
+    assert b.set_key(0u8, true)
+    b_sync_test(mut b, mut c)
+    b_select_column(mut b, mut c, 0u32)
+    let rows: u32 = b.keys.rows_low()
+    assert rows == (1u32 << 4u32) // row index 4 = PA8
+    let pa: u32 = c.read32(0x50004u32)
+    assert (pa & 0xFFFFu32) == (0xFFFFu32 ^ (1u32 << 8u32))
+    // Selecting another column leaves row high
+    b_select_column(mut b, mut c, 5u32)
+    assert b.keys.rows_low() == 0u32
+    assert (c.read32(0x50004u32) & 0xFFFFu32) == 0xFFFFu32
+    // Key 5 = row1 (PA5), col0; key 34 = row2 (PA6), col0
+    assert b.set_key(5u8, true)
+    assert b.set_key(34u8, true)
+    b_select_column(mut b, mut c, 0u32)
+    let rows2: u32 = b.keys.rows_low()
+    assert rows2 == ((1u32 << 1u32) | (1u32 << 2u32) | (1u32 << 4u32))
+    assert (b.keys.pa_in() & 0xFFFFu32) == (0xFFFFu32 ^ ((1u32 << 5u32) | (1u32 << 6u32) | (1u32 << 8u32)))
+    // Release everything
+    b.set_key(0u8, false)
+    b.set_key(5u8, false)
+    b.set_key(34u8, false)
+    b_select_column(mut b, mut c, 0u32)
+    assert b.keys.rows_low() == 0u32
+    // Row 2 (PA6) keys: 34..40 at cols 0..6, 13 at col7, 7 at col8, 6 col9, 12 col10
+    b.set_key(12u8, true)
+    b_select_column(mut b, mut c, 10u32)
+    assert b.keys.rows_low() == (1u32 << 2u32)
+    b.set_key(12u8, false)
+    // Invalid control id rejected
+    assert !b.set_key(41u8, true)
+    // Encoder 0: contacts A col0/PA0 and B col1/PA0, Gray 1=(1,0)
+    b.set_encoder_state(0u8, 1u8)
+    b_select_column(mut b, mut c, 0u32)
+    assert (b.keys.rows_low() & 1u32) == 1u32
+    b_select_column(mut b, mut c, 1u32)
+    assert (b.keys.rows_low() & 1u32) == 0u32
+    // Gray 2=(1,1): both columns pull PA0 low
+    b.set_encoder_state(0u8, 2u8)
+    b_select_column(mut b, mut c, 0u32)
+    assert (b.keys.rows_low() & 1u32) == 1u32
+    b_select_column(mut b, mut c, 1u32)
+    assert (b.keys.rows_low() & 1u32) == 1u32
+    // Gray 3=(0,1): only col1 pulls PA0 low
+    b.set_encoder_state(0u8, 3u8)
+    b_select_column(mut b, mut c, 0u32)
+    assert (b.keys.rows_low() & 1u32) == 0u32
+    b_select_column(mut b, mut c, 1u32)
+    assert (b.keys.rows_low() & 1u32) == 1u32
+    // Encoder 6 contacts col0/1 on row 5 (PB7)
+    b.set_encoder_state(6u8, 1u8)
+    b_select_column(mut b, mut c, 0u32)
+    assert (b.keys.rows_low() & (1u32 << 5u32)) != 0u32
+    assert (b.keys.pb_in() & 0x80u32) == 0u32
+    assert (c.read32(0x50044u32) & 0x80u32) == 0u32
+    b_select_column(mut b, mut c, 1u32)
+    assert (c.read32(0x50044u32) & 0x80u32) != 0u32
+    b.set_encoder_state(6u8, 0u8)
+    // SPI2 also shifts the 74HC595 chain (MSB first)
+    let word: u16 = 0xFFFFu32.to_u16() ^ (1u32 << 3u32).to_u16()
+    b_spi2_column(mut b, mut c, word)
+    assert b.keys.shift == word
+    assert b.keys.latched == word
+    b.set_key(2u8, true) // row1 col2: key 2? key 2 at row1 col6? check key_at
+    // key 9? row1 col5 = 9; row3 col3=26; use key 23 at row3 col0 not selected
+    b.set_key(2u8, false)
+    b.set_key(23u8, true) // row3 col0, not selected (col3 selected)
+    assert b.keys.rows_low() == 0u32
+    b_select_column(mut b, mut c, 0u32)
+    assert b.keys.rows_low() == (1u32 << 3u32)
+}
+
+// helper to refresh inputs without changing column state
+priv fn b_sync_test(mut b: Board, mut c: chip.Chip) {
+    b.sync(mut c)
+}
+
+test "encoder quadrature steps via delta and timing" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    b.set_encoder_step_cycles(100u64)
+    b.set_encoder_delta(0u8, 1i32) // clockwise: pending -4
+    b.sync(mut c) // at cycle 0: first transition immediately
+    assert b.keys.encoder_state(0u8) == 3u8
+    c.tick(99u64)
+    b.sync(mut c)
+    assert b.keys.encoder_state(0u8) == 3u8
+    c.tick(1u64)
+    b.sync(mut c)
+    assert b.keys.encoder_state(0u8) == 2u8
+    c.tick(100u64)
+    b.sync(mut c)
+    assert b.keys.encoder_state(0u8) == 1u8
+    c.tick(100u64)
+    b.sync(mut c)
+    assert b.keys.encoder_state(0u8) == 0u8
+    // One click returned to its starting Gray state; pending exhausted
+    assert b.keys.enc_pending[0] == 0i32
+    // Negative delta turns the other way
+    b.set_encoder_delta(1u8, -1i32)
+    b.sync(mut c)
+    assert b.keys.encoder_state(1u8) == 1u8
+    // Direct phase control
+    b.set_encoder_state(2u8, 2u8)
+    assert b.keys.encoder_state(2u8) == 2u8
+    // Jumping time completes pending transitions
+    b.set_encoder_delta(3u8, 2i32) // 8 transitions
+    c.tick(10_000u64)
+    b.sync(mut c)
+    assert b.keys.encoder_state(3u8) == 0u8
+    assert b.keys.enc_pending[3] == 0i32
+}
+
+test "LED brightness accumulation and take" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    // Select column 0 (latched bit0 low) via bit-bang, first clear all LED lines
+    b_select_column(mut b, mut c, 0u32)
+    assert (b.keys.latched & 1u16) == 0u16
+    // Light PA9 = row1 line (bit1 of lines): LED id 5 (row1 col0)
+    c.write32(0x50000u32, b.pa_out | (1u32 << 9u32))
+    b.sync(mut c)
+    c.tick(1000u64)
+    b.sync(mut c)
+    let fracs: [f32; 41] = b.led_peek(1000u64)
+    assert b.leds.acc[5] == 1000u64
+    assert fracs[5] > 0.9f32
+    assert fracs[6] == 0.0f32
+    // Turn the line off and run another 1000 cycles: fraction halves
+    c.write32(0x50000u32, b.pa_out & (0xFFFFFFFFu32 ^ (1u32 << 9u32)))
+    b.sync(mut c)
+    c.tick(1000u64)
+    b.sync(mut c)
+    let fracs2: [f32; 41] = b.led_peek(2000u64)
+    assert b.leds.acc[5] == 1000u64
+    assert fracs2[5] > 0.4f32 && fracs2[5] < 0.6f32
+    let taken: [f32; 41] = b.led_take(2000u64)
+    assert taken[5] > 0.4f32 && taken[5] < 0.6f32
+    let after: [f32; 41] = b.led_peek(2000u64)
+    assert after[5] == 0.0f32
+    // PH6 (row3 line bit3 => LED id 23 at row3 col0) and PH9 (row4 bit4 => id 0)
+    c.write32(0x50000u32, b.pa_out & (0xFFFFFFFFu32 ^ (1u32 << 9u32)))
+    c.write32(0x501C0u32, (1u32 << 6u32) | (1u32 << 9u32))
+    b.sync(mut c)
+    c.tick(4000u64)
+    b.sync(mut c)
+    let fr3: [f32; 41] = b.led_peek(6000u64)
+    assert b.leds.acc[23] == 4000u64
+    assert b.leds.acc[0] == 4000u64
+    assert fr3[23] > 0.5f32
+    // A column not selected gets no light: select col1 and light row1 (LED 11? row1 col1=11)
+    c.write32(0x501C0u32, 0u32)
+    b_select_column(mut b, mut c, 1u32)
+    c.write32(0x50000u32, b.pa_out | (1u32 << 9u32))
+    b.sync(mut c)
+    c.tick(1000u64)
+    b.sync(mut c)
+    let fr4: [f32; 41] = b.led_peek(c.cycles)
+    assert b.leds.acc[11] == 1000u64
+    assert fr4[11] > 0.1f32
+}
+
+test "board pot battery and analog rows reach ADC" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    b.set_pot(777u16)
+    b.set_battery(512u16)
+    b.set_row_analog(0u8, 1001u16)
+    b.sync(mut c)
+    assert c.adc_in[4] == 777u16
+    assert c.adc_in[3] == 512u16
+    assert c.adc_in[0] == 1001u16
+    assert c.adc_in[1] == 1023u16
+    // Clamps to 0..1023
+    b.set_pot(5000u16)
+    b.set_battery(0u16)
+    assert b.pot == 1023u16 && b.battery == 0u16
+    b.sync(mut c)
+    // Conversion through the chip's ADC
+    c.write32(0x13100u32, 0x440u32 | 0x10u32 | 0x40u32) // ch4 + enable + start
+    c.tick(9600u64)
+    assert c.read32(0x13104u32) == 1023u32
+    b.set_pot(300u16)
+    b.sync(mut c) // pushes the new pot value
+    c.write32(0x13100u32, 0x340u32 | 0x10u32 | 0x40u32) // battery ch3
+    c.tick(9600u64)
+    assert c.read32(0x13104u32) == 0u32
+}
+
+priv fn b_put_tone(mut c: chip.Chip, addr: u32, a: u32, b: u32) {
+    // 4 words (2 stereo frames) with both channels alternating a,b -> non-flat
+    c.put32(addr, a)
+    c.put32(addr + 4u32, a)
+    c.put32(addr + 8u32, b)
+    c.put32(addr + 12u32, b)
+}
+
+test "ALNK0 audio halves IRQ 11 ring and dropouts" {
+    let b: Board = Board.with_audio_capacity(64u64)
+    let c: chip.Chip = chip.Chip.new()
+    let addr_a: u32 = chip.RAM_BASE + 0x1000u32
+    let addr_b: u32 = addr_a + 16u32
+    b_put_tone(mut c, addr_a, 1000u32, 0xFFFFFC18u32) // +1000, -1000
+    b_put_tone(mut c, addr_b, 1000u32, 0xFFFFFC18u32)
+    c.write32(0x12E04u32, 0x5000u32)
+    c.write32(0x12E0Cu32, 0x83u32)
+    c.write32(0x12E1Cu32, addr_a)
+    c.write32(0x12E20u32, 4u32) // 4 words per half => 2 stereo frames
+    c.set_irq_config(0u8, chip.IRQ_ALNK0, 4u8, true)
+    c.write32(0x12E00u32, 0x800u32)
+    // half period = 2 frames * 544 T4 ticks * 10 = 10880 cycles
+    c.tick(10_880u64)
+    b.sync(mut c)
+    assert b.audio.halves == 1u64
+    assert b.audio.count == 4u64
+    assert b.audio.peak == 1000u32
+    assert b.audio.dropouts == 0u64
+    assert b.audio.word_at(0u64) == 1000u32
+    assert b.audio.word_at(2u64) == 0xFFFFFC18u32
+    // IRQ 11 raised
+    let irq: Option<chip.Irq> = c.pending_irq()
+    assert irq is .Some
+    let got: chip.Irq = irq ?? chip.Irq { number: 0u8, priority: 0u8 }
+    assert got.number == chip.IRQ_ALNK0 && got.priority == 4u8
+    // Acknowledge pending half via ALNK CON2 bit 3
+    c.write32(0x12E08u32, 0x08u32)
+    assert c.pending_irq() is .None
+    // Second half: address B, no dropout yet
+    c.tick(10_880u64)
+    b.sync(mut c)
+    assert b.audio.halves == 2u64
+    assert b.audio.dropouts == 0u64
+    assert b.audio.word_at(4u64) == 1000u32
+    // Third half: A plays the same unrefilled data again -> one dropout
+    c.tick(10_880u64)
+    b.sync(mut c)
+    assert b.audio.halves == 3u64
+    assert b.audio.dropouts == 1u64
+    // Refill A with new samples before its next turn: no new dropout
+    b_put_tone(mut c, addr_a, 2000u32, 0xFFFFF830u32) // +2000, -2000
+    // Fourth half is B: refill B too before its next turn
+    b_put_tone(mut c, addr_b, 2000u32, 0xFFFFF830u32)
+    c.tick(10_880u64)
+    b.sync(mut c)
+    assert b.audio.halves == 4u64
+    assert b.audio.dropouts == 1u64
+    c.tick(10_880u64)
+    b.sync(mut c)
+    assert b.audio.halves == 5u64
+    assert b.audio.dropouts == 1u64
+    // Ring is bounded: small ring keeps only the newest words
+    let b2: Board = Board.with_audio_capacity(4u64)
+    let c2: chip.Chip = chip.Chip.new()
+    b_put_tone(mut c2, addr_a, 1000u32, 0xFFFFFC18u32)
+    b_put_tone(mut c2, addr_b, 2000u32, 0xFFFFF830u32)
+    c2.write32(0x12E04u32, 0x5000u32)
+    c2.write32(0x12E0Cu32, 0x83u32)
+    c2.write32(0x12E1Cu32, addr_a)
+    c2.write32(0x12E20u32, 4u32)
+    c2.write32(0x12E00u32, 0x800u32)
+    c2.tick(10_880u64)
+    b2.sync(mut c2)
+    c2.tick(10_880u64)
+    b2.sync(mut c2)
+    assert b2.audio.total_words == 8u64
+    assert b2.audio.count == 4u64
+    assert b2.audio.overwritten == 4u64
+    // Ring now holds the second (B) half: [2000, 2000, -2000, -2000]
+    assert b2.audio.word_at(0u64) == 2000u32
+    assert b2.audio.word_at(2u64) == 0xFFFFF830u32
+    // Pop order
+    let popped: Option<u32> = b2.audio.pop_word()
+    assert popped is .Some
+    let pv: u32 = popped ?? 0u32
+    assert pv == 2000u32
+    assert b2.audio.count == 3u64
+}
+
+test "board and chip copies are independent snapshots" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    b.set_key(14u8, true)
+    b.set_pot(123u16)
+    b.screen.feed(0x2Cu8, false)
+    b.screen.feed(0x12u8, true)
+    b.screen.feed(0x34u8, true)
+    c.put32(chip.RAM_BASE + 0x40u32, 0xDEADBEEFu32)
+    let h: u64 = b.screen.hash64()
+    // Clone board and chip (plain data snapshot)
+    let b2: Board = b.clone()
+    let c2: chip.Chip = c.clone()
+    assert b2.key_down(14u8) && b2.pot == 123u16
+    assert b2.screen.hash64() == h
+    assert c2.peek32(chip.RAM_BASE + 0x40u32) == 0xDEADBEEFu32
+    // Mutate the originals; copies are unchanged
+    b.set_key(14u8, false)
+    b.set_pot(500u16)
+    b.screen.feed(0x2Cu8, false)
+    b.screen.feed(0xFFu8, true)
+    b.screen.feed(0xFFu8, true)
+    c.put32(chip.RAM_BASE + 0x40u32, 0x12345678u32)
+    assert !b.key_down(14u8) && b.pot == 500u16
+    assert b.screen.hash64() != h
+    assert b2.key_down(14u8) && b2.pot == 123u16
+    assert b2.screen.hash64() == h
+    assert c2.peek32(chip.RAM_BASE + 0x40u32) == 0xDEADBEEFu32
+    // Two identical fresh machines give identical state after the same input
+    let b3: Board = Board.new()
+    let c3: chip.Chip = chip.Chip.new()
+    b3.set_key(14u8, true)
+    b3.set_pot(123u16)
+    b3.screen.feed(0x2Cu8, false)
+    b3.screen.feed(0x12u8, true)
+    b3.screen.feed(0x34u8, true)
+    c3.put32(chip.RAM_BASE + 0x40u32, 0xDEADBEEFu32)
+    assert b3.screen.hash64() == b2.screen.hash64()
+    assert c3.peek32(chip.RAM_BASE + 0x40u32) == c2.peek32(chip.RAM_BASE + 0x40u32)
+}
+
+test "BoardBus wraps board and chip as cpu.Bus" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    let m: BoardBus = BoardBus.new(move b, move c)
+    // RAM write/read through the Bus trait
+    m.write32(chip.RAM_BASE + 0x80u32, 0xAABBCCDDu32)
+    assert m.read32(chip.RAM_BASE + 0x80u32) == 0xAABBCCDDu32
+    // Input through BoardBus syncs rows before the next read
+    m.set_key(14u8, true)
+    b_select_column(mut m.board, mut m.chip, 3u32)
+    assert (m.read32(0x50004u32) & 0xFFFFu32) == (0xFFFFu32 ^ (1u32 << 8u32))
+    // Screen command through the bus (SPI1 registers)
+    m.write32(0x50080u32, 0u32)
+    m.write32(0x11D08u32, 0x2Cu32)
+    m.write32(0x50080u32, 0x100u32)
+    m.write32(0x11D08u32, 0xF8u32)
+    m.write32(0x11D08u32, 0x00u32)
+    assert m.board.screen.peek_pixel(0u64, 0u64) == 0xF800u16
+    // Advance helper ticks chip and syncs board
+    m.advance(1000u64)
+    assert m.board.now == 1000u64
+}
+
+test "BoardBus drives a CPU step through the chip" {
+    // li.u8 r0, 42 at XIP 0x02000000: h = 0x2000 | (10 << 8) | 0x40 | (1 << 3)
+    let img: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    img[0] = 0x48u8
+    img[1] = 0x2Au8
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.with_xip(img)
+    let m: BoardBus = BoardBus.new(move b, move c)
+    let st: cpu.Cpu = cpu.Cpu.new(0u8)
+    st.pc = 0x02000000u32
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let r: cpu.StepResult = cpu.step(mut st, mut m, mut cache)
+    assert r.status == cpu.StepStatus.Ok
+    assert st.regs[0] == 42u32
+    assert st.pc == 0x02000002u32
+}

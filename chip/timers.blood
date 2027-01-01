@@ -1,0 +1,499 @@
+namespace chip
+
+// Timers, interrupt controller, OS tick, watchdog deadline and chip time.
+
+/// floor(a * mul / div) without overflowing intermediates (mul up to ~2^32,
+/// div small; r < div so r*mul stays inside u64 for our clock rates).
+@overflow(wrap)
+pub fn mul_div_u64(a: u64, mul: u64, div: u64) -> u64 {
+    if div == 0u64 {
+        return 0u64
+    }
+    let q: u64 = a / div
+    let r: u64 = a % div
+    q.wrapping_mul(mul).wrapping_add(r.wrapping_mul(mul) / div)
+}
+
+pub fn Chip.t5_period(c: Chip) -> u64 {
+    let prd: u64 = if c.t5_prd == 0u32 { 1u64 } else { c.t5_prd.to_u64() }
+    max_u64(mul_div_u64(prd, c.hz, T5_HZ), 1u64)
+}
+
+pub fn Chip.tick_period(c: Chip) -> u64 {
+    max_u64(c.hz / 100u64, 1u64)
+}
+
+pub fn Chip.cycles_to_t4(c: Chip, delta: u64) -> u64 {
+    mul_div_u64(delta, T4_HZ, c.hz)
+}
+
+pub fn Chip.t4_count(c: Chip) -> u32 {
+    if (c.t4_con & 1u32) == 0u32 {
+        return 0u32
+    }
+    Chip.cycles_to_t4(c, c.cycles.wrapping_sub(c.t4_base)).to_u32()
+}
+
+@overflow(wrap)
+pub fn Chip.t5_count(c: Chip) -> u32 {
+    if (c.t5_con & 1u32) == 0u32 || c.t5_next == NEVER {
+        return 0u32
+    }
+    let period: u64 = Chip.t5_period(c)
+    let away: u64 = min_u64(c.t5_next.wrapping_sub(c.cycles), period)
+    let into: u64 = period - away
+    let prd: u64 = if c.t5_prd == 0u32 { 1u64 } else { c.t5_prd.to_u64() }
+    (mul_div_u64(into, T5_HZ, c.hz) % prd).to_u32()
+}
+
+pub fn Chip.tick_count(c: Chip) -> u32 {
+    if c.tick_next == NEVER {
+        return 0u32
+    }
+    let period: u64 = Chip.tick_period(c)
+    let into: u64 = min_u64(c.cycles.wrapping_sub(c.tick_start), period)
+    mul_div_u64(into, c.tick_prd.to_u64(), period).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Timer registers 0x10400..0x1091f.
+
+pub fn Chip.read_timer(c: Chip, a: u32) -> Option<u32> {
+    if a == 0x10800u32 {
+        return .Some(c.t4_con)
+    }
+    if a == 0x10804u32 {
+        return .Some(Chip.t4_count(c))
+    }
+    if a == 0x10808u32 {
+        return .Some(c.t4_prd)
+    }
+    if a == 0x10900u32 {
+        let p: u32 = if c.t5_pending { 0x8000u32 } else { 0u32 }
+        return .Some(c.t5_con | p)
+    }
+    if a == 0x10904u32 {
+        return .Some(Chip.t5_count(c))
+    }
+    if a == 0x10908u32 {
+        return .Some(c.t5_prd)
+    }
+    // TIMER0..3 and other words in the timer window: plain storage (minimal).
+    .Some(Chip.sfr_get(c, a))
+}
+
+pub fn Chip.peek_timer(c: Chip, a: u32) -> Option<u32> {
+    Chip.read_timer(c, a)
+}
+
+pub fn Chip.write_timer(mut c: Chip, a: u32, v: u32) -> bool {
+    if a == 0x10800u32 {
+        if (c.t4_con & 1u32) == 0u32 && (v & 1u32) != 0u32 {
+            c.t4_base = c.cycles
+        }
+        c.t4_con = v & 0xFFFFBFFFu32
+        return true
+    }
+    if a == 0x10804u32 {
+        c.t4_base = c.cycles
+        return true
+    }
+    if a == 0x10808u32 {
+        c.t4_prd = v
+        return true
+    }
+    if a == 0x10900u32 {
+        if (v & 0x4000u32) != 0u32 {
+            c.t5_pending = false
+        }
+        let was: u32 = c.t5_con & 1u32
+        c.t5_con = v & 0xFFFF3FFFu32
+        if was == 0u32 && (v & 1u32) != 0u32 {
+            c.t5_next = c.cycles.wrapping_add(Chip.t5_period(c))
+        } else if (v & 1u32) == 0u32 {
+            c.t5_next = NEVER
+        }
+        return true
+    }
+    if a == 0x10904u32 {
+        return true // TIMER5 CNT writes are ignored
+    }
+    if a == 0x10908u32 {
+        c.t5_prd = v
+        return true
+    }
+    Chip.sfr_set(mut c, a, v)
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Interrupt controller (0x1EEF000..0x1EEF3FF).
+
+@overflow(wrap)
+pub fn Chip.irq_enabled(c: Chip, core: u8, n: u8) -> bool {
+    let idx: u64 = (n >> 3u8).to_u64()
+    if idx >= 32u64 {
+        return false
+    }
+    let sh: u32 = (n & 7u8).to_u32() * 4u32
+    let word: u32 = if core == 0u8 { c.icfg0[idx] } else { c.icfg1[idx] }
+    ((word >> sh) & 1u32) != 0u32
+}
+
+@overflow(wrap)
+pub fn Chip.irq_priority(c: Chip, core: u8, n: u8) -> u8 {
+    let idx: u64 = (n >> 3u8).to_u64()
+    if idx >= 32u64 {
+        return 0u8
+    }
+    let sh: u32 = (n & 7u8).to_u32() * 4u32
+    let word: u32 = if core == 0u8 { c.icfg0[idx] } else { c.icfg1[idx] }
+    (((word >> sh) >> 1u32) & 7u32).to_u8()
+}
+
+pub fn Chip.set_irq_config(mut c: Chip, core: u8, n: u8, prio: u8, enable: bool) {
+    let idx: u64 = (n >> 3u8).to_u64()
+    if idx >= 32u64 {
+        return
+    }
+    let sh: u32 = (n & 7u8).to_u32() * 4u32
+    let en: u32 = if enable { 1u32 } else { 0u32 }
+    let nib: u32 = ((prio & 7u8).to_u32() << 1u32) | en
+    let mask: u32 = 0xFFFFFFFFu32 ^ (0xFu32 << sh)
+    if core == 0u8 {
+        c.icfg0[idx] = (c.icfg0[idx] & mask) | (nib << sh)
+    } else {
+        c.icfg1[idx] = (c.icfg1[idx] & mask) | (nib << sh)
+    }
+}
+
+pub fn Chip.source_pending(c: Chip, n: u8) -> bool {
+    let wi: u64 = (n >> 5u8).to_u64()
+    if wi < 4u64 {
+        if ((c.extra_pending[wi] >> (n & 31u8).to_u32()) & 1u32) != 0u32 {
+            return true
+        }
+    }
+    if n == IRQ_EXCEPTION {
+        return c.exc_pending
+    }
+    if n == IRQ_OS_TICK {
+        return c.tick_pending
+    }
+    if n == IRQ_TIMER5 {
+        return c.t5_pending
+    }
+    if n == IRQ_SPI1 {
+        return c.spi1_pending
+    }
+    if n == IRQ_UART1 {
+        return c.uart_irq
+    }
+    if n == IRQ_SARADC {
+        return c.adc_irq
+    }
+    if n == IRQ_SPI2 {
+        return c.spi2_pending
+    }
+    if n == IRQ_ALNK0 {
+        return (c.alnk_pend & 0xF0u32) != 0u32 && (c.alnk_con0 & 0x800u32) != 0u32
+    }
+    if n >= 120u8 && n <= 127u8 {
+        return ((c.ilat >> (n - 120u8).to_u32()) & 1u32) != 0u32
+    }
+    false
+}
+
+@overflow(wrap)
+fn pending_word(c: Chip, w: u32) -> u32 {
+    let out: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 32u32 {
+        let n: u8 = (w * 32u32 + i).to_u8()
+        if Chip.source_pending(c, n) {
+            out = out | (1u32 << i)
+        }
+        i = i + 1u32
+    }
+    out
+}
+
+fn irq_consider(best: Option<Irq>, c: Chip, core: u8, n: u8, pending: bool) -> Option<Irq> {
+    if !pending {
+        return best
+    }
+    let enabled: bool = Chip.irq_enabled(c, core, n)
+    if !enabled {
+        return best
+    }
+    let prio: u8 = Chip.irq_priority(c, core, n)
+    match best {
+        .None => .Some(Irq { number: n, priority: prio }),
+        .Some(b) => {
+            if prio > b.priority {
+                .Some(Irq { number: n, priority: prio })
+            } else {
+                .Some(b)
+            }
+        }
+    }
+}
+
+/// Highest-priority enabled pending interrupt for `core` (0 or 1), or None.
+/// Mirrors fm1-emu's order so equal priorities keep the earlier source.
+pub fn Chip.pending_irq_for(c: Chip, core: u8) -> Option<Irq> {
+    let best: Option<Irq> = .None
+    best = irq_consider(best, c, core, IRQ_EXCEPTION, core == 0u8 && c.exc_pending)
+    best = irq_consider(best, c, core, IRQ_TIMER5, c.t5_pending)
+    best = irq_consider(best, c, core, IRQ_OS_TICK, c.tick_pending)
+    best = irq_consider(best, c, core, IRQ_SPI1, c.spi1_pending)
+    best = irq_consider(best, c, core, IRQ_SARADC, c.adc_irq)
+    best = irq_consider(best, c, core, IRQ_SPI2, c.spi2_pending)
+    best = irq_consider(best, c, core, IRQ_UART1, c.uart_irq)
+    // USB SOF/CTRL are a store-only stub here: no pending lines.
+    let alnk_p: bool = (c.alnk_pend & 0xF0u32) != 0u32 && (c.alnk_con0 & 0x800u32) != 0u32
+    best = irq_consider(best, c, core, IRQ_ALNK0, alnk_p)
+    let b: u8 = 0u8
+    while b < 8u8 {
+        let n: u8 = 120u8 + b
+        let p: bool = ((c.ilat >> b.to_u32()) & 1u32) != 0u32
+        best = irq_consider(best, c, core, n, p)
+        b = b + 1u8
+    }
+    // Extra pending sources raised through raise_irq (not already covered above).
+    let n2: u64 = 0u64
+    while n2 < 128u64 {
+        let nn: u8 = n2.to_u8()
+        let wi: u64 = (nn >> 5u8).to_u64()
+        let set: bool = ((c.extra_pending[wi] >> (nn & 31u8).to_u32()) & 1u32) != 0u32
+        if set {
+            best = irq_consider(best, c, core, nn, true)
+        }
+        n2 = n2 + 1u64
+    }
+    best
+}
+
+fn Chip.source_pending_known(c: Chip, n: u8) -> bool {
+    if n == IRQ_EXCEPTION || n == IRQ_OS_TICK || n == IRQ_TIMER5 || n == IRQ_SPI1
+        || n == IRQ_UART1 || n == IRQ_SARADC || n == IRQ_SPI2 || n == IRQ_ALNK0 {
+        return true
+    }
+    n >= 120u8 && n <= 127u8
+}
+
+pub fn Chip.pending_irq(c: Chip) -> Option<Irq> {
+    Chip.pending_irq_for(c, 0u8)
+}
+
+/// Interrupt line level for core 0: any enabled pending source. The CPU
+/// still gates on its global `ie` / `icfg` bit 8 and active priority.
+pub fn Chip.irq_pending_level(c: Chip) -> bool {
+    Chip.pending_irq_for(c, 0u8).is_some()
+}
+
+/// Select (without clearing the source) the interrupt the CPU would take now.
+/// Hardware sources stay pending until the firmware acknowledges the device.
+pub fn Chip.take_irq(c: Chip) -> Option<Irq> {
+    Chip.pending_irq_for(c, 0u8)
+}
+
+pub fn Chip.take_pending_irq(c: Chip) -> Option<Irq> {
+    Chip.pending_irq_for(c, 0u8)
+}
+
+/// Interrupt line level for core 0 (alias for irq_pending_level).
+pub fn Chip.irq_level(c: Chip) -> bool {
+    Chip.irq_pending_level(c)
+}
+
+@overflow(wrap)
+pub fn Chip.raise_irq(mut c: Chip, n: u8) {
+    let idx: u64 = (n >> 5u8).to_u64()
+    if idx < 4u64 {
+        c.extra_pending[idx] = c.extra_pending[idx] | (1u32 << (n & 31u8).to_u32())
+    }
+}
+
+@overflow(wrap)
+pub fn Chip.clear_irq(mut c: Chip, n: u8) {
+    let idx: u64 = (n >> 5u8).to_u64()
+    if idx < 4u64 {
+        c.extra_pending[idx] = c.extra_pending[idx] & (0xFFFFFFFFu32 ^ (1u32 << (n & 31u8).to_u32()))
+    }
+}
+
+pub fn Chip.read_irq_reg(c: Chip, a: u32) -> Option<u32> {
+    if a == 0x1EEF0D0u32 {
+        return .Some((c.emu_con_reg & 0xFFFFFFFCu32) | 3u32)
+    }
+    if a == 0x1EEF0D4u32 {
+        return .Some(c.emu_msg)
+    }
+    if a == 0x1EEF0ECu32 {
+        let p: u32 = if c.tick_pending { 0x80u32 } else { 0u32 }
+        return .Some(c.tick_ctl | p)
+    }
+    if a == 0x1EEF0F0u32 {
+        return .Some(Chip.tick_count(c))
+    }
+    if a == 0x1EEF0F4u32 {
+        return .Some(c.tick_prd)
+    }
+    if a >= 0x1EEF100u32 && a <= 0x1EEF17Fu32 {
+        let idx: u64 = ((a - 0x1EEF100u32) / 4u32).to_u64()
+        return .Some(c.icfg0[idx])
+    }
+    if a >= 0x1EEF180u32 && a <= 0x1EEF18Fu32 {
+        let w: u32 = (a - 0x1EEF180u32) / 4u32
+        return .Some(pending_word(c, w))
+    }
+    if a == 0x1EEF1A0u32 {
+        return .Some(c.ilat)
+    }
+    if a == 0x1EEF1A4u32 {
+        return .Some(0u32)
+    }
+    if a >= 0x1EEF300u32 && a <= 0x1EEF37Fu32 {
+        let idx: u64 = ((a - 0x1EEF300u32) / 4u32).to_u64()
+        return .Some(c.icfg1[idx])
+    }
+    let off: u32 = a - IRQ_BASE
+    if off < 0x400u32 {
+        let idx: u64 = (off / 4u32).to_u64()
+        if idx < c.irq_regs.len() {
+            return .Some(c.irq_regs[idx])
+        }
+    }
+    .None
+}
+
+pub fn Chip.peek_irq_reg(c: Chip, a: u32) -> Option<u32> {
+    Chip.read_irq_reg(c, a)
+}
+
+pub fn Chip.write_irq_reg(mut c: Chip, a: u32, v: u32) -> bool {
+    if a == 0x1EEF0D0u32 {
+        c.emu_con_reg = v
+        return true
+    }
+    if a == 0x1EEF0D4u32 {
+        c.emu_msg = c.emu_msg & (0xFFFFFFFFu32 ^ v)
+        c.emu_cause = c.emu_cause & (0xFFFFFFFFu32 ^ v)
+        return true
+    }
+    if a == 0x1EEF0ECu32 {
+        if (v & 0x40u32) != 0u32 {
+            c.tick_pending = false
+        }
+        let was: u32 = c.tick_ctl & 1u32
+        c.tick_ctl = v & 0x3Fu32
+        if was == 0u32 && (v & 1u32) != 0u32 {
+            c.tick_start = c.cycles
+            c.tick_next = c.cycles.wrapping_add(Chip.tick_period(c))
+        } else if (v & 1u32) == 0u32 {
+            c.tick_next = NEVER
+        }
+        return true
+    }
+    if a == 0x1EEF0F0u32 {
+        c.tick_start = c.cycles
+        if c.tick_next != NEVER {
+            c.tick_next = c.cycles.wrapping_add(Chip.tick_period(c))
+        }
+        return true
+    }
+    if a == 0x1EEF0F4u32 {
+        c.tick_prd = v
+        return true
+    }
+    if a >= 0x1EEF100u32 && a <= 0x1EEF17Fu32 {
+        let idx: u64 = ((a - 0x1EEF100u32) / 4u32).to_u64()
+        c.icfg0[idx] = v
+        return true
+    }
+    if a >= 0x1EEF300u32 && a <= 0x1EEF37Fu32 {
+        let idx: u64 = ((a - 0x1EEF300u32) / 4u32).to_u64()
+        c.icfg1[idx] = v
+        return true
+    }
+    if a == 0x1EEF1A0u32 {
+        c.ilat = c.ilat | v
+        return true
+    }
+    if a == 0x1EEF1A4u32 {
+        c.ilat = c.ilat & (0xFFFFFFFFu32 ^ v)
+        return true
+    }
+    let off: u32 = a - IRQ_BASE
+    if off < 0x400u32 {
+        let idx: u64 = (off / 4u32).to_u64()
+        if idx < c.irq_regs.len() {
+            c.irq_regs[idx] = v
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// P33 event handling (watchdog arm/feed and soft reset).
+
+pub fn Chip.p33_after_write(mut c: Chip) {
+    let ev: u8 = c.p33.take_event()
+    if ev == P33_EVENT_WDT {
+        let con: u8 = c.p33.reg(P33_WDT_CON, false)
+        if (con & 0x10u8) == 0u8 {
+            c.wdt_at = NEVER
+        } else if c.p33.fed || c.wdt_at == NEVER {
+            let ms: u64 = P33.wdt_ms(con)
+            let cyc: u64 = max_u64(mul_div_u64(ms, c.hz, 1000u64), 1u64)
+            c.wdt_at = c.cycles.wrapping_add(cyc)
+        }
+    } else if ev == P33_EVENT_RESET {
+        Chip.request_reset(mut c, P33_RST_SOFT)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Time: advance all timed devices by `n` cycles and process what came due.
+
+@overflow(wrap)
+pub fn Chip.advance(mut c: Chip, n: u64) {
+    c.cycles = c.cycles.wrapping_add(n)
+
+    // TIMER5 (6 MHz source; PRD counts) and the OS tick (10 ms).
+    if (c.t5_con & 1u32) != 0u32 && c.t5_next != NEVER && c.cycles >= c.t5_next {
+        let period: u64 = Chip.t5_period(c)
+        let missed: u64 = (c.cycles - c.t5_next) / period + 1u64
+        c.t5_pending = true
+        c.t5_ticks = c.t5_ticks.wrapping_add(missed)
+        c.t5_next = c.t5_next.wrapping_add(missed.wrapping_mul(period))
+    }
+    if c.tick_next != NEVER && c.cycles >= c.tick_next {
+        let period: u64 = Chip.tick_period(c)
+        let missed: u64 = (c.cycles - c.tick_next) / period + 1u64
+        c.tick_pending = true
+        c.tick_start = c.tick_next.wrapping_add(missed.wrapping_sub(1u64).wrapping_mul(period))
+        c.tick_next = c.tick_next.wrapping_add(missed.wrapping_mul(period))
+    }
+
+    // Watchdog.
+    if c.wdt_at != NEVER && c.cycles >= c.wdt_at {
+        c.wdt_at = NEVER
+        Chip.request_reset(mut c, P33_RST_WDT)
+    }
+
+    Chip.advance_spi(mut c)
+    Chip.advance_alnk(mut c)
+    Chip.advance_adc(mut c)
+    Chip.advance_uart(mut c)
+}
+
+pub fn Chip.tick(mut c: Chip, cycles: u64) {
+    Chip.advance(mut c, cycles)
+}
+
+pub fn Chip.step_cycles(mut c: Chip, cycles: u64) {
+    Chip.advance(mut c, cycles)
+}

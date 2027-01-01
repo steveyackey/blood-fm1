@@ -1,1 +1,322 @@
 namespace board
+
+// FM-1 board: ST7789 screen on SPI1, key/encoder matrix + LEDs on GPIO,
+// stereo audio sink fed by ALNK0 DMA. The board owns the panel/input state
+// and the chip owns its registers; `Board.sync` drains chip events into the
+// board and pushes the board's row/ADC levels back into the chip.
+
+pub struct Board {
+    pub screen: Screen,
+    pub keys: Keys,
+    pub leds: Leds,
+    pub audio: Audio,
+    /// MASTER pot (ADC channel 4), 0..1023.
+    pub pot: u16,
+    /// Battery divider (ADC channel 3), 0..1023.
+    pub battery: u16,
+    /// Analog key rows: PA7 (ch0), PA8 (ch1), probe PA10 (ch2), 0..1023.
+    pub row_analog: [u16; 3],
+    pub pa_out: u32,
+    pub ph_out: u32,
+    /// PA2 is the backlight, active low.
+    pub backlight_on: bool,
+    /// Cycle of the last sync.
+    pub now: u64,
+}
+
+pub fn Board.new() -> Board {
+    Board {
+        screen: Screen.new(),
+        keys: Keys.new(),
+        leds: Leds.new(),
+        audio: Audio.new(),
+        pot: 900u16,
+        battery: 640u16,
+        row_analog: [1023u16, 1023u16, 1023u16],
+        pa_out: 0u32,
+        ph_out: 0u32,
+        backlight_on: true,
+        now: 0u64,
+    }
+}
+
+pub fn Board.with_audio_capacity(cap: u64) -> Board {
+    let b: Board = Board.new()
+    b.audio = Audio.with_capacity(cap)
+    b
+}
+
+pub fn Board.set_key(mut b: Board, control: u8, down: bool) -> bool {
+    b.keys.set_key(control, down)
+}
+
+pub fn Board.key_down(b: Board, control: u8) -> bool {
+    b.keys.key_down(control)
+}
+
+pub fn Board.set_encoder_delta(mut b: Board, id: u8, clicks: i32) -> bool {
+    b.keys.set_encoder_delta(id, clicks)
+}
+
+pub fn Board.set_encoder_state(mut b: Board, id: u8, state: u8) -> bool {
+    b.keys.set_encoder_state(id, state)
+}
+
+pub fn Board.set_encoder_step_cycles(mut b: Board, cycles: u64) {
+    b.keys.enc_step_cycles = cycles
+}
+
+fn clamp1023(v: u16) -> u16 {
+    if v > 1023u16 { 1023u16 } else { v }
+}
+
+pub fn Board.set_pot(mut b: Board, value: u16) {
+    b.pot = clamp1023(value)
+}
+
+pub fn Board.set_battery(mut b: Board, value: u16) {
+    b.battery = clamp1023(value)
+}
+
+pub fn Board.set_row_analog(mut b: Board, ch: u8, value: u16) {
+    if ch < 3u8 {
+        b.row_analog[ch.to_u64()] = clamp1023(value)
+    }
+}
+
+/// Push the board's current input levels into the chip (rows and ADC).
+pub fn Board.push_inputs(mut b: Board, mut c: chip.Chip) {
+    c.set_adc_input(4u8, b.pot)
+    c.set_adc_input(3u8, b.battery)
+    c.set_adc_input(0u8, b.row_analog[0])
+    c.set_adc_input(1u8, b.row_analog[1])
+    c.set_adc_input(2u8, b.row_analog[2])
+    let rows: u32 = b.keys.rows_low()
+    let pa_low: u32 = (rows & 1u32) | ((rows & 0x1Eu32) << 4u32)
+    let pb_low: u32 = ((rows >> 5u32) & 1u32) << 7u32
+    c.set_gpio_low(0u8, pa_low)
+    c.set_gpio_low(1u8, pb_low)
+}
+
+/// Drain chip pin/SPI/audio events and refresh input levels. Call after chip
+/// writes and periodically as chip time advances.
+@overflow(wrap)
+pub fn Board.sync(mut b: Board, mut c: chip.Chip) {
+    // GPIO pin writes, in order, with cycle timestamps for LED accumulation.
+    let pevs: Vec<chip.PinEvent> = c.take_pin_events()
+    for ev in pevs {
+        if ev.port == 0u8 {
+            let pa: u32 = b.pa_out
+            let ph: u32 = b.ph_out
+            let lat: u16 = b.keys.latched
+            b.leds.credit(pa, ph, lat, ev.cycle)
+            let old: u32 = b.pa_out
+            let newv: u32 = ev.value
+            // PA3 rising edge: shift PA4 (SER) into the 74HC595 chain.
+            if (old & 8u32) == 0u32 && (newv & 8u32) != 0u32 {
+                let ser: u16 = ((newv >> 4u32) & 1u32).to_u16()
+                b.keys.shift_bit(ser)
+            }
+            // PA1 rising edge: latch shift register to outputs.
+            if (old & 2u32) == 0u32 && (newv & 2u32) != 0u32 {
+                b.keys.latch()
+            }
+            b.pa_out = newv
+            b.backlight_on = (newv & 4u32) == 0u32
+        } else if ev.port == 7u8 {
+            let pa: u32 = b.pa_out
+            let ph: u32 = b.ph_out
+            let lat: u16 = b.keys.latched
+            b.leds.credit(pa, ph, lat, ev.cycle)
+            b.ph_out = ev.value
+        }
+    }
+
+    // ALNK0 finished half buffers.
+    let aevs: Vec<chip.AudioHalf> = c.take_audio_events()
+    for ev in aevs {
+        b.audio.accept_half(c, ev.addr, ev.words, ev.cycle)
+    }
+
+    // SPI1 bytes into the ST7789 model (D/C came tagged from the chip).
+    let s1: Vec<chip.SpiByte> = c.take_spi1_bytes()
+    for sb in s1 {
+        b.screen.feed(sb.byte, sb.dc)
+    }
+
+    // SPI2 bytes shift the key matrix columns (MSB first).
+    let s2: Vec<u8> = c.take_spi2_bytes()
+    for byte in s2 {
+        b.keys.shift_byte(byte)
+    }
+
+    // Quadrature encoder transitions at chip time.
+    b.keys.sync_encoders(c.cycles)
+    b.now = c.cycles
+
+    // Credit LED time up to now for the current pin state.
+    let pa2: u32 = b.pa_out
+    let ph2: u32 = b.ph_out
+    let lat2: u16 = b.keys.latched
+    b.leds.credit(pa2, ph2, lat2, c.cycles)
+
+    b.push_inputs(mut c)
+}
+
+/// Read methods for chip/GPIO hooks and tests.
+pub fn Board.shift_register(b: Board) -> u16 {
+    b.keys.shift
+}
+
+pub fn Board.latched_columns(b: Board) -> u16 {
+    b.keys.latched
+}
+
+pub fn Board.row_bits(mut b: Board) -> u32 {
+    b.keys.rows_low()
+}
+
+pub fn Board.led_lines(b: Board) -> u32 {
+    led_lines_from_pins(b.pa_out, b.ph_out)
+}
+
+pub fn Board.step(mut b: Board, mut c: chip.Chip, cycles: u64) {
+    c.tick(cycles)
+    b.sync(mut c)
+}
+
+/// LED brightness fractions (0..1) since the last `led_take`, at cycle `now`.
+pub fn Board.led_peek(mut b: Board, now: u64) -> [f32; 41] {
+    let pa: u32 = b.pa_out
+    let ph: u32 = b.ph_out
+    let lat: u16 = b.keys.latched
+    b.leds.peek(pa, ph, lat, now)
+}
+
+pub fn Board.led_take(mut b: Board, now: u64) -> [f32; 41] {
+    let pa: u32 = b.pa_out
+    let ph: u32 = b.ph_out
+    let lat: u16 = b.keys.latched
+    b.leds.take(pa, ph, lat, now)
+}
+
+/// Is the panel visible (display on, backlight on)?
+pub fn Board.display_lit(b: Board) -> bool {
+    b.screen.display_on && b.backlight_on
+}
+
+// ---------------------------------------------------------------------------
+// Convenience CPU Bus wrapper around Board + chip.Chip. Integration can use this
+// directly or drive Board.sync and Chip itself.
+
+pub struct BoardBus {
+    pub chip: chip.Chip,
+    pub board: Board,
+}
+
+pub fn BoardBus.new(move board: Board, move chip: chip.Chip) -> BoardBus {
+    BoardBus { chip: chip, board: board }
+}
+
+pub fn BoardBus.sync(mut m: BoardBus) {
+    m.board.sync(mut m.chip)
+}
+
+pub fn BoardBus.advance(mut m: BoardBus, cycles: u64) {
+    m.chip.tick(cycles)
+    m.sync()
+}
+
+pub fn BoardBus.set_key(mut m: BoardBus, control: u8, down: bool) -> bool {
+    let ok: bool = m.board.set_key(control, down)
+    m.sync()
+    ok
+}
+
+pub fn BoardBus.set_encoder_delta(mut m: BoardBus, id: u8, clicks: i32) -> bool {
+    let ok: bool = m.board.set_encoder_delta(id, clicks)
+    m.sync()
+    ok
+}
+
+pub fn BoardBus.set_pot(mut m: BoardBus, value: u16) {
+    m.board.set_pot(value)
+    m.sync()
+}
+
+pub fn BoardBus.set_battery(mut m: BoardBus, value: u16) {
+    m.board.set_battery(value)
+    m.sync()
+}
+
+pub fn BoardBus.scan_screen(mut m: BoardBus) {
+    m.sync()
+}
+
+impl cpu.Bus for BoardBus {
+    fn set_pc(mut b: BoardBus, pc: u32) {
+        b.chip.pc = pc
+    }
+
+    fn read8(mut b: BoardBus, addr: u32) -> u8 {
+        chip.Chip.read8(mut b.chip, addr)
+    }
+
+    fn read16(mut b: BoardBus, addr: u32) -> u16 {
+        chip.Chip.read16(mut b.chip, addr)
+    }
+
+    fn read32(mut b: BoardBus, addr: u32) -> u32 {
+        chip.Chip.read32(mut b.chip, addr)
+    }
+
+    fn write8(mut b: BoardBus, addr: u32, value: u8) {
+        chip.Chip.write8(mut b.chip, addr, value)
+        b.sync()
+    }
+
+    fn write16(mut b: BoardBus, addr: u32, value: u16) {
+        chip.Chip.write16(mut b.chip, addr, value)
+        b.sync()
+    }
+
+    fn write32(mut b: BoardBus, addr: u32, value: u32) {
+        chip.Chip.write32(mut b.chip, addr, value)
+        b.sync()
+    }
+
+    fn fetch32(mut b: BoardBus, addr: u32) -> u32 {
+        chip.Chip.fetch32(b.chip, addr)
+    }
+
+    fn idle(mut b: BoardBus) {
+        b.chip.idle_count = b.chip.idle_count + 1u64
+    }
+
+    fn raise_exception(mut b: BoardBus, cause: u32, culprit_pc: u32, reported_pc: u32) {
+        b.chip.raised.push(cpu.RaisedException {
+            cause: cause,
+            culprit_pc: culprit_pc,
+            reported_pc: reported_pc,
+        })
+        b.chip.emu_msg = b.chip.emu_msg | cause
+        b.chip.emu_cause = b.chip.emu_cause | cause
+        if chip.Chip.irq_enabled(b.chip, 0u8, chip.IRQ_EXCEPTION) {
+            b.chip.exc_pending = true
+        }
+    }
+
+    fn alignment_traps(b: BoardBus, addr: u32, width: u8) -> bool {
+        let off: u32 = addr.wrapping_sub(b.chip.ram_base)
+        let inside: bool = off.to_u64() < b.chip.ram.len()
+        let mask: u32 = width.to_u32() - 1u32
+        inside && (addr & mask) != 0u32
+    }
+
+    fn note_code_write(mut b: BoardBus, addr: u32, width: u8) {
+        let off: u32 = addr.wrapping_sub(b.chip.ram_base)
+        if off.to_u64() < b.chip.ram.len() {
+            b.chip.code_writes = b.chip.code_writes + 1u64
+        }
+    }
+}

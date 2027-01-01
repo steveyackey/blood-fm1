@@ -1,0 +1,256 @@
+namespace board
+
+// ST7789-class 240x240 RGB565 panel on SPI1 (model after fm1-emu's lcd.rs).
+// RGB565 pixels are high byte first. D/C comes from PC8 (tagged on each byte
+// by chip's SPI1 model).
+
+pub const SCREEN_W: u64 = 240u64
+pub const SCREEN_H: u64 = 240u64
+pub const SCREEN_PIXELS: u64 = 57600u64
+
+pub const PHASE_CMD: u8 = 0u8
+pub const PHASE_ARG: u8 = 1u8
+pub const PHASE_PIXEL: u8 = 2u8
+
+pub struct Screen {
+    /// 240 x 240 RGB565 framebuffer, row major.
+    pub fb: Vec<u16>,
+    pub win_x0: u16,
+    pub win_y0: u16,
+    pub win_x1: u16,
+    pub win_y1: u16,
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    pub phase: u8,
+    pub cmd: u8,
+    pub arg: [u8; 4],
+    pub arg_next: u32,
+    pub arg_need: u32,
+    pub pixel_hi: u8,
+    pub pixel_has_hi: bool,
+    /// Completed windows (a full RAMWR stream through its last pixel).
+    pub frames: u64,
+    /// Changes whenever a framebuffer pixel changes (wrapping).
+    pub revision: u32,
+    pub inverted: bool,
+    pub display_on: bool,
+    pub madctl: u8,
+    pub pixel_format: u8,
+    pub pixels_in_window: u64,
+    /// Set when a pixel changed or a reset cleared the panel.
+    pub dirty: bool,
+}
+
+pub fn Screen.new() -> Screen {
+    Screen {
+        fb: Vec.filled<u16>(SCREEN_PIXELS, 0u16),
+        win_x0: 0u16,
+        win_y0: 0u16,
+        win_x1: (SCREEN_W - 1u64).to_u16(),
+        win_y1: (SCREEN_H - 1u64).to_u16(),
+        cursor_x: 0u16,
+        cursor_y: 0u16,
+        phase: PHASE_CMD,
+        cmd: 0u8,
+        arg: [0u8; 4],
+        arg_next: 0u32,
+        arg_need: 0u32,
+        pixel_hi: 0u8,
+        pixel_has_hi: false,
+        frames: 0u64,
+        revision: 0u32,
+        inverted: false,
+        display_on: false,
+        madctl: 0u8,
+        pixel_format: 0u8,
+        pixels_in_window: 0u64,
+        dirty: false,
+    }
+}
+
+fn min_u16(a: u16, b: u16) -> u16 {
+    if a < b { a } else { b }
+}
+
+/// Feed one byte of the panel's serial protocol (`data` = D/C pin high).
+pub fn Screen.feed(mut s: Screen, byte: u8, data: bool) {
+    if !data {
+        s.phase = PHASE_CMD
+        s.handle_cmd(byte)
+        return
+    }
+    if s.phase == PHASE_ARG {
+        if s.arg_next < 4u32 {
+            s.arg[s.arg_next.to_u64()] = byte
+        }
+        s.arg_next = s.arg_next + 1u32
+        if s.arg_next >= s.arg_need {
+            s.take_args()
+            s.phase = PHASE_CMD
+        }
+        return
+    }
+    s.pixel_byte(byte)
+}
+
+fn Screen.handle_cmd(mut s: Screen, cmd: u8) {
+    s.cmd = cmd
+    s.arg_next = 0u32
+    if cmd == 0x2Au8 || cmd == 0x2Bu8 {
+        s.phase = PHASE_ARG
+        s.arg_need = 4u32
+    } else if cmd == 0x36u8 || cmd == 0x3Au8 {
+        s.phase = PHASE_ARG
+        s.arg_need = 1u32
+    } else if cmd == 0x2Cu8 {
+        s.pixels_in_window = 0u64
+        s.cursor_x = s.win_x0
+        s.cursor_y = s.win_y0
+        s.phase = PHASE_PIXEL
+        s.pixel_has_hi = false
+    } else if cmd == 0x21u8 {
+        s.inverted = true
+    } else if cmd == 0x22u8 {
+        s.inverted = false
+    } else if cmd == 0x29u8 {
+        s.display_on = true
+    } else if cmd == 0x28u8 {
+        s.display_on = false
+    } else if cmd == 0x01u8 {
+        let i: u64 = 0u64
+        while i < s.fb.len() {
+            s.fb[i] = 0u16
+            i = i + 1u64
+        }
+        s.revision = s.revision.wrapping_add(1u32)
+        s.dirty = true
+        s.display_on = false
+        s.inverted = false
+        s.frames = s.frames + 1u64
+    }
+}
+
+@overflow(wrap)
+fn Screen.take_args(mut s: Screen) {
+    let a0: u16 = s.arg[0].to_u16()
+    let a1: u16 = s.arg[1].to_u16()
+    let a2: u16 = s.arg[2].to_u16()
+    let a3: u16 = s.arg[3].to_u16()
+    let first: u16 = (a0 << 8u16) | a1
+    let second: u16 = (a2 << 8u16) | a3
+    if s.cmd == 0x2Au8 {
+        s.win_x0 = first
+        s.win_x1 = min_u16(second, (SCREEN_W - 1u64).to_u16())
+    } else if s.cmd == 0x2Bu8 {
+        s.win_y0 = first
+        s.win_y1 = min_u16(second, (SCREEN_H - 1u64).to_u16())
+    } else if s.cmd == 0x36u8 {
+        s.madctl = s.arg[0]
+    } else if s.cmd == 0x3Au8 {
+        s.pixel_format = s.arg[0]
+    }
+}
+
+fn Screen.pixel_byte(mut s: Screen, byte: u8) {
+    if !s.pixel_has_hi {
+        s.pixel_hi = byte
+        s.pixel_has_hi = true
+    } else {
+        let px: u16 = (s.pixel_hi.to_u16() << 8u16) | byte.to_u16()
+        s.pixel_has_hi = false
+        s.push_pixel(px)
+    }
+}
+
+@overflow(wrap)
+fn Screen.push_pixel(mut s: Screen, px: u16) {
+    if s.win_x0 > s.win_x1 || s.win_y0 > s.win_y1 {
+        return
+    }
+    s.pixels_in_window = s.pixels_in_window + 1u64
+    let x: u64 = s.cursor_x.to_u64()
+    let y: u64 = s.cursor_y.to_u64()
+    if x < SCREEN_W && y < SCREEN_H {
+        let idx: u64 = y * SCREEN_W + x
+        if s.fb[idx] != px {
+            s.fb[idx] = px
+            s.revision = s.revision.wrapping_add(1u32)
+            s.dirty = true
+        }
+    }
+    if s.cursor_x >= s.win_x1 {
+        s.cursor_x = s.win_x0
+        if s.cursor_y >= s.win_y1 {
+            s.cursor_y = s.win_y0
+            s.frames = s.frames + 1u64
+        } else {
+            s.cursor_y = s.cursor_y.saturating_add(1u16)
+        }
+    } else {
+        s.cursor_x = s.cursor_x.saturating_add(1u16)
+    }
+}
+
+pub fn Screen.clear_dirty(mut s: Screen) {
+    s.dirty = false
+}
+
+/// Pixel at (x, y), RGB565; out-of-range returns 0.
+pub fn Screen.peek_pixel(s: Screen, x: u64, y: u64) -> u16 {
+    if x >= SCREEN_W || y >= SCREEN_H {
+        return 0u16
+    }
+    s.fb[y * SCREEN_W + x]
+}
+
+/// Deterministic FNV-1a 64-bit hash of the RGB565 framebuffer.
+@overflow(wrap)
+pub fn Screen.hash64(s: Screen) -> u64 {
+    let h: u64 = 0xCBF29CE484222325u64
+    let prime: u64 = 0x100000001B3u64
+    let i: u64 = 0u64
+    while i < s.fb.len() {
+        let v: u32 = s.fb[i].to_u32()
+        h = h ^ (v & 0xFFu32).to_u64()
+        h = h.wrapping_mul(prime)
+        h = h ^ (v >> 8u32).to_u64()
+        h = h.wrapping_mul(prime)
+        i = i + 1u64
+    }
+    h
+}
+
+pub fn rgb565_r(px: u16) -> u8 {
+    let r: u32 = ((px >> 11u16) & 0x1Fu16).to_u32()
+    ((r * 255u32) / 31u32).to_u8()
+}
+
+pub fn rgb565_g(px: u16) -> u8 {
+    let g: u32 = ((px >> 5u16) & 0x3Fu16).to_u32()
+    ((g * 255u32) / 63u32).to_u8()
+}
+
+pub fn rgb565_b(px: u16) -> u8 {
+    let b: u32 = (px & 0x1Fu16).to_u32()
+    ((b * 255u32) / 31u32).to_u8()
+}
+
+/// RGBA8888 pixel (alpha 255) for PNG output later.
+pub fn rgb565_to_rgba(px: u16) -> [u8; 4] {
+    [rgb565_r(px), rgb565_g(px), rgb565_b(px), 255u8]
+}
+
+/// Convert the whole framebuffer to RGBA8888 bytes (4 bytes a pixel).
+pub fn Screen.to_rgba8(s: Screen) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(SCREEN_PIXELS * 4u64)
+    let i: u64 = 0u64
+    while i < s.fb.len() {
+        let px: u16 = s.fb[i]
+        out.push(rgb565_r(px))
+        out.push(rgb565_g(px))
+        out.push(rgb565_b(px))
+        out.push(255u8)
+        i = i + 1u64
+    }
+    out
+}

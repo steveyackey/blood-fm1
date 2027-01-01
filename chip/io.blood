@@ -1,0 +1,691 @@
+namespace chip
+
+// Device register dispatch: GNU-style MMIO dispatch kept in one place so
+// unknown addresses are always recorded by lib.blood's read32/write32.
+
+@overflow(wrap)
+pub fn Chip.read_io(mut c: Chip, a: u32) -> Option<u32> {
+    // SFR window 0x10000..0x14000 (devices live here, not at 0x01C1xxxx).
+    if a >= 0x10000u32 && a < 0x14000u32 {
+        if a <= 0x1001Fu32 {
+            return .Some(Chip.sfr_get(c, a))
+        }
+        if a >= 0x100C0u32 && a <= 0x100CFu32 {
+            return .Some(Chip.sfr_get(c, a))
+        }
+        if a >= 0x10400u32 && a <= 0x1091Fu32 {
+            return Chip.read_timer(c, a)
+        }
+        if a >= 0x11800u32 && a <= 0x1183Fu32 {
+            return .Some(Chip.sfr_get(c, a)) // USB stub (store only)
+        }
+        if a >= 0x11900u32 && a <= 0x119FFu32 {
+            let v: u32 = Chip.sfr_get(c, a)
+            if a == 0x11978u32 {
+                return .Some((v & 0xFFFF00FFu32) | 0x00040000u32 | 0x8000u32 | 0x20u32)
+            }
+            return .Some(v)
+        }
+        if a >= 0x11C00u32 && a <= 0x11C1Fu32 {
+            return .Some(Chip.sfr_get(c, a)) // SPI0 flash (minimal)
+        }
+        if a >= 0x11D00u32 && a <= 0x11D1Fu32 {
+            return Chip.read_spi1(c, a)
+        }
+        if a >= 0x11E00u32 && a <= 0x11E1Fu32 {
+            return Chip.read_spi2(c, a)
+        }
+        if a >= 0x12100u32 && a <= 0x1212Fu32 {
+            return Chip.read_uart(c, a)
+        }
+        if a >= 0x12E00u32 && a <= 0x12E3Fu32 {
+            return Chip.read_alnk(c, a)
+        }
+        if a >= 0x13100u32 && a <= 0x1311Fu32 {
+            return Chip.read_adc(c, a)
+        }
+        if a >= 0x13500u32 && a <= 0x1350Fu32 {
+            return .Some(Chip.read_crc(c, a))
+        }
+        if a >= 0x13B00u32 && a <= 0x13B07u32 {
+            return .Some(Chip.read_rand(mut c, a))
+        }
+        if a >= 0x13E08u32 && a <= 0x13E0Fu32 {
+            return .Some(P33.read(c.p33, a))
+        }
+        return .None
+    }
+
+    // GPIO ports A..H.
+    if a >= GPIO_BASE && a < GPIO_END {
+        let rel: u32 = a - GPIO_BASE
+        let port: u64 = (rel / GPIO_PORT_STRIDE).to_u64()
+        let reg: u64 = ((rel % GPIO_PORT_STRIDE) / 4u32).to_u64()
+        if port >= 8u64 || reg >= 16u64 {
+            return .None
+        }
+        let idx: u64 = port * 16u64 + reg
+        if reg == 1u64 {
+            let low: u32 = c.gpio_low[port]
+            return .Some(0xFFFFu32 ^ (low & 0xFFFFu32))
+        }
+        return .Some(c.gpio_regs[idx])
+    }
+
+    // Pin mapping.
+    if a >= IOMAP_BASE && a < IOMAP_END {
+        let idx: u64 = ((a - IOMAP_BASE) / 4u32).to_u64()
+        if idx < c.pinmux.len() {
+            return .Some(c.pinmux[idx])
+        }
+        return .None
+    }
+
+    // SFC and SFCENC.
+    if a >= SFC_BASE && a < SFC_END {
+        let idx: u64 = ((a - SFC_BASE) / 4u32).to_u64()
+        if idx < c.sfc_regs.len() {
+            return .Some(c.sfc_regs[idx])
+        }
+        return .None
+    }
+    if a >= SFCENC_BASE && a < SFCENC_END {
+        let idx: u64 = ((a - SFCENC_BASE) / 4u32).to_u64()
+        if idx < c.sfcenc_regs.len() {
+            return .Some(c.sfcenc_regs[idx])
+        }
+        return .None
+    }
+
+    // Core control / guards / cycle counter.
+    if a >= CORE_BASE && a < CORE_END {
+        return Chip.read_core(c, a)
+    }
+
+    // Interrupt controller, OS tick, EMU_MSG, ICFG banks, software latch.
+    if a >= IRQ_BASE && a < IRQ_END {
+        return Chip.read_irq_reg(c, a)
+    }
+
+    // Bluetooth baseband region: reads 0 (except its RAM window base word),
+    // writes dropped, as fm1-emu does.
+    if a >= 0x20000u32 && a <= 0x2FFFFu32 {
+        if a == 0x2FC44u32 {
+            return .Some(c.bt_window)
+        }
+        return .Some(0u32)
+    }
+
+    // High 32 bits of the random register words read as 0.
+    if a >= 0x13B08u32 && a <= 0x13B0Fu32 {
+        return .None
+    }
+    .None
+}
+
+/// Non-mutating register read for debugger peeks (rule 6).
+@overflow(wrap)
+pub fn Chip.peek_io(c: Chip, a: u32) -> Option<u32> {
+    if a >= 0x10000u32 && a < 0x14000u32 {
+        if a <= 0x1001Fu32 {
+            return .Some(Chip.sfr_get(c, a))
+        }
+        if a >= 0x100C0u32 && a <= 0x100CFu32 {
+            return .Some(Chip.sfr_get(c, a))
+        }
+        if a >= 0x10400u32 && a <= 0x1091Fu32 {
+            return Chip.peek_timer(c, a)
+        }
+        if a >= 0x11800u32 && a <= 0x1183Fu32 {
+            return .Some(Chip.sfr_get(c, a))
+        }
+        if a >= 0x11900u32 && a <= 0x119FFu32 {
+            let v: u32 = Chip.sfr_get(c, a)
+            if a == 0x11978u32 {
+                return .Some((v & 0xFFFF00FFu32) | 0x00040000u32 | 0x8000u32 | 0x20u32)
+            }
+            return .Some(v)
+        }
+        if a >= 0x11C00u32 && a <= 0x11C1Fu32 {
+            return .Some(Chip.sfr_get(c, a))
+        }
+        if a >= 0x11D00u32 && a <= 0x11D1Fu32 {
+            return Chip.peek_spi1(c, a)
+        }
+        if a >= 0x11E00u32 && a <= 0x11E1Fu32 {
+            return Chip.peek_spi2(c, a)
+        }
+        if a >= 0x12100u32 && a <= 0x1212Fu32 {
+            return Chip.peek_uart(c, a)
+        }
+        if a >= 0x12E00u32 && a <= 0x12E3Fu32 {
+            return Chip.peek_alnk(c, a)
+        }
+        if a >= 0x13100u32 && a <= 0x1311Fu32 {
+            return Chip.peek_adc(c, a)
+        }
+        if a >= 0x13500u32 && a <= 0x1350Fu32 {
+            return .Some(Chip.read_crc(c, a))
+        }
+        if a >= 0x13B00u32 && a <= 0x13B07u32 {
+            if a == 0x13B00u32 {
+                return .Some((c.rand & 0xFFFFFFFFu64).to_u32())
+            }
+            if a == 0x13B04u32 {
+                return .Some((c.rand >> 32u64).to_u32())
+            }
+            return .None
+        }
+        if a >= 0x13E08u32 && a <= 0x13E0Fu32 {
+            return .Some(P33.read(c.p33, a))
+        }
+        return .None
+    }
+    if a >= GPIO_BASE && a < GPIO_END {
+        let rel: u32 = a - GPIO_BASE
+        let port: u64 = (rel / GPIO_PORT_STRIDE).to_u64()
+        let reg: u64 = ((rel % GPIO_PORT_STRIDE) / 4u32).to_u64()
+        if port >= 8u64 || reg >= 16u64 {
+            return .None
+        }
+        if reg == 1u64 {
+            return .Some(0xFFFFu32 ^ (c.gpio_low[port] & 0xFFFFu32))
+        }
+        return .Some(c.gpio_regs[port * 16u64 + reg])
+    }
+    if a >= IOMAP_BASE && a < IOMAP_END {
+        let idx: u64 = ((a - IOMAP_BASE) / 4u32).to_u64()
+        if idx < c.pinmux.len() {
+            return .Some(c.pinmux[idx])
+        }
+        return .None
+    }
+    if a >= SFC_BASE && a < SFC_END {
+        let idx: u64 = ((a - SFC_BASE) / 4u32).to_u64()
+        if idx < c.sfc_regs.len() {
+            return .Some(c.sfc_regs[idx])
+        }
+        return .None
+    }
+    if a >= SFCENC_BASE && a < SFCENC_END {
+        let idx: u64 = ((a - SFCENC_BASE) / 4u32).to_u64()
+        if idx < c.sfcenc_regs.len() {
+            return .Some(c.sfcenc_regs[idx])
+        }
+        return .None
+    }
+    if a >= CORE_BASE && a < CORE_END {
+        return Chip.peek_core(c, a)
+    }
+    if a >= IRQ_BASE && a < IRQ_END {
+        return Chip.peek_irq_reg(c, a)
+    }
+    if a >= 0x20000u32 && a <= 0x2FFFFu32 {
+        if a == 0x2FC44u32 {
+            return .Some(c.bt_window)
+        }
+        return .Some(0u32)
+    }
+    .None
+}
+
+@overflow(wrap)
+pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
+    if a >= 0x10000u32 && a < 0x14000u32 {
+        if a <= 0x1001Fu32 {
+            if a == 0x10008u32 {
+                let was: u32 = Chip.sfr_get(c, a)
+                if (v & 8u32) != 0u32 && (was & 8u32) == 0u32 && !c.cpu1_released_once {
+                    c.cpu1_released_once = true
+                    c.cpu1_release = true
+                }
+            }
+            Chip.sfr_set(mut c, a, v)
+            return true
+        }
+        if a >= 0x100C0u32 && a <= 0x100CFu32 {
+            Chip.sfr_set(mut c, a, v)
+            return true
+        }
+        if a >= 0x10400u32 && a <= 0x1091Fu32 {
+            return Chip.write_timer(mut c, a, v)
+        }
+        if a >= 0x11800u32 && a <= 0x1183Fu32 {
+            Chip.sfr_set(mut c, a, v)
+            return true
+        }
+        if a >= 0x11900u32 && a <= 0x119FFu32 {
+            Chip.sfr_set(mut c, a, v)
+            return true
+        }
+        if a >= 0x11C00u32 && a <= 0x11C1Fu32 {
+            Chip.sfr_set(mut c, a, v)
+            return true
+        }
+        if a >= 0x11D00u32 && a <= 0x11D1Fu32 {
+            return Chip.write_spi1(mut c, a, v)
+        }
+        if a >= 0x11E00u32 && a <= 0x11E1Fu32 {
+            return Chip.write_spi2(mut c, a, v)
+        }
+        if a >= 0x12100u32 && a <= 0x1212Fu32 {
+            return Chip.write_uart(mut c, a, v)
+        }
+        if a >= 0x12E00u32 && a <= 0x12E3Fu32 {
+            return Chip.write_alnk(mut c, a, v)
+        }
+        if a >= 0x13100u32 && a <= 0x1311Fu32 {
+            return Chip.write_adc(mut c, a, v)
+        }
+        if a >= 0x13500u32 && a <= 0x1350Fu32 {
+            return Chip.write_crc(mut c, a, v)
+        }
+        if a >= 0x13B00u32 && a <= 0x13B07u32 {
+            return true // random generator ignores writes
+        }
+        if a >= 0x13E08u32 && a <= 0x13E0Fu32 {
+            P33.write(mut c.p33, a, v)
+            Chip.p33_after_write(mut c)
+            return true
+        }
+        return false
+    }
+
+    if a >= GPIO_BASE && a < GPIO_END {
+        let rel: u32 = a - GPIO_BASE
+        let port: u64 = (rel / GPIO_PORT_STRIDE).to_u64()
+        let reg: u64 = ((rel % GPIO_PORT_STRIDE) / 4u32).to_u64()
+        if port >= 8u64 || reg >= 16u64 {
+            return false
+        }
+        let idx: u64 = port * 16u64 + reg
+        if reg == 0u64 {
+            let old: u32 = c.gpio_regs[idx]
+            c.gpio_regs[idx] = v
+            if old != v {
+                c.pin_events.push(PinEvent {
+                    port: port.to_u8(),
+                    value: v,
+                    cycle: c.cycles,
+                })
+            }
+        } else {
+            c.gpio_regs[idx] = v
+        }
+        return true
+    }
+
+    if a >= IOMAP_BASE && a < IOMAP_END {
+        let idx: u64 = ((a - IOMAP_BASE) / 4u32).to_u64()
+        if idx < c.pinmux.len() {
+            if c.pinmux[idx] != v {
+                c.pinmux[idx] = v
+                c.pinmux_events.push(PinEvent {
+                    port: idx.to_u8(),
+                    value: v,
+                    cycle: c.cycles,
+                })
+            }
+            return true
+        }
+        return false
+    }
+
+    if a >= SFC_BASE && a < SFC_END {
+        let idx: u64 = ((a - SFC_BASE) / 4u32).to_u64()
+        if idx < c.sfc_regs.len() {
+            c.sfc_regs[idx] = v
+            return true
+        }
+        return false
+    }
+    if a >= SFCENC_BASE && a < SFCENC_END {
+        let idx: u64 = ((a - SFCENC_BASE) / 4u32).to_u64()
+        if idx < c.sfcenc_regs.len() {
+            c.sfcenc_regs[idx] = v
+            return true
+        }
+        return false
+    }
+
+    if a >= CORE_BASE && a < CORE_END {
+        return Chip.write_core(mut c, a, v)
+    }
+    if a >= IRQ_BASE && a < IRQ_END {
+        return Chip.write_irq_reg(mut c, a, v)
+    }
+    if a >= 0x20000u32 && a <= 0x2FFFFu32 {
+        if a == 0x2FC44u32 {
+            c.bt_window = v
+        }
+        return true
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// GPIO helpers for the board's hooks.
+
+pub fn Chip.gpio_out(c: Chip, port: u8) -> u32 {
+    let idx: u64 = port.to_u64() * 16u64
+    if idx < c.gpio_regs.len() {
+        return c.gpio_regs[idx]
+    }
+    0u32
+}
+
+pub fn Chip.set_gpio_low(mut c: Chip, port: u8, bits: u32) {
+    if port.to_u64() < 8u64 {
+        c.gpio_low[port.to_u64()] = bits & 0xFFFFu32
+    }
+}
+
+pub fn Chip.gpio_in(c: Chip, port: u8) -> u32 {
+    if port.to_u64() < 8u64 {
+        return 0xFFFFu32 ^ (c.gpio_low[port.to_u64()] & 0xFFFFu32)
+    }
+    0u32
+}
+
+// ---------------------------------------------------------------------------
+// Core control / guards / cycle counter.
+
+fn core_mapped(off: u32) -> bool {
+    off < 0x100u32 || (off >= 0x200u32 && off < 0x400u32)
+}
+
+@overflow(wrap)
+pub fn Chip.read_core(c: Chip, a: u32) -> Option<u32> {
+    let off: u32 = a - CORE_BASE
+    if !core_mapped(off) {
+        return .None
+    }
+    let idx: u64 = (off / 4u32).to_u64()
+    if idx >= c.core_regs.len() {
+        return .None
+    }
+    let v: u32 = c.core_regs[idx]
+    if a == 0x1EEE008u32 {
+        return .Some(v | 0x4000u32)
+    }
+    if a == 0x1EEE000u32 {
+        let p: u32 = if c.paused0 { 0x10u32 } else { 0u32 }
+        return .Some((v & 0xFFFFFFEBu32) | p)
+    }
+    if a == 0x1EEE004u32 {
+        let p: u32 = if c.paused1 { 0x10u32 } else { 0u32 }
+        return .Some((v & 0xFFFFFFEBu32) | p)
+    }
+    if a == 0x1EEE218u32 {
+        let dbg_con: u32 = c.core_regs[0x344u32.to_u64() / 4u64]
+        if (dbg_con & 7u32) != 0u32 {
+            return .Some((c.cycles & 0xFFFFFFFFu64).to_u32())
+        }
+        return .Some(0u32)
+    }
+    if a == 0x1EEE21Cu32 {
+        let dbg_con: u32 = c.core_regs[0x344u32.to_u64() / 4u64]
+        if (dbg_con & 7u32) != 0u32 {
+            return .Some((c.cycles >> 32u64).to_u32())
+        }
+        return .Some(0u32)
+    }
+    if a == 0x1EEE244u32 {
+        return .Some(c.dbg_cause)
+    }
+    .Some(v)
+}
+
+@overflow(wrap)
+pub fn Chip.write_core(mut c: Chip, a: u32, v: u32) -> bool {
+    let off: u32 = a - CORE_BASE
+    if !core_mapped(off) {
+        return false
+    }
+    let idx: u64 = (off / 4u32).to_u64()
+    if idx >= c.core_regs.len() {
+        return false
+    }
+    if a == 0x1EEE000u32 {
+        if (v & 4u32) != 0u32 {
+            c.paused0 = true
+        } else if (v & 8u32) != 0u32 {
+            c.paused0 = false
+        }
+        c.core_regs[idx] = v & 0xFFFFFFEBu32
+        return true
+    }
+    if a == 0x1EEE004u32 {
+        if (v & 4u32) != 0u32 {
+            c.paused1 = true
+        } else if (v & 8u32) != 0u32 {
+            c.paused1 = false
+            if !c.cpu1_released_once {
+                c.cpu1_released_once = true
+                c.cpu1_release = true
+            }
+        }
+        c.core_regs[idx] = v & 0xFFFFFFEBu32
+        return true
+    }
+    if a == 0x1EEE248u32 {
+        c.dbg_cause = c.dbg_cause & (0xFFFFFFFFu32 ^ v)
+        c.core_regs[idx] = v
+        return true
+    }
+    if a == 0x1EEE344u32 {
+        let vv: u32 = if (v & (1u32 << 18u32)) != 0u32 {
+            v & (0xFFFFFFFFu32 ^ (1u32 << 18u32))
+        } else {
+            v
+        }
+        c.core_regs[idx] = vv
+        return true
+    }
+    if a == 0x1EEE218u32 || a == 0x1EEE21Cu32 {
+        return true // cycle counters are read-only
+    }
+    c.core_regs[idx] = v
+    true
+}
+
+pub fn Chip.peek_core(c: Chip, a: u32) -> Option<u32> {
+    // read_core has no side effects
+    Chip.read_core(c, a)
+}
+
+// ---------------------------------------------------------------------------
+// CRC-16 unit (poly 0x1021, MSB first, XMODEM).
+
+@overflow(wrap)
+pub fn crc16_byte(crc: u16, byte: u8) -> u16 {
+    let c: u32 = crc.to_u32() ^ (byte.to_u32() << 8u32)
+    let i: u32 = 0u32
+    while i < 8u32 {
+        if (c & 0x8000u32) != 0u32 {
+            c = ((c << 1u32) ^ 0x1021u32) & 0xFFFFu32
+        } else {
+            c = (c << 1u32) & 0xFFFFu32
+        }
+        i = i + 1u32
+    }
+    c.to_u16()
+}
+
+pub fn crc16(bytes: [u8]) -> u16 {
+    let c: u16 = 0u16
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        c = crc16_byte(c, bytes[i])
+        i = i + 1u64
+    }
+    c
+}
+
+pub fn Chip.read_crc(c: Chip, a: u32) -> u32 {
+    if a == 0x13504u32 {
+        return c.crc.to_u32()
+    }
+    0u32
+}
+
+pub fn Chip.write_crc(mut c: Chip, a: u32, v: u32) -> bool {
+    if a == 0x13500u32 {
+        c.crc = crc16_byte(c.crc, (v & 0xFFu32).to_u8())
+    } else if a == 0x13504u32 {
+        c.crc = (v & 0xFFFFu32).to_u16()
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Random generator: deterministic xorshift64. Each read at 0x13B00 returns the
+// low word of a new value, 0x13B04 the high word (advancing each read).
+
+@overflow(wrap)
+pub fn Chip.next_rand(mut c: Chip) -> u64 {
+    let x: u64 = c.rand
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    if x == 0u64 {
+        x = DEFAULT_RAND_SEED
+    }
+    c.rand = x
+    x
+}
+
+@overflow(wrap)
+pub fn Chip.read_rand(mut c: Chip, a: u32) -> u32 {
+    let x: u64 = Chip.next_rand(mut c)
+    if a == 0x13B00u32 {
+        return (x & 0xFFFFFFFFu64).to_u32()
+    }
+    (x >> 32u64).to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// P33 port register read/write is dispatched in io.blood; the watchdog and
+// reset actions it triggers are handled in timers.blood.
+
+pub fn Chip.reset_cause(c: Chip) -> u8 {
+    P33.reg(c.p33, P33_RST_SRC, false)
+}
+
+pub fn Chip.reset_due(c: Chip) -> bool {
+    c.reset_pending
+}
+
+pub fn Chip.request_reset(mut c: Chip, cause: u8) {
+    if !c.reset_pending {
+        c.reset_pending = true
+        c.reset_cause = cause
+    }
+}
+
+/// A chip reset requested by the watchdog or PR_PWR: carries out the
+/// peripheral part of fm1-emu's `chip_reset` and returns the cause. RAM,
+/// flash/XIP, the clock (`cycles`, `hz`), the ADC inputs, the audio count and
+/// the UART queue survive, as on the chip.
+@overflow(wrap)
+pub fn Chip.take_reset(mut c: Chip) -> Option<u8> {
+    if !c.reset_pending {
+        return .None
+    }
+    let cause: u8 = c.reset_cause
+    c.reset_pending = false
+    c.resets = c.resets + 1u32
+    P33.chip_reset(mut c.p33, cause)
+    c.wdt_at = NEVER
+    // Interrupt controller and OS tick.
+    let i: u64 = 0u64
+    while i < 32u64 {
+        c.icfg0[i] = 0u32
+        c.icfg1[i] = 0u32
+        i = i + 1u64
+    }
+    c.ilat = 0u32
+    let j: u64 = 0u64
+    while j < 4u64 {
+        c.extra_pending[j] = 0u32
+        j = j + 1u64
+    }
+    c.tick_ctl = 0u32
+    c.tick_prd = 0u32
+    c.tick_start = 0u64
+    c.tick_next = NEVER
+    c.tick_pending = false
+    c.exc_pending = false
+    // Timers / audio / serial / SPI.
+    c.t4_con = 0u32
+    c.t4_prd = 0u32
+    c.t4_base = 0u64
+    c.t5_con = 0u32
+    c.t5_prd = 0u32
+    c.t5_next = NEVER
+    c.t5_pending = false
+    c.alnk_con0 = 0u32
+    c.alnk_con1 = 0u32
+    c.alnk_con3 = 0u32
+    c.alnk_pend = 0u32
+    c.alnk_adr = 0u32
+    c.alnk_len = 0u32
+    c.alnk_half = 0u32
+    c.alnk_next = NEVER
+    c.spi1_pending = false
+    c.spi1_done_at = 0u64
+    c.spi1_irq_at = NEVER
+    c.spi2_pending = false
+    c.spi2_next = NEVER
+    c.adc_con = 0u32
+    c.adc_done = false
+    c.adc_irq = false
+    c.adc_pending = false
+    c.adc_done_at = NEVER
+    // UART: keep queued bytes and arrival time, reset registers.
+    c.uart_con0 = 0u32
+    c.uart_rxsadr = 0u32
+    c.uart_rxeadr = 0u32
+    c.uart_rxcnt = 0u32
+    c.uart_otcnt = 0u32
+    c.uart_hrxcnt = 0u32
+    c.uart_since = 0u32
+    c.uart_wr = 0u32
+    c.uart_rpnd = false
+    c.uart_otpnd = false
+    c.uart_tpnd = false
+    c.uart_irq = false
+    c.uart_ot_next = NEVER
+    // CRC zeroed; core state back to loader reset values.
+    c.crc = 0u16
+    c.paused0 = false
+    c.paused1 = false
+    c.cpu1_release = false
+    c.cpu1_released_once = false
+    c.dbg_cause = 0u32
+    c.emu_cause = 0u32
+    c.emu_msg = 0u32
+    c.emu_con_reg = 3u32
+    // Reset SFR words and core registers to their power-on values.
+    let k: u64 = 0u64
+    while k < c.sfr.len() {
+        c.sfr[k] = 0u32
+        k = k + 1u64
+    }
+    c.sfr[(PLL0_CON0 - 0x10000u32).to_u64() / 4u64] = PLL0_BOOT0
+    c.sfr[(PLL0_CON1 - 0x10000u32).to_u64() / 4u64] = PLL0_BOOT1
+    let m: u64 = 0u64
+    while m < c.core_regs.len() {
+        c.core_regs[m] = 0u32
+        m = m + 1u64
+    }
+    let q: u64 = 0u64
+    while q < c.irq_regs.len() {
+        c.irq_regs[q] = 0u32
+        q = q + 1u64
+    }
+    c.core_regs[(0x1EEE004u32 - CORE_BASE).to_u64() / 4u64] = 2u32
+    c.core_regs[(0x1EEE380u32 - CORE_BASE).to_u64() / 4u64] = 0x07FFFFFFu32
+    c.core_regs[(0x1EEE388u32 - CORE_BASE).to_u64() / 4u64] = 0x07FFFFFFu32
+    .Some(cause)
+}

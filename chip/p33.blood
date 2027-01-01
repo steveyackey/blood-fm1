@@ -1,0 +1,153 @@
+namespace chip
+
+// P33 power-domain byte-serial port (0x13E08 CON, 0x13E0C DAT), watchdog
+// (WDT_CON 0x80), soft reset (PR_PWR 0xA0) and reset cause (RST_SRC 0x12).
+// Modelled from fm1-emu's p33.rs: a transfer is three byte exchanges with
+// CON bit 0 (chip select) held and bit 4 pulsing the start.
+
+pub const P33_CON: u32 = 0x13E08
+pub const P33_DAT: u32 = 0x13E0C
+pub const P33_RST_SRC: u16 = 0x12
+pub const P33_WDT_CON: u16 = 0x80
+pub const P33_PR_PWR: u16 = 0xA0
+pub const P33_RST_WDT: u8 = 0x04
+pub const P33_RST_SOFT: u8 = 0x40
+
+// Event kinds left by the last register write that the chip acts on.
+pub const P33_EVENT_NONE: u8 = 0
+pub const P33_EVENT_WDT: u8 = 1
+pub const P33_EVENT_RESET: u8 = 2
+
+pub struct P33 {
+    pub con: u32
+    pub dat: u32
+    pub step: u8
+    pub cmd: u8
+    pub addr: u16
+    pub regs: Vec<u8>
+    pub changed: u64
+    pub event: u8
+    pub fed: bool
+}
+
+pub fn P33.new() -> P33 {
+    P33 {
+        con: 0u32,
+        dat: 0u32,
+        step: 0u8,
+        cmd: 0u8,
+        addr: 0u16,
+        regs: Vec.filled<u8>(0x800u64, 0u8),
+        changed: 0u64,
+        event: P33_EVENT_NONE,
+        fed: false,
+    }
+}
+
+/// Watchdog period for WDT_CON bits 0..3, in milliseconds: 1 ms doubling
+/// to 512 ms, then 1 s doubling to 32 s.
+pub fn P33.wdt_ms(con: u8) -> u64 {
+    let t: u8 = con & 15u8
+    if t <= 9u8 {
+        1u64 << t.to_u32()
+    } else {
+        1000u64 << (t - 10u8).to_u32()
+    }
+}
+
+pub fn P33.take_event(mut p: P33) -> u8 {
+    let e: u8 = p.event
+    p.event = P33_EVENT_NONE
+    e
+}
+
+pub fn P33.chip_reset(mut p: P33, cause: u8) {
+    p.regs[P33_RST_SRC.to_u64()] = cause
+    p.regs[P33_WDT_CON.to_u64()] = 0u8
+    p.con = 0u32
+    p.dat = 0u32
+    p.step = 0u8
+    p.event = P33_EVENT_NONE
+    p.changed = p.changed + 1u64
+}
+
+fn p33_index(addr: u16, rtc: bool) -> u64 {
+    let base: u64 = (addr & 0x3FFu16).to_u64()
+    if rtc { base | 0x400u64 } else { base }
+}
+
+pub fn P33.reg(p: P33, addr: u16, rtc: bool) -> u8 {
+    p.regs[p33_index(addr, rtc)]
+}
+
+pub fn P33.read(p: P33, addr: u32) -> u32 {
+    if (addr & 0xFFFFFFFCu32) == P33_CON {
+        return p.con & 0xFFFFFFEDu32 // clear bits 1 (busy) and 4 (start)
+    }
+    p.dat
+}
+
+pub fn P33.write(mut p: P33, addr: u32, value: u32) {
+    if (addr & 0xFFFFFFFCu32) == P33_DAT {
+        p.dat = value
+        return
+    }
+    if (value & 1u32) == 0u32 {
+        p.step = 0u8
+    }
+    p.con = value
+    if (value & 0x10u32) != 0u32 && (value & 1u32) != 0u32 {
+        let b: u8 = p.dat.to_u8()
+        let r: u8 = p.transfer(b)
+        p.dat = r.to_u32()
+    }
+}
+
+@overflow(wrap)
+pub fn P33.transfer(mut p: P33, b: u8) -> u8 {
+    let step: u8 = p.step
+    if p.step < 255u8 {
+        p.step = p.step + 1u8
+    }
+    if step == 0u8 {
+        p.cmd = b
+        p.addr = ((b & 3u8).to_u16()) << 8u16
+        0u8
+    } else if step == 1u8 {
+        p.addr = p.addr | b.to_u16()
+        0u8
+    } else if step == 2u8 {
+        let rtc: bool = (p.con & 0x100u32) != 0u32
+        let idx: u64 = p33_index(p.addr, rtc)
+        if (p.cmd & 0x80u8) != 0u8 {
+            return p.regs[idx]
+        }
+        let old: u8 = p.regs[idx]
+        let op: u8 = (p.cmd >> 5u8) & 3u8
+        let v: u8 = old
+        if op == 0u8 {
+            v = b
+        } else if op == 1u8 {
+            v = old | b
+        } else if op == 2u8 {
+            v = old & b
+        } else {
+            v = old ^ b
+        }
+        if idx == P33_WDT_CON.to_u64() {
+            p.event = P33_EVENT_WDT
+            p.fed = (v & 0x40u8) != 0u8
+            v = v & 0xBFu8
+        } else if idx == P33_PR_PWR.to_u64() && (v & 0x10u8) != 0u8 {
+            p.event = P33_EVENT_RESET
+            v = v & 0xEFu8
+        }
+        if v != old {
+            p.regs[idx] = v
+            p.changed = p.changed + 1u64
+        }
+        0u8
+    } else {
+        0u8
+    }
+}
