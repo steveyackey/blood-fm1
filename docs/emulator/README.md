@@ -217,9 +217,9 @@ This is a reading of the licence files, not legal advice.
 | M-VAVE V15 | Apache-2.0, through FM1 Open | Can be fetched for tests |
 | M-VAVE V16 | Proprietary | User supplies it. Never commit it |
 
-Do not commit firmware packages of any kind. This repo has no licence file yet, which Steve needs to choose
-before outside code is ported in. See [plan-review.md](plan-review.md) for the review blockers, including this
-one and the meaning of `firmware/`.
+Do not commit firmware packages of any kind. The repo is MIT-licensed (`LICENSE`,
+`THIRD_PARTY_NOTICES.md`). See [plan-review.md](plan-review.md) for the review blockers, including the
+still-open meaning of `firmware/`.
 
 ## Not verified
 

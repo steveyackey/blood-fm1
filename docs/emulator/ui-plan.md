@@ -58,9 +58,8 @@ button/knob discoveries transfer.
   generic, e.g. `FM-1 Emulator`, and a build can omit even that.
 - No photos from the wiki are committed (they are CC BY-SA and show the
   product); the wiki is read for facts only, as the project rules already say.
-- The repo has no licence yet (`plan-review.md` blocker 1). Before any window
-  artwork is committed, the licence choice should be made, and the window
-  member's assets must be our own work.
+- The repo is MIT-licensed (`LICENSE`, `THIRD_PARTY_NOTICES.md`, chosen
+  2027-01-01). The window member's artwork must be our own work.
 
 **Optional private skins:** if a user wants a photo-real panel, they can point
 the window at their own local image/skin file (not committed, not shipped).
@@ -208,7 +207,7 @@ after step 4 for live play).
 
 | Milestone | Content | Check |
 | --- | --- | --- |
-| **U0. Design mockup** (now, doc/art only) | Panel geometry spec from hardware facts/photos, palette, original vector layout; legal check against the no-copy list | Steve approves the design and repo licence |
+| **U0. Design mockup** (now, doc/art only) | Panel geometry spec from hardware facts/photos, palette, original vector layout; legal check against the no-copy list | Steve approves the design |
 | **U1. Window shell** (after shared run/session layer exists) | `window` member, `ui` dependency, shows emulated LCD from a loaded `.fwsc`, runs/pauses, speed line | Felucca home screen visible in the window; state hash equals `fm1 run` at the same cycle |
 | **U2. Panel skin + input** | Drawn 27 keys / 14 buttons / 7 encoders / MASTER / LEDs / power; mouse + keyboard mapping feeds matrix/ADC/encoder model | Felucca: clicking keys plays notes (once audio model exists), OCT/chord works; LED states match board model |
 | **U3. Audio + MIDI + real-time pacing** | CoreAudio output, dropout counter, MIDI in later; real-time pacing | Felucca plays a pressed key with no dropouts at full speed; events are cycle-stamped and deterministic |
@@ -231,10 +230,9 @@ after step 4 for live play).
 
 ## Open questions for Steve
 
-1. Repo licence (needed before committing artwork; also `plan-review.md`).
-2. How close should the illustration be? Recommended: faithful functional
+1. How close should the illustration be? Recommended: faithful functional
    layout and proportions, deliberately generic materials/markings, no logos.
-3. `window` member name okay?
-4. Is audio real-time output required at step 8, or can the first window be
+2. `window` member name okay?
+3. Is audio real-time output required at step 8, or can the first window be
    visual + input with a slower-than-real-time indicator until speed work
    lands?

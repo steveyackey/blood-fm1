@@ -7,11 +7,9 @@ below are the changes needed to keep the checks honest and to avoid rework.
 
 ## Blockers for Steve
 
-1. **Repository licence.** Step 1 ports fm1-emu (MIT) knowledge and the catalogue, and step 2
-   ports behaviour from pi32v2-isa models (MIT-0) and the MIT-licensed fm1-emu CPU. The repo
-   still has no licence, and the plan itself says Steve must choose one before outside code is
-   ported in. Recommended: MIT with `THIRD_PARTY_NOTICES.md` listing fm1-emu, pi32v2-isa and
-   the FM-1 wiki (CC BY-SA 4.0, facts restated, no pasted text). Do not copy anything from
+1. **Repository licence — resolved 2027-01-01.** Steve chose MIT: `LICENSE` (MIT, Copyright
+   2027 Steve Yackey) and `THIRD_PARTY_NOTICES.md` (fm1-emu MIT, pi32v2-isa CC0/MIT-0, FM-1
+   wiki CC BY-SA 4.0 facts restated) are in the repo root. Do not copy anything from
    Felucca/fm1-base (MPL-2.0) or Felucca itself (GPL-3.0).
 2. **What `firmware/` is.** The goal says "everything built from `firmware/` runs too", and
    `firmware/` is a Blood workspace member. Blood 0.0.30 targets the host and wasm32, not

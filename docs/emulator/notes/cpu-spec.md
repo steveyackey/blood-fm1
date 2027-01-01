@@ -361,5 +361,5 @@ state hashing, snapshot copy (512 KiB RAM) and a 1000-step session save/load. Re
 - **Licensing**: isa table/docs/hw CC0-1.0; semantics/models/tools MIT-0; fm1-emu MIT (keep notice, do
   not paste large code); wiki CC BY-SA 4.0 (link/restate facts, no pasted text); bsp/fm1-base MPL-2.0
   facts only; Felucca GPL-3.0 never copy. Do not port fm1-emu's vendor-derived `generated_isa.rs` /
-  `isa/fm1.yaml` samples. Repo licence is still a Steve blocker (`plan-review.md`); add
+  `isa/fm1.yaml` samples. Repo is MIT (`LICENSE`, `THIRD_PARTY_NOTICES.md`); add
   `THIRD_PARTY_NOTICES.md` before outside code is ported.
