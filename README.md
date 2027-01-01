@@ -4,19 +4,25 @@ A [Blood](https://github.com/anomalyco/blood) workspace for an M-VAVE FM-1
 emulator and custom firmware, managed with
 [blood-nix](https://github.com/steveyackey/blood-nix).
 
-Both packages are placeholders for now. The plan for the emulator is in
+All packages are placeholders for now. The plan for the emulator is in
 [docs/emulator](docs/emulator/README.md).
 
 | Package | Contents |
 | --- | --- |
-| `emulator/` | The FM-1 emulator (program) |
+| `emulator/` | The FM-1 emulator (program, the `fm1` command) |
 | `firmware/` | The custom firmware (library) |
+| `isa/` | Generated decode table and disassembler |
+| `cpu/` | pi32v2 predecode, execute, flags and exceptions |
+| `chip/` | AC791N memory map, interrupts, timers, DMA, SPI and USB |
+| `board/` | FM-1 screen, keys, encoders, LEDs, pot, flash and MIDI |
+| `debug/` | Pure in-memory breakpoints, trace, snapshots and rewind |
+| `package/` | `.fwsc` reader, flash image, scrambling and CRC |
 
 ```sh
 nix develop               # Blood compiler, Clang, WASM tools and the agent skill
 blood check && blood test # every package
 blood run emulator.main
-nix build                 # ./result/bin/fm1-emulator
+nix build                 # ./result/bin/fm1
 nix run
 nix flake check -L        # tests in the Nix sandbox
 ```

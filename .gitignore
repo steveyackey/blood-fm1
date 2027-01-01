@@ -6,8 +6,8 @@
 *.exp
 *.o
 *.obj
-/emulator/emulator
-/fm1-emulator
+/fm1
+/result/bin/fm1
 /result
 /result-*
 /.direnv/

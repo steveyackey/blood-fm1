@@ -23,8 +23,7 @@
             pname = "fm1-emulator";
             version = "0.1.0";
             src = ./.;
-            # The output cannot be called "emulator": that is the member's folder.
-            entry = "emulator.main";
+            programs = [ { name = "fm1"; entry = "emulator.main"; } ];
             # After `blood pkg add` creates package.lock, build once with
             # `pkgCacheHash = pkgs.lib.fakeHash;`, then paste the hash Nix prints.
             # pkgCacheHash = "sha256-…";

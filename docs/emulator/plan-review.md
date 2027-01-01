@@ -62,10 +62,16 @@ below are the changes needed to keep the checks honest and to avoid rework.
   predate retained history. Return "not found within N cycles of retained history" with the
   horizon, rather than implying no write ever happened. Define tie-break for same-cycle writes
   (instruction order within core; core 0 slice order across cores).
-- **Locking primitive is unspecified.** Blood's `std.sys.Fs` exposes open/close, not an
-  advisory lock. Pick an atomic lock (e.g. `mkdir` of a lock directory with owner/PID and
-  stale-lock timeout, or a small documented FFI flock) and an atomic write strategy in step 2b,
-  then test the 41-concurrent-commands claim on both OSes.
+- **Locking primitive (checked on Blood 0.0.30).** `std.sys.Fs` has `with_lock`, `lock_path`,
+  `lock_path_within`, `try_lock_path`, `write_atomic` and `write_durable`; use these in
+  `emulator` for the session lock and atomic state writes rather than rolling a lock directory.
+  Still test the 41-concurrent-commands claim on both OSes, including stale locks and crash
+  between lock and write.
+- **HTTP for `fm1 fetch`.** The `http` package needs TLS with an AWS-LC FFI provider
+  (`crypto.awslc`/`tls.awslc`, heavy in Nix), or pure-Blood `tls.Unaudited` (slow/unaudited but
+  the package hash verifies integrity). Invoking `curl` via `std.sys.Process` is the pragmatic
+  option for a dev command; whichever is chosen, keep `fm1 fetch` out of hermetic builds/tests
+  and verify package SHA-256 after download, with retries and a resumable cache.
 
 ## Catalogue and tests
 
@@ -93,10 +99,16 @@ below are the changes needed to keep the checks honest and to avoid rework.
   two-core audio can differ between JIT and interpreter while `catalog_check.py` requires them
   to match. Settle this before step 6 makes V15's hash binding; until then treat two-core hashes
   as informational.
-- **Catalogue package fallback.** fm1-emu's fetcher falls back to newer builds when the original
-  URL disappears, and hashes then stop matching. The manifest must pin the URL *and* the
-  expected 16-hex SHA-256 prefix; a missing/mismatched package is reported as unchecked, not
-  silently replaced.
+- **Catalogue package fallback, already stale on 2027-01-01.** fm1-emu's fetcher falls back to
+  newer builds when the original URL disappears, and hashes then stop matching. Checked today:
+  `felucca-1.8.5.fwsc` (the catalogued hash) is HTTP 404 and the Hub now serves 1.8.6
+  (`65e71cbb…`, catalogued `c4d82ec1…`); `67-0.2-beta.fwsc` is 404 and the Hub serves
+  0.3-beta (`73c8660b…`, catalogued `e2279905…`); `386dx-2.0.fwsc` still matches. So the step 0
+  check must name ten packages that still match today, and the catalogue gate must report
+  missing/rebuilt packages as unchecked (fm1-emu's `--max-unchecked` pattern) rather than fail
+  or silently accept the new build. Step 3's Felucca check should use a fetched current
+  package with semantic screen/audio checks, not the 1.8.5 audio hash. Long-term reproducibility
+  needs an archive/mirror of the hashed packages.
 
 ## Build-order and step notes
 
