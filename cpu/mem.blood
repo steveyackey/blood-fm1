@@ -199,7 +199,6 @@ impl Bus for RamBus {
         let ram_off: u32 = addr.wrapping_sub(b.ram_base)
         if ram_off.to_u64() < b.ram.len() {
             b.ram[ram_off.to_u64()] = value
-            b.note_code_write(addr, 1u8)
         } else {
             record_unknown(mut b, true, addr, 1u8, value.to_u32())
         }
@@ -210,7 +209,6 @@ impl Bus for RamBus {
         let ram_off: u32 = a.wrapping_sub(b.ram_base)
         if ram_off.to_u64() + 2u64 <= b.ram.len() {
             write_le(mut b.ram, ram_off.to_u64(), 2u64, value.to_u32())
-            b.note_code_write(a, 2u8)
         } else {
             record_unknown(mut b, true, addr, 2u8, value.to_u32())
         }
@@ -221,7 +219,6 @@ impl Bus for RamBus {
         let ram_off: u32 = a.wrapping_sub(b.ram_base)
         if ram_off.to_u64() + 4u64 <= b.ram.len() {
             write_le(mut b.ram, ram_off.to_u64(), 4u64, value)
-            b.note_code_write(a, 4u8)
         } else {
             record_unknown(mut b, true, addr, 4u8, value)
         }
@@ -315,63 +312,788 @@ pub fn Cpu.store8<B: Bus>(mut cpu: Cpu, mut bus: B, addr: u32, value: u8) {
 }
 
 // ---------------------------------------------------------------------------
-// Foundation memory forms (namespace groups.mem).
+// Memory and stack group.
 
 namespace groups.mem
 
+// Addressing mode codes for the generic load/store forms.
+priv const MODE_OFF: u8 = 0
+priv const MODE_SP: u8 = 1
+priv const MODE_IDX: u8 = 2
+priv const MODE_IDXS: u8 = 3
+priv const MODE_PI: u8 = 4
+priv const MODE_PIN: u8 = 5
+priv const MODE_PRE: u8 = 6
+priv const MODE_PRER: u8 = 7
+
+priv fn i64_bits(v: i64) -> u32 {
+    if v < 0i64 {
+        (v & 0xFFFFFFFFi64).to_u32()
+    } else {
+        v.to_u32()
+    }
+}
+
 priv fn reg_field(dec: isa.Decoded, name: u8) -> Option<u64> {
     match isa.field_named(dec, name) {
-        .Some(f) => .Some(f.value.to_u64()),
+        .Some(f) => .Some(f.value.to_u64() & 15u64),
         .None => .None,
     }
 }
 
 priv fn imm_field(dec: isa.Decoded, name: u8) -> Option<u32> {
     match isa.field_named(dec, name) {
-        .Some(f) => .Some(f.value.to_u32()),
+        .Some(f) => .Some(i64_bits(f.value)),
         .None => .None,
     }
 }
 
-/// Memory group entry point. Unimplemented forms return Gap before touching state.
+/// Raw mask field: most stack forms name it `m`, the 32-bit forms `n`.
+priv fn mask_field(dec: isa.Decoded) -> Option<u32> {
+    match isa.field_named(dec, 'm') {
+        .Some(f) => .Some(f.value.to_u32()),
+        .None => match isa.field_named(dec, 'n') {
+            .Some(f) => .Some(f.value.to_u32()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn popcount16(mask: u32) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+            n = n + 1u32
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+@overflow(wrap)
+priv fn rlist_mask(l: u32) -> u32 {
+    let k: u32 = l & 15u32
+    if k < 4u32 {
+        0xFu32 & (0xFFFFFFFFu32 ^ ((1u32 << k) - 1u32))
+    } else {
+        ((1u32 << (k + 1u32)) - 1u32) & 0xFFFFFFF0u32
+    }
+}
+
+/// Value a push stores for special register index `idx`.
+priv fn sr_push_value(st: cpu.Cpu, idx: u64) -> u32 {
+    if idx == cpu.SR_PSR {
+        st.flags.to_u32() & 0x0Fu32
+    } else {
+        st.get_sr(idx)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Generic load/store forms (all addressing modes and sizes).
+
+@overflow(wrap)
+priv fn exec_ldst<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded, id: str) -> cpu.Outcome {
+    let is_store: bool = id.starts_with("st.")
+    let size: u32 = if id.starts_with("ld.w") || id.starts_with("st.w") {
+        4u32
+    } else if id.starts_with("ld.d") || id.starts_with("st.d") {
+        8u32
+    } else if id.starts_with("ld.h") || id.starts_with("st.h") {
+        2u32
+    } else if id.starts_with("ld.b") || id.starts_with("st.b") {
+        1u32
+    } else {
+        return cpu.Outcome.Gap { form: id.clone() }
+    }
+    let signed: bool = id.starts_with("ld.hs") || id.starts_with("ld.bs")
+    let hi_half: bool = id.contains(".hi")
+    let mode: u8 = if id.contains(".sp") {
+        MODE_SP
+    } else if id.ends_with(".prer") {
+        MODE_PRER
+    } else if id.ends_with(".pre") {
+        MODE_PRE
+    } else if id.ends_with(".pi") || id.ends_with(".pi.l") {
+        MODE_PI
+    } else if id.ends_with(".pin") || id.ends_with(".pin.l") {
+        MODE_PIN
+    } else if id.ends_with(".idxs") {
+        MODE_IDXS
+    } else if id.ends_with(".idx") {
+        MODE_IDX
+    } else {
+        MODE_OFF
+    }
+
+    let short_form: bool = match isa.field_named(dec, 'd') {
+        .Some(_) => true,
+        .None => false,
+    }
+    let data: u64 = 0u64
+    let base: u64 = 0u64
+    let index: u64 = 0u64
+    let off: u32 = 0u32
+    if short_form {
+        data = match reg_field(dec, 'd') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        base = match reg_field(dec, 'b') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        if mode == MODE_PI {
+            index = match reg_field(dec, 'i') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+        } else {
+            off = match imm_field(dec, 'n') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+        }
+    } else if mode == MODE_SP {
+        data = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        off = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+    } else if !is_store {
+        data = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        base = match reg_field(dec, 's') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        if mode == MODE_IDX || mode == MODE_IDXS || mode == MODE_PI || mode == MODE_PRER {
+            index = match reg_field(dec, 't') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+        } else {
+            off = match imm_field(dec, 'n') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+        }
+    } else {
+        if mode == MODE_IDX || mode == MODE_IDXS || mode == MODE_PI || mode == MODE_PRER {
+            base = match reg_field(dec, 'r') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+            index = match reg_field(dec, 's') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+            data = match reg_field(dec, 't') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+        } else {
+            base = match reg_field(dec, 'r') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+            data = match reg_field(dec, 's') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+            off = match imm_field(dec, 'n') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id.clone() } }
+            }
+        }
+    }
+
+    let base_val: u32 = if mode == MODE_SP { st.sp } else { st.get_r(base) }
+    let addr: u32 = base_val
+    let new_base: u32 = base_val
+    let has_update: bool = false
+    if mode == MODE_OFF || mode == MODE_SP {
+        addr = base_val.wrapping_add(off)
+    } else if mode == MODE_IDX {
+        addr = base_val.wrapping_add(st.get_r(index))
+    } else if mode == MODE_IDXS {
+        let shift: u32 = if size == 8u32 {
+            3u32
+        } else if size == 4u32 {
+            2u32
+        } else if size == 2u32 {
+            1u32
+        } else {
+            0u32
+        }
+        let ix: u32 = st.get_r(index)
+        addr = base_val.wrapping_add(ix << shift)
+    } else if mode == MODE_PI {
+        addr = base_val
+        new_base = base_val.wrapping_add(st.get_r(index))
+        has_update = true
+    } else if mode == MODE_PRER {
+        addr = base_val.wrapping_add(st.get_r(index))
+        new_base = addr
+        has_update = true
+    } else if mode == MODE_PIN {
+        addr = base_val
+        new_base = base_val.wrapping_add(off)
+        has_update = true
+    } else if mode == MODE_PRE {
+        addr = base_val.wrapping_add(off)
+        new_base = addr
+        has_update = true
+    }
+
+    if !is_store {
+        if size == 8u32 {
+            let low: u32 = st.load32(mut bus, addr)
+            let high: u32 = st.load32(mut bus, addr.wrapping_add(4u32))
+            if has_update {
+                st.write_r(base, new_base)
+            }
+            st.write_r(cpu.pair_lo_index(data), low)
+            st.write_r(cpu.pair_hi_index(data), high)
+        } else if size == 4u32 {
+            let v: u32 = st.load32(mut bus, addr)
+            if has_update {
+                st.write_r(base, new_base)
+            }
+            st.write_r(data, v)
+        } else if size == 2u32 {
+            let raw: u32 = st.load16(mut bus, addr).to_u32()
+            let v: u32 = if signed && (raw & 0x8000u32) != 0u32 {
+                raw | 0xFFFF0000u32
+            } else {
+                raw
+            }
+            if has_update {
+                st.write_r(base, new_base)
+            }
+            st.write_r(data, v)
+        } else {
+            let raw: u32 = st.load8(mut bus, addr).to_u32()
+            let v: u32 = if signed && (raw & 0x80u32) != 0u32 {
+                raw | 0xFFFFFF00u32
+            } else {
+                raw
+            }
+            if has_update {
+                st.write_r(base, new_base)
+            }
+            st.write_r(data, v)
+        }
+    } else {
+        if size == 8u32 {
+            let lo_idx: u64 = cpu.pair_lo_index(data)
+            let hi_idx: u64 = cpu.pair_hi_index(data)
+            let lo_val: u32 = st.get_r(lo_idx)
+            st.store32(mut bus, addr, lo_val)
+            if has_update {
+                st.write_r(base, new_base)
+            }
+            let hi_val: u32 = st.get_r(hi_idx)
+            st.store32(mut bus, addr.wrapping_add(4u32), hi_val)
+        } else {
+            let raw: u32 = st.get_r(data)
+            let value: u32 = if hi_half { raw >> 16u32 } else { raw }
+            if size == 4u32 {
+                st.store32(mut bus, addr, value)
+            } else if size == 2u32 {
+                st.store16(mut bus, addr, (value & 0xFFFFu32).to_u16())
+            } else {
+                st.store8(mut bus, addr, (value & 0xFFu32).to_u8())
+            }
+            if has_update {
+                st.write_r(base, new_base)
+            }
+        }
+    }
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// npc-relative loads and st.w.modimm.
+
+@overflow(wrap)
+priv fn exec_npc<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded, id: str) -> cpu.Outcome {
+    let data: u64 = match reg_field(dec, 'r') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: id.clone() } }
+    }
+    let base: u32 = if id == "ld.w.npc" {
+        // 6-byte form: pc + 4 rounded up to a word boundary.
+        st.pc.wrapping_add(7u32) & 0xFFFFFFFCu32
+    } else {
+        // 4-byte form: pc + 4 rounded down to a word boundary.
+        st.pc.wrapping_add(4u32) & 0xFFFFFFFCu32
+    }
+    let off: u32 = if id == "ld.w.npc" {
+        match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+    } else {
+        let s: u64 = match reg_field(dec, 's') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        st.get_r(s)
+    }
+    let addr: u32 = base.wrapping_add(off)
+    let value: u32 = st.load32(mut bus, addr)
+    st.write_r(data, value)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn exec_st_modimm<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
+    let r: u64 = match reg_field(dec, 'r') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: "st.w.modimm" } }
+    }
+    let n: u32 = match imm_field(dec, 'n') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: "st.w.modimm" } }
+    }
+    let m: u32 = match imm_field(dec, 'm') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: "st.w.modimm" } }
+    }
+    let addr: u32 = st.get_r(r).wrapping_add(n)
+    st.store32(mut bus, addr, m)
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// Read-modify-write forms.
+
+@overflow(wrap)
+priv fn rmw_shift(kind: u8, x: u32, c_raw: u32) -> u32 {
+    let c: u32 = if (c_raw & 0xFFu32) > 32u32 { 32u32 } else { c_raw & 0xFFu32 }
+    if kind == 0u8 {
+        if c >= 32u32 { 0u32 } else { x << c }
+    } else if kind == 2u8 {
+        if c >= 32u32 { 0u32 } else { x >> c }
+    } else if kind == 3u8 {
+        if c == 0u32 {
+            x
+        } else if c >= 32u32 {
+            if (x & 0x80000000u32) != 0u32 { 0xFFFFFFFFu32 } else { 0u32 }
+        } else {
+            let shifted: u32 = x >> c
+            if (x & 0x80000000u32) != 0u32 {
+                shifted | (0xFFFFFFFFu32 << (32u32 - c))
+            } else {
+                shifted
+            }
+        }
+    } else {
+        // shl3: signed saturating left shift.
+        if x == 0u32 {
+            return 0u32
+        }
+        let neg: bool = (x & 0x80000000u32) != 0u32
+        if c >= 32u32 {
+            return if neg { 0x80000000u32 } else { 0x7FFFFFFFu32 }
+        }
+        let sx: i64 = if neg {
+            x.to_i64() - 0x100000000i64
+        } else {
+            x.to_i64()
+        }
+        let v: i64 = sx * (1i64 << c.to_i64())
+        if v > 0x7FFFFFFFi64 {
+            0x7FFFFFFFu32
+        } else if v < -0x80000000i64 {
+            0x80000000u32
+        } else if v < 0i64 {
+            (0x100000000i64 + v).to_u32()
+        } else {
+            v.to_u32()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn exec_rmw<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded, id: str) -> cpu.Outcome {
+    let r: u64 = match reg_field(dec, 'r') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: id.clone() } }
+    }
+    let n: u32 = match imm_field(dec, 'n') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: id.clone() } }
+    }
+    let uses_imm: bool = id.ends_with(".i") || id.ends_with(".s12")
+        || id.ends_with(".modimm") || id.ends_with(".nmodimm")
+    let b_val: u32 = if uses_imm {
+        match imm_field(dec, 'm') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+    } else {
+        let s: u64 = match reg_field(dec, 's') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        let sv: u32 = st.get_r(s)
+        if id == "rmw.and.invr" {
+            sv ^ 0xFFFFFFFFu32
+        } else if id == "rmw.or.bitr" || id == "rmw.xor.bitr" || id == "rmw.and.bitr" {
+            1u32 << (sv & 31u32)
+        } else if id == "rmw.and.invbitr" {
+            (1u32 << (sv & 31u32)) ^ 0xFFFFFFFFu32
+        } else {
+            sv
+        }
+    }
+    let addr: u32 = st.get_r(r).wrapping_add(n)
+    let old: u32 = st.load32(mut bus, addr)
+    let newv: u32 = if id.starts_with("rmw.or.") {
+        old | b_val
+    } else if id.starts_with("rmw.xor.") {
+        old ^ b_val
+    } else if id.starts_with("rmw.and.") {
+        old & b_val
+    } else if id.starts_with("rmw.add.") {
+        old.wrapping_add(b_val)
+    } else if id.starts_with("rmw.sub.") {
+        old.wrapping_sub(b_val)
+    } else if id.starts_with("rmw.lsl.") {
+        rmw_shift(0u8, old, b_val)
+    } else if id.starts_with("rmw.shl3.") {
+        rmw_shift(1u8, old, b_val)
+    } else if id.starts_with("rmw.lsr.") {
+        rmw_shift(2u8, old, b_val)
+    } else if id.starts_with("rmw.asr.") {
+        rmw_shift(3u8, old, b_val)
+    } else {
+        return cpu.Outcome.Gap { form: id.clone() }
+    }
+    st.store32(mut bus, addr, newv)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn exec_testset<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
+    let x: u64 = match reg_field(dec, 'x') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: "testset.b" } }
+    }
+    let addr: u32 = st.get_r(x)
+    let old: u8 = st.load8(mut bus, addr)
+    st.store8(mut bus, addr, 0xFFu8)
+    st.set_flags_value(old & 0x0Fu8)
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// Stack push/pop forms (indices in SR number order).
+
+@overflow(wrap)
+priv fn exec_push<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded, id: str) -> cpu.Outcome {
+    let vals: [u32; 17] = [0u32; 17]
+    let n: u64 = 0u64
+    let clear_psr: bool = false
+    let pushed_reti: bool = false
+
+    if id == "push.rl" || id == "push.rets_rl" {
+        let l: u32 = match imm_field(dec, 'l') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        let k: u32 = l & 15u32
+        let lo: u32 = if k < 4u32 { k } else { 4u32 }
+        let hi: u32 = if k < 4u32 { 3u32 } else { k }
+        let r: u32 = lo
+        while r <= hi {
+            vals[n] = st.get_r(r.to_u64())
+            n = n + 1u64
+            r = r + 1u32
+        }
+        if id == "push.rets_rl" {
+            vals[n] = st.get_sr(cpu.SR_RETS)
+            n = n + 1u64
+        }
+    } else if id == "push.rets" {
+        vals[0] = st.get_sr(cpu.SR_RETS)
+        n = 1u64
+    } else if id == "push.rmask" || id == "push.rmask.c"
+        || id == "push.rets_rmask" || id == "push.rets_rmask.c" {
+        let mask: u32 = match mask_field(dec) {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        let i: u64 = 0u64
+        while i < 16u64 {
+            if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+                vals[n] = st.get_r(i)
+                n = n + 1u64
+            }
+            i = i + 1u64
+        }
+        if id == "push.rets_rmask" || id == "push.rets_rmask.c" {
+            vals[n] = st.get_sr(cpu.SR_RETS)
+            n = n + 1u64
+        }
+    } else if id == "push.srl" || id == "push.srmask" || id == "push.srmask.c" {
+        let mask: u32 = match mask_field(dec) {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        let i: u64 = 0u64
+        while i < 16u64 {
+            if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+                vals[n] = sr_push_value(st, i)
+                n = n + 1u64
+            }
+            i = i + 1u64
+        }
+        if ((mask >> cpu.SR_PSR.to_u32()) & 1u32) != 0u32 {
+            clear_psr = true
+        }
+        if ((mask >> cpu.SR_RETI.to_u32()) & 1u32) != 0u32 {
+            pushed_reti = true
+        }
+    } else {
+        return cpu.Outcome.Gap { form: id.clone() }
+    }
+
+    let drop: u32 = (n * 4u64).to_u32()
+    let new_sp: u32 = st.sp.wrapping_sub(drop)
+    st.sp = new_sp
+    let k: u64 = 0u64
+    while k < n {
+        st.store32(mut bus, new_sp.wrapping_add((4u64 * k).to_u32()), vals[k])
+        k = k + 1u64
+    }
+    if clear_psr {
+        st.clear_flags()
+    }
+    if pushed_reti {
+        st.set_nest_ok(true)
+    }
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn pop_regs_mask<B: cpu.Bus>(
+    mut st: cpu.Cpu,
+    mut bus: B,
+    mask: u32,
+    tail: u8,
+) -> cpu.Outcome {
+    let cur: u32 = st.sp
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+            let v: u32 = st.load32(mut bus, cur)
+            cur = cur.wrapping_add(4u32)
+            st.write_r(i, v)
+        }
+        i = i + 1u64
+    }
+    if tail == 1u8 {
+        let v: u32 = st.load32(mut bus, cur)
+        cur = cur.wrapping_add(4u32)
+        st.set_sr(cpu.SR_RETS, v)
+        st.sp = cur
+        cpu.Outcome.Continue
+    } else if tail == 2u8 {
+        let target: u32 = st.load32(mut bus, cur)
+        cur = cur.wrapping_add(4u32)
+        st.sp = cur
+        cpu.Outcome.Branch { target: target }
+    } else {
+        st.sp = cur
+        cpu.Outcome.Continue
+    }
+}
+
+@overflow(wrap)
+priv fn pop_special<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, mask: u32) -> cpu.Outcome {
+    let cur: u32 = st.sp
+    let sp_loaded: bool = false
+    let pc_loaded: bool = false
+    let pc_target: u32 = 0u32
+    let popped_reti: bool = false
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+            let v: u32 = st.load32(mut bus, cur)
+            cur = cur.wrapping_add(4u32)
+            if i == cpu.SR_PC {
+                pc_loaded = true
+                pc_target = v
+            } else if i == cpu.SR_SP {
+                st.sp = v
+                sp_loaded = true
+            } else {
+                if i == cpu.SR_RETI {
+                    popped_reti = true
+                }
+                st.set_sr(i, v)
+            }
+        }
+        i = i + 1u64
+    }
+    if !sp_loaded {
+        st.sp = cur
+    }
+    if popped_reti {
+        st.set_nest_ok(false)
+    }
+    if pc_loaded {
+        cpu.Outcome.Branch { target: pc_target }
+    } else {
+        cpu.Outcome.Continue
+    }
+}
+
+@overflow(wrap)
+priv fn exec_pop<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded, id: str) -> cpu.Outcome {
+    if id == "pop.pc" {
+        return pop_regs_mask(mut st, mut bus, 0u32, 2u8)
+    }
+    if id == "pop.rl" || id == "pop.pc_rl" || id == "pop.rets_rl" {
+        let l: u32 = match imm_field(dec, 'l') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        let mask: u32 = rlist_mask(l)
+        let tail: u8 = if id == "pop.pc_rl" {
+            2u8
+        } else if id == "pop.rets_rl" {
+            1u8
+        } else {
+            0u8
+        }
+        return pop_regs_mask(mut st, mut bus, mask, tail)
+    }
+    if id == "pop.rmask" || id == "pop.rets_rmask" || id == "pop.pc_rmask" {
+        let mask: u32 = match mask_field(dec) {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        let tail: u8 = if id == "pop.pc_rmask" {
+            2u8
+        } else if id == "pop.rets_rmask" {
+            1u8
+        } else {
+            0u8
+        }
+        return pop_regs_mask(mut st, mut bus, mask, tail)
+    }
+    if id == "pop.srl" || id == "pop.srmask" {
+        let mask: u32 = match mask_field(dec) {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id.clone() } }
+        }
+        return pop_special(mut st, mut bus, mask)
+    }
+    cpu.Outcome.Gap { form: id.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// Register-list loads and stores (ldm/stm).
+
+@overflow(wrap)
+priv fn exec_ldm_stm<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded, id: str) -> cpu.Outcome {
+    let mask: u32 = match mask_field(dec) {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: id.clone() } }
+    }
+    let base_idx: u64 = match reg_field(dec, 'r') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: id.clone() } }
+    }
+    let base_val: u32 = st.get_r(base_idx)
+    let count: u32 = popcount16(mask)
+    let pre: bool = id.contains(".pre")
+    let update: bool = id.ends_with("2")
+    let bytes: u32 = (4u64 * count.to_u64()).to_u32()
+    let start: u32 = if pre { base_val.wrapping_sub(bytes) } else { base_val }
+    let is_store: bool = id.starts_with("stm.")
+    let k: u32 = 0u32
+    let i: u64 = 0u64
+    if is_store {
+        while i < 16u64 {
+            if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+                let at: u32 = start.wrapping_add((4u64 * k.to_u64()).to_u32())
+                st.store32(mut bus, at, st.get_r(i))
+                k = k + 1u32
+            }
+            i = i + 1u64
+        }
+        if update {
+            let new_base: u32 = if pre {
+                base_val.wrapping_sub(bytes)
+            } else {
+                base_val.wrapping_add(bytes)
+            }
+            st.write_r(base_idx, new_base)
+        }
+    } else {
+        while i < 16u64 {
+            if ((mask >> i.to_u32()) & 1u32) != 0u32 {
+                let at: u32 = start.wrapping_add((4u64 * k.to_u64()).to_u32())
+                let v: u32 = st.load32(mut bus, at)
+                st.write_r(i, v)
+                k = k + 1u32
+            }
+            i = i + 1u64
+        }
+        if update && ((mask >> base_idx.to_u32()) & 1u32) == 0u32 {
+            let new_base: u32 = if pre {
+                base_val.wrapping_sub(bytes)
+            } else {
+                base_val.wrapping_add(bytes)
+            }
+            st.write_r(base_idx, new_base)
+        }
+    }
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// Group entry point.
+
+/// Memory and stack group entry. Unimplemented forms return Gap before
+/// touching state.
 @overflow(wrap)
 pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
     let id: str = isa.form_id(dec.base)
-    if id == "ld.w" || id == "ld.hu" || id == "ld.bu" || id == "st.w" || id == "st.h" || id == "st.b" {
-        let d: u64 = match reg_field(dec, 'd') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let b: u64 = match reg_field(dec, 'b') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let off: u32 = match imm_field(dec, 'n') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let addr: u32 = st.get_r(b).wrapping_add(off)
-        if id == "ld.w" {
-            let value: u32 = st.load32( mut bus, addr)
-            st.write_r(d, value)
-        } else if id == "ld.hu" {
-            let value: u32 = st.load16( mut bus, addr).to_u32()
-            st.write_r(d, value)
-        } else if id == "ld.bu" {
-            let value: u32 = st.load8( mut bus, addr).to_u32()
-            st.write_r(d, value)
-        } else if id == "st.w" {
-            let value: u32 = st.get_r(d)
-            st.store32( mut bus, addr, value)
-        } else if id == "st.h" {
-            let value: u16 = (st.get_r(d) & 0xFFFFu32).to_u16()
-            st.store16( mut bus, addr, value)
-        } else {
-            let value: u8 = (st.get_r(d) & 0xFFu32).to_u8()
-            st.store8( mut bus, addr, value)
-        }
-        cpu.Outcome.Continue
-    } else {
-        cpu.Outcome.Gap { form: id }
+    if id == "testset.b" {
+        return exec_testset(mut st, mut bus, dec)
     }
+    if id == "ld.w.npc" || id == "ld.w.npc.r" {
+        return exec_npc(mut st, mut bus, dec, id)
+    }
+    if id == "st.w.modimm" {
+        return exec_st_modimm(mut st, mut bus, dec)
+    }
+    if id.starts_with("rmw.") {
+        return exec_rmw(mut st, mut bus, dec, id)
+    }
+    if id.starts_with("ldm.") || id.starts_with("stm.") {
+        return exec_ldm_stm(mut st, mut bus, dec, id)
+    }
+    if id.starts_with("push.") {
+        return exec_push(mut st, mut bus, dec, id)
+    }
+    if id.starts_with("pop.") {
+        return exec_pop(mut st, mut bus, dec, id)
+    }
+    if id.starts_with("ld.") || id.starts_with("st.") {
+        return exec_ldst(mut st, mut bus, dec, id)
+    }
+    cpu.Outcome.Gap { form: id.clone() }
 }

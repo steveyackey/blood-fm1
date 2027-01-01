@@ -1,0 +1,536 @@
+namespace emulator
+
+// Step-2 run/state-hash tests. Hand-assembled encodings from the isa table examples:
+//   add.rrr r1 = r1 + r1      0x1c19 -> 19 1c
+//   bnez r0, -4               0x5ef0 -> f0 5e (taken because boot r0 is nonzero)
+//   ld.w r0 = [r0+0]          0x6000 -> 00 60
+//   ld.w r1 = [r0+0]          0x6001 -> 01 60
+//   mul.rrr r0 = r0 * r0      0xe1f0, 00 00 -> f0 e1 00 00 (group multiply, still a Gap)
+//   unknown                    04 00
+
+priv const RT_ENTRY: u32 = 0x01C30000u32
+
+fn rt_expect_usage(args: [str], needle: str) {
+    match parse_run_args(args) {
+        RunParse.Usage { message } => {
+            assert message.contains(needle)
+        }
+        RunParse.Help => {
+            assert false
+        }
+        RunParse.Run { .. } => {
+            assert false
+        }
+    }
+}
+
+@overflow(wrap)
+fn rt_le32(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+fn rt_le64(bytes: [u8], off: u64) -> u64 {
+    rt_le32(bytes, off).to_u64() | (rt_le32(bytes, off + 4u64).to_u64() << 32u64)
+}
+
+fn rt_same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+fn rt_loop_bus(entry: u32) -> cpu.RamBus {
+    let bus = cpu.RamBus.new()
+    bus.put_bytes(entry, b"\x19\x1c\xf0\x5e")
+    bus
+}
+
+test "parse run arguments and bad usage" {
+    match parse_run_args(["--help"]) {
+        RunParse.Help => {}
+        RunParse.Usage { .. } => { assert false }
+        RunParse.Run { .. } => { assert false }
+    }
+    match parse_run_args(["app.fwsc", "--json", "--steps", "42"]) {
+        RunParse.Run { options } => {
+            assert options.file == "app.fwsc"
+            assert options.json
+            assert options.steps == 42u64
+            assert options.profile == "compat-240"
+            assert !options.raw
+            assert !options.quiet
+            assert !options.has_entry
+        }
+        RunParse.Help => { assert false }
+        RunParse.Usage { .. } => { assert false }
+    }
+    match parse_run_args(["prog.bin", "--raw", "--ms", "2", "--json"]) {
+        RunParse.Run { options } => {
+            assert options.raw
+            assert options.json
+            assert options.steps == 480000u64
+            assert options.entry == 0x02000000u32
+            assert options.has_entry == false
+        }
+        RunParse.Help => { assert false }
+        RunParse.Usage { .. } => { assert false }
+    }
+    match parse_run_args(["prog.bin", "--raw", "--ms", "2", "--steps", "7", "--entry=0x01c30000", "--quiet"]) {
+        RunParse.Run { options } => {
+            assert options.steps == 7u64
+            assert options.entry == 0x01C30000u32
+            assert options.has_entry
+            assert options.quiet
+        }
+        RunParse.Help => { assert false }
+        RunParse.Usage { .. } => { assert false }
+    }
+    match parse_run_args(["app.fwsc", "--profile", "compat-240", "--until", "fault"]) {
+        RunParse.Run { options } => {
+            assert options.profile == "compat-240"
+        }
+        RunParse.Help => { assert false }
+        RunParse.Usage { .. } => { assert false }
+    }
+
+    rt_expect_usage([], "missing <FILE>")
+    rt_expect_usage(["a.fwsc", "b.fwsc"], "only one FILE")
+    rt_expect_usage(["a.fwsc", "--bogus"], "unknown option")
+    rt_expect_usage(["a.fwsc", "--steps"], "needs a non-negative integer")
+    rt_expect_usage(["a.fwsc", "--steps", "-3"], "invalid --steps")
+    rt_expect_usage(["a.fwsc", "--steps", "12x"], "invalid --steps")
+    rt_expect_usage(["a.fwsc", "--ms", "no"], "invalid --ms")
+    rt_expect_usage(["a.fwsc", "--entry", "zz"], "invalid --entry")
+    rt_expect_usage(["a.fwsc", "--entry", "0x100000000"], "invalid --entry")
+    rt_expect_usage(["a.fwsc", "--profile", "device"], "unsupported profile")
+    rt_expect_usage(["a.fwsc", "--until", "screen_change"], "unsupported --until")
+    rt_expect_usage(["a.fwsc", "--ms", "76861433640457"], "too large")
+}
+
+test "parse hex addresses" {
+    assert (parse_hex_u32("0x02000120") ?? 0u32) == 0x02000120u32
+    assert (parse_hex_u32("02000120") ?? 0u32) == 0x02000120u32
+    assert (parse_hex_u32("0X1C30000") ?? 0u32) == 0x01C30000u32
+    assert parse_hex_u32("").is_none()
+    assert parse_hex_u32("0x").is_none()
+    assert parse_hex_u32("0x123456789").is_none()
+    assert parse_hex_u32("0x12g4").is_none()
+}
+
+test "raw loader places bytes in ram and xip" {
+    let ram_entry: u32 = 0x01C30400u32
+    let p_ram: LoadedProgram = program_from_raw(b"\x11\x22\x33", ram_entry)?
+    assert p_ram.entry == ram_entry
+    assert p_ram.flash.len() == 0u64
+    assert p_ram.bus.peek8(ram_entry) == 0x11u8
+    assert p_ram.bus.peek8(ram_entry + 1u32) == 0x22u8
+    assert p_ram.bus.peek8(ram_entry + 2u32) == 0x33u8
+
+    let xip_entry: u32 = 0x02000010u32
+    let p_xip: LoadedProgram = program_from_raw(b"\xaa\xbb", xip_entry)?
+    assert p_xip.entry == xip_entry
+    assert p_xip.bus.xip.len() == 0x12u64
+    assert p_xip.bus.xip[0x10] == 0xaau8
+    assert p_xip.bus.xip[0x11] == 0xbbu8
+
+    match try { program_from_raw(b"\x00", 0x00000000u32)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("outside") }
+    }
+    match try { program_from_raw(b"\x00\x01", 0x01C7FFFFu32)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("does not fit") }
+    }
+    match try { program_from_raw(b"\x00\x01", 0x02100000u32)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("outside") }
+    }
+}
+
+test "canonical state bytes layout and determinism" {
+    let entry: u32 = 0x02000120u32
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    core.insn_count = 5u64
+    let bus = cpu.RamBus.with_ram_size(0x40u64)
+    bus.ram[3] = 0xAAu8
+    bus.xip.push(0x11u8)
+    bus.xip.push(0x22u8)
+    let flash = Vec.new<u8>()
+    flash.push(0x33u8)
+    flash.push(0x44u8)
+    let halt_pc: u32 = 0x11223344u32
+    let b1: Vec<u8> = state_bytes(core, bus, flash.view_of(), 1u8, 2u8, halt_pc)
+    let b2: Vec<u8> = state_bytes(core, bus, flash.view_of(), 1u8, 2u8, halt_pc)
+    assert rt_same_bytes(b1.view_of(), b2.view_of())
+
+    // Header: FM1SNAP\0, version u8=1, profile u8, ram_base u32, xip_base u32,
+    // cycle u64, halt_code u8, halt_pc u32; then ram_len u32 + ram, xip_len...
+    assert b1[0] == 70u8 && b1[1] == 77u8 && b1[2] == 49u8 && b1[3] == 83u8
+    assert b1[4] == 78u8 && b1[5] == 65u8 && b1[6] == 80u8 && b1[7] == 0u8
+    assert b1[8] == 1u8
+    assert b1[9] == 1u8
+    assert rt_le32(b1.view_of(), 10u64) == cpu.RAM_BASE
+    assert rt_le32(b1.view_of(), 14u64) == cpu.XIP_BASE
+    assert rt_le64(b1.view_of(), 18u64) == 5u64
+    assert b1[26] == 2u8
+    assert rt_le32(b1.view_of(), 27u64) == halt_pc
+    assert rt_le32(b1.view_of(), 31u64) == 0x40u32
+    assert b1[35] == 0u8
+    assert b1[35 + 3u64] == 0xAAu8
+    let xip_len_off: u64 = 35u64 + 0x40u64
+    assert rt_le32(b1.view_of(), xip_len_off) == 2u32
+    assert b1[xip_len_off + 4u64] == 0x11u8
+    assert b1[xip_len_off + 5u64] == 0x22u8
+    let flash_len_off: u64 = xip_len_off + 4u64 + 2u64
+    assert rt_le32(b1.view_of(), flash_len_off) == 2u32
+    assert b1[flash_len_off + 4u64] == 0x33u8
+    assert b1[flash_len_off + 5u64] == 0x44u8
+    let core_bytes: Vec<u8> = cpu.state_bytes(core)
+    let core_off: u64 = flash_len_off + 4u64 + 2u64
+    assert b1.len() == core_off + core_bytes.len() + 1u64
+    let k: u64 = 0u64
+    while k < core_bytes.len() {
+        assert b1[core_off + k] == core_bytes[k]
+        k = k + 1u64
+    }
+    assert b1[b1.len() - 1u64] == 0u8
+}
+
+test "state hash is deterministic and sensitive" {
+    let entry: u32 = 0x02000120u32
+    let bus = cpu.RamBus.with_ram_size(0x100u64)
+    let flash = Vec.new<u8>()
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    let h0: str = state_hash(core, bus, flash.view_of(), 0u8, 0u8, entry)
+    let h1: str = state_hash(core, bus, flash.view_of(), 0u8, 0u8, entry)
+    assert h0 == h1
+    assert h0.len() == 64u64
+    assert std.enc.is_lower_hex(h0)
+
+    let c_reg = cpu.Cpu.boot_recorded(0u8, entry)
+    c_reg.set_r(3u64, 0x12345678u32)
+    assert state_hash(c_reg, bus, flash.view_of(), 0u8, 0u8, entry) != h0
+
+    let c_flag = cpu.Cpu.boot_recorded(0u8, entry)
+    c_flag.flags = 1u8
+    assert state_hash(c_flag, bus, flash.view_of(), 0u8, 0u8, entry) != h0
+
+    let c_cycle = cpu.Cpu.boot_recorded(0u8, entry)
+    c_cycle.insn_count = 1u64
+    assert state_hash(c_cycle, bus, flash.view_of(), 0u8, 0u8, entry) != h0
+
+    let bus_ram = cpu.RamBus.with_ram_size(0x100u64)
+    bus_ram.ram[0] = 1u8
+    assert state_hash(core, bus_ram, flash.view_of(), 0u8, 0u8, entry) != h0
+
+    let bus_xip = cpu.RamBus.with_ram_size(0x100u64)
+    bus_xip.xip.push(1u8)
+    assert state_hash(core, bus_xip, flash.view_of(), 0u8, 0u8, entry) != h0
+
+    let flash2 = Vec.new<u8>()
+    flash2.push(1u8)
+    assert state_hash(core, bus, flash2.view_of(), 0u8, 0u8, entry) != h0
+
+    assert state_hash(core, bus, flash.view_of(), 0u8, 1u8, entry) != h0
+    assert state_hash(core, bus, flash.view_of(), 0u8, 0u8, entry + 2u32) != h0
+    assert state_hash(core, bus, flash.view_of(), 1u8, 0u8, entry) != h0
+}
+
+test "run reaches guest limit deterministically and chunked" {
+    let entry: u32 = RT_ENTRY
+    let bus = rt_loop_bus(entry)
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash = Vec.new<u8>()
+    let result = run_loaded(mut core, mut bus, flash.view_of(), 5u64, PROFILE_COMPAT_240)
+    assert result.stopped == "limit_guest"
+    assert exit_code_for_stopped(result.stopped) == 0u8
+    assert result.core == 0u64
+    assert result.steps == 5u64
+    assert result.cycle == 5u64
+    assert result.ms > 0.0
+    assert result.profile == "compat-240"
+    assert result.state_hash.len() == 64u64
+    assert std.enc.is_lower_hex(result.state_hash)
+    assert result.gap == false
+    assert result.errors.len() == 0u64
+    assert result.exceptions.len() == 0u64
+    assert result.unknown_accesses.count == 0u64
+    assert result.pc == hex32(entry + 2u32)
+    assert result.summary.contains("guest limit of 5")
+    assert result.summary.contains(hex32(entry + 2u32))
+    assert result.summary.contains("bnez")
+    assert result.next.len() >= 1u64
+    assert core.insn_count == 5u64
+    assert core.pc == entry + 2u32
+    assert core.get_r(1u64) != entry
+    assert result.state_hash == state_hash(core, bus, flash.view_of(), 0u8, 0u8, core.pc)
+
+    // Same program again gives the same deterministic hash.
+    let bus2 = rt_loop_bus(entry)
+    let core2 = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash2 = Vec.new<u8>()
+    let result2 = run_loaded(mut core2, mut bus2, flash2.view_of(), 5u64, PROFILE_COMPAT_240)
+    assert result2.state_hash == result.state_hash
+    assert result2.stopped == result.stopped
+    assert result2.cycle == result.cycle
+    assert result2.summary == result.summary
+
+    // 10 steps in one call equals 5 + 5 in two calls (cache is derived state).
+    let bus3 = rt_loop_bus(entry)
+    let core3 = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash3 = Vec.new<u8>()
+    let chunk1 = run_loaded(mut core3, mut bus3, flash3.view_of(), 5u64, PROFILE_COMPAT_240)
+    assert chunk1.stopped == "limit_guest"
+    let chunk2 = run_loaded(mut core3, mut bus3, flash3.view_of(), 10u64, PROFILE_COMPAT_240)
+    assert chunk2.steps == 10u64
+    let bus4 = rt_loop_bus(entry)
+    let core4 = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash4 = Vec.new<u8>()
+    let whole = run_loaded(mut core4, mut bus4, flash4.view_of(), 10u64, PROFILE_COMPAT_240)
+    assert whole.steps == 10u64
+    assert chunk2.state_hash == whole.state_hash
+}
+
+test "run stops on unknown instruction with exit 1" {
+    let entry: u32 = RT_ENTRY
+    let bus = cpu.RamBus.new()
+    bus.put_bytes(entry, b"\x04\x00")
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash = Vec.new<u8>()
+    let result = run_loaded(mut core, mut bus, flash.view_of(), 10u64, PROFILE_COMPAT_240)
+    assert result.stopped == "unknown_instruction"
+    assert exit_code_for_stopped(result.stopped) == 1u8
+    assert result.steps == 0u64 && result.cycle == 0u64
+    assert result.gap == false
+    assert result.errors.len() == 1u64
+    assert result.errors[0].kind == "unknown_instruction"
+    assert result.errors[0].pc == hex32(entry)
+    assert result.errors[0].raw == "0x0000000000000004"
+    assert result.errors[0].message.contains("no instruction matches")
+    assert result.summary.contains("Unknown instruction")
+    assert result.summary.contains(hex32(entry))
+    assert core.pc == entry
+    assert core.insn_count == 0u64
+}
+
+test "run stops on unimplemented form as gap with exit 3" {
+    let entry: u32 = RT_ENTRY
+    let bus = cpu.RamBus.new()
+    // mul.mem2.hh.i.u resets the chip on hardware and has no model (planned Gap).
+    bus.put_bytes(entry, b"\x70\xec\x00\x00")
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash = Vec.new<u8>()
+    let result = run_loaded(mut core, mut bus, flash.view_of(), 10u64, PROFILE_COMPAT_240)
+    assert result.stopped == "unimplemented"
+    assert exit_code_for_stopped(result.stopped) == 3u8
+    assert result.gap
+    assert result.steps == 0u64
+    assert result.errors.len() == 1u64
+    assert result.errors[0].kind == "unimplemented"
+    assert result.errors[0].form == "mul.mem2.hh.i.u"
+    assert result.errors[0].pc == hex32(entry)
+    assert result.errors[0].message.contains("not implemented")
+    assert result.summary.contains("mul.mem2.hh.i.u")
+    assert result.summary.contains(hex32(entry))
+    assert core.pc == entry
+}
+
+test "run stops on fault with exit 1" {
+    let entry: u32 = RT_ENTRY
+    let bus = cpu.RamBus.new()
+    // all.unknown4to7.ppp.v (group dsp) reports Outcome.Fault { kind: EXC_ILLEGAL }.
+    bus.put_bytes(entry, b"\x38\xe5\x04\x00")
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash = Vec.new<u8>()
+    let result = run_loaded(mut core, mut bus, flash.view_of(), 10u64, PROFILE_COMPAT_240)
+    assert result.stopped == "fault"
+    assert exit_code_for_stopped(result.stopped) == 1u8
+    assert result.steps == 0u64 && result.cycle == 0u64
+    assert result.gap == false
+    assert result.errors.len() == 1u64
+    assert result.errors[0].kind == "fault"
+    assert result.errors[0].pc == hex32(entry)
+    assert result.summary.contains("Fault kind")
+    assert result.summary.contains(hex32(entry))
+    assert result.state_hash == state_hash(core, bus, flash.view_of(), 0u8, HALT_FAULT, core.pc)
+    assert result.state_hash != state_hash(core, bus, flash.view_of(), 0u8, HALT_RUNNING, core.pc)
+}
+
+test "run reports misaligned exception and pending queue" {
+    let entry: u32 = RT_ENTRY
+    let target: u32 = cpu.RAM_BASE + 0x3000u32
+    let code = Vec.new<u8>()
+    code.push(0x00u8)
+    code.push(0x60u8)
+    let nops: u64 = 0u64
+    while nops < 10u64 {
+        code.push(0x00u8)
+        code.push(0x00u8)
+        nops = nops + 1u64
+    }
+    let bus = cpu.RamBus.new()
+    bus.put_bytes(entry, code.view_of())
+    bus.put32(target, 0x11223344u32)
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    core.set_r(0u64, target + 1u32)
+    let flash = Vec.new<u8>()
+    let result = run_loaded(mut core, mut bus, flash.view_of(), 10u64, PROFILE_COMPAT_240)
+    assert result.stopped == "limit_guest"
+    assert result.cycle == 10u64
+    assert result.exceptions.len() == 1u64
+    let ex = result.exceptions[0]
+    assert ex.kind == cpu.EXC_MISALIGNED_32
+    assert ex.cause == 1u32
+    assert ex.name == "misaligned-32"
+    assert ex.reason.contains("misaligned 32-bit access")
+    assert ex.reason.contains(hex32(target + 1u32))
+    assert ex.culprit_pc == hex32(entry)
+    assert ex.reported_pc == hex32(entry + 16u32)
+    assert ex.addr == hex32(target + 1u32)
+    assert core.get_r(0u64) == 0x11223344u32
+    assert core.pending_exceptions() == 0u64
+    assert (core.emu_msg & 1u32) != 0u32
+    assert bus.raised.len() == 1u64
+    assert bus.raised[0].cause == 1u32
+    assert bus.raised[0].culprit_pc == entry
+
+    // Before the delay elapses, the exception is pending and not yet reported.
+    let bus_p = cpu.RamBus.new()
+    bus_p.put_bytes(entry, code.view_of())
+    bus_p.put32(target, 0x11223344u32)
+    let core_p = cpu.Cpu.boot_recorded(0u8, entry)
+    core_p.set_r(0u64, target + 1u32)
+    let flash_p = Vec.new<u8>()
+    let pending = run_loaded(mut core_p, mut bus_p, flash_p.view_of(), 1u64, PROFILE_COMPAT_240)
+    assert pending.stopped == "limit_guest"
+    assert pending.exceptions.len() == 1u64
+    assert pending.exceptions[0].name == "misaligned-32"
+    assert pending.exceptions[0].reported_pc == ""
+    assert pending.exceptions[0].reason.contains("pending")
+    assert core_p.pending_exceptions() == 1u64
+    assert pending.state_hash == state_hash(core_p, bus_p, flash_p.view_of(), 0u8, 0u8, core_p.pc)
+    assert pending.state_hash != result.state_hash
+}
+
+test "exception names and reasons format for synthetic kinds" {
+    let m16 = cpu.PendingException {
+        due_insn: 9u32,
+        kind: cpu.EXC_MISALIGNED_16,
+        addr: 0x01C00001u32,
+        value: 0u32,
+        pc: 0x02000120u32,
+    }
+    let i16 = exception_info(m16, 0x02000134u32)
+    assert i16.name == "misaligned-16"
+    assert i16.cause == 1u32
+    assert i16.addr == "0x01c00001"
+    assert i16.culprit_pc == "0x02000120"
+    assert i16.reported_pc == "0x02000134"
+    assert i16.reason.contains("misaligned 16-bit access")
+    assert i16.reason.contains("0x01c00001")
+
+    let ill = cpu.PendingException {
+        due_insn: 4u32,
+        kind: cpu.EXC_ILLEGAL,
+        addr: 0u32,
+        value: 0u32,
+        pc: 0x02000124u32,
+    }
+    let iill = exception_info(ill, 0x02000126u32)
+    assert iill.name == "illegal-instruction"
+    assert iill.cause == 2u32
+    assert iill.addr == ""
+    assert iill.reason.contains("illegal instruction")
+    assert iill.reason.contains("0x02000124")
+
+    let dz = cpu.PendingException {
+        due_insn: 8u32,
+        kind: cpu.EXC_DIV_ZERO,
+        addr: 0u32,
+        value: 0u32,
+        pc: 0x02000130u32,
+    }
+    let idz = exception_info(dz, 0x02000144u32)
+    assert idz.name == "divide-by-zero"
+    assert idz.cause == 4u32
+    assert idz.reason.contains("divide by zero")
+
+    let fpu = cpu.PendingException {
+        due_insn: 3u32,
+        kind: cpu.EXC_FPU,
+        addr: 0u32,
+        value: 0u32,
+        pc: 0x02000140u32,
+    }
+    let ifpu = exception_info(fpu, 0x02000146u32)
+    assert ifpu.name == "fpu-trap"
+    assert ifpu.reason.contains("FPU trap")
+}
+
+test "unknown accesses are reported without stopping" {
+    let entry: u32 = RT_ENTRY
+    let bus = cpu.RamBus.new()
+    bus.put_bytes(entry, b"\x01\x60")
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    core.set_r(0u64, 0x10000000u32)
+    let flash = Vec.new<u8>()
+    let result = run_loaded(mut core, mut bus, flash.view_of(), 3u64, PROFILE_COMPAT_240)
+    assert result.stopped == "limit_guest"
+    assert result.steps == 3u64
+    assert result.errors.len() == 0u64
+    assert result.unknown_accesses.count == 1u64
+    assert result.unknown_accesses.first.starts_with("read 0x10000000")
+    assert result.unknown_accesses.first.contains("0x01c30000")
+    assert core.get_r(1u64) == 0u32
+    assert bus.unknown.len() == 1u64
+    assert bus.unknown[0].width == 4u8
+}
+
+test "run result JSON and human output" {
+    let entry: u32 = RT_ENTRY
+    let bus = rt_loop_bus(entry)
+    let core = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash = Vec.new<u8>()
+    let result = run_loaded(mut core, mut bus, flash.view_of(), 3u64, PROFILE_COMPAT_240)
+    let text = std.json.encode<RunResult>(result)
+    assert text.starts_with("{")
+    assert text.ends_with("}")
+    assert !text.contains("\n")
+    assert text.contains("\"stopped\":\"limit_guest\"")
+    assert text.contains("\"summary\":")
+    assert text.contains("\"core\":0")
+    assert text.contains("\"pc\":\"0x01c30002\"")
+    assert text.contains("\"cycle\":3")
+    assert text.contains("\"ms\":")
+    assert text.contains("\"state_hash\":\"${result.state_hash}\"")
+    assert text.contains("\"profile\":\"compat-240\"")
+    assert text.contains("\"steps\":3")
+    assert text.contains("\"gap\":false")
+    assert text.contains("\"speed\":{\"wall_ns\":")
+    assert text.contains("\"steps_per_s\":")
+    assert text.contains("\"realtime_ratio\":")
+    assert text.contains("\"unknown_accesses\":{\"count\":0}")
+    assert text.contains("\"exceptions\":[]")
+    assert text.contains("\"errors\":[]")
+    assert text.contains("\"next\":[")
+
+    let human = human_text(result)
+    assert human.starts_with("stopped: limit_guest")
+    assert human.contains("summary:")
+    assert human.contains("state_hash: ${result.state_hash}")
+    assert human.contains("exceptions: 0")
+    assert human.contains("unknown_accesses: 0")
+    assert human.contains("next:")
+}

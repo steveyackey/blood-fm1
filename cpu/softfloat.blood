@@ -1,6 +1,535 @@
-// Bit-exact pi32v2 float helpers (stub for the FPU semantic agent).
-// Use integer arithmetic only; never host f32. See cpu-spec §3 FPU rules.
+// Bit-exact pi32v2 binary32/binary16 integer softfloat helpers.
+// Integer arithmetic only (u32/u64/i64); never host f32/f64. Semantics follow
+// isa/tools/hwtest/semantics/s.py and cpu-spec §3 (nearest-even arithmetic,
+// canonical NaN 0x7F800001 for arithmetic, NaN class/sign preservation for
+// binary16 conversions, rounding modes even/trunc/ceil/floor).
 
 namespace cpu.softfloat
 
-pub const SOFTFLOAT_STUB: bool = true
+pub const CANON_NAN: u32 = 0x7F800001u32
+pub const POS_INF: u32 = 0x7F800000u32
+
+pub fn is_nan(bits: u32) -> bool {
+    (bits & 0x7FFFFFFFu32) > 0x7F800000u32
+}
+
+pub fn is_inf(bits: u32) -> bool {
+    (bits & 0x7FFFFFFFu32) == 0x7F800000u32
+}
+
+pub fn is_zero(bits: u32) -> bool {
+    (bits & 0x7FFFFFFFu32) == 0u32
+}
+
+@derive(Copy)
+priv struct Unpacked {
+    pub sign: u32
+    pub exp: i64
+    pub mant: u64
+}
+
+priv fn unpack_f32(bits: u32) -> Unpacked {
+    let sign: u32 = (bits >> 31u32) & 1u32
+    let ef: u32 = (bits >> 23u32) & 0xFFu32
+    let frac: u64 = (bits & 0x7FFFFFu32).to_u64()
+    let mant: u64 = if ef == 0u32 { frac } else { frac | 0x800000u64 }
+    let exp: i64 = if ef == 0u32 { -149i64 } else { ef.to_i64() - 150i64 }
+    Unpacked { sign: sign, exp: exp, mant: mant }
+}
+
+priv fn bit_len64(x: u64) -> u32 {
+    if x == 0u64 {
+        return 0u32
+    }
+    let v: u64 = x
+    let n: u32 = 0u32
+    if v >= (1u64 << 32u64) {
+        n = n + 32u32
+        v = v >> 32u64
+    }
+    if v >= (1u64 << 16u64) {
+        n = n + 16u32
+        v = v >> 16u64
+    }
+    if v >= (1u64 << 8u64) {
+        n = n + 8u32
+        v = v >> 8u64
+    }
+    if v >= 16u64 {
+        n = n + 4u32
+        v = v >> 4u64
+    }
+    if v >= 4u64 {
+        n = n + 2u32
+        v = v >> 2u64
+    }
+    if v >= 2u64 {
+        n = n + 1u32
+    }
+    n + 1u32
+}
+
+priv fn shr_sticky(x: u64, sh: u32) -> (u64, bool) {
+    if sh == 0u32 {
+        return (x, false)
+    }
+    if sh >= 64u32 {
+        return (0u64, x != 0u64)
+    }
+    let q: u64 = x >> sh.to_u64()
+    let mask: u64 = (1u64 << sh.to_u64()) - 1u64
+    (q, (x & mask) != 0u64)
+}
+
+/// Pack a rounded binary float of `fb` fraction bits and `eb` exponent bits.
+/// Exact magnitude = (m + delta) * 2^scale where delta is in (0,1) when
+/// `sticky_in` is true (else 0). `mode`: 0 even, 1 trunc, 2 ceil, 3 floor.
+@overflow(wrap)
+priv fn pack(sign: u32, m_in: u64, sticky_in: bool, scale: i64, fb: u32, eb: u32, mode: u32) -> u32 {
+    let sbit: u32 = sign & 1u32
+    let sbit64: u64 = sbit.to_u64()
+    let signshift: u64 = (eb + fb).to_u64()
+    let m: u64 = m_in
+    if m == 0u64 && !sticky_in {
+        return (sbit64 << signshift).to_u32()
+    }
+    if m == 0u64 {
+        // Unreachable for the callers here; avoid an undefined exponent.
+        return (sbit64 << signshift).to_u32()
+    }
+    let p: u32 = bit_len64(m)
+    let exp: i64 = scale + p.to_i64() - 1i64
+    let bias: i64 = (1u64 << (eb - 1u32).to_u64()).to_i64() - 1i64
+    let emin: i64 = 1i64 - bias
+    let lead: i64 = if exp < emin { emin } else { exp }
+    let qexp: i64 = lead - fb.to_i64()
+    let k: i64 = qexp - scale
+    let q: u64 = 0u64
+    if k <= 0i64 {
+        let lsh: u32 = (-k).to_u32()
+        if lsh < 64u32 {
+            q = m << lsh.to_u64()
+        }
+    } else {
+        let sh: u32 = if k >= 64i64 { 64u32 } else { k.to_u32() }
+        let above: bool = false
+        let tie: bool = false
+        let rem_nz: bool = false
+        if k >= 64i64 {
+            above = false
+            tie = false
+            rem_nz = sticky_in || (m != 0u64)
+        } else {
+            q = m >> sh.to_u64()
+            let mask: u64 = (1u64 << sh.to_u64()) - 1u64
+            let rem: u64 = m & mask
+            let half: u64 = 1u64 << (sh - 1u32).to_u64()
+            if sticky_in {
+                above = rem >= half
+                tie = false
+                rem_nz = true
+            } else {
+                above = rem > half
+                tie = rem == half
+                rem_nz = rem != 0u64
+            }
+        }
+        let inc: bool = false
+        if mode == 0u32 {
+            inc = above || (tie && ((q & 1u64) != 0u64))
+        } else if mode == 1u32 {
+            inc = false
+        } else if mode == 2u32 {
+            if sbit == 0u32 {
+                inc = rem_nz
+            }
+        } else {
+            if sbit == 1u32 {
+                inc = rem_nz
+            }
+        }
+        if inc {
+            q = q + 1u64
+        }
+    }
+    if q == 0u64 {
+        return (sbit64 << signshift).to_u32()
+    }
+    let limit: u64 = 1u64 << (fb + 1u32).to_u64()
+    if q >= limit {
+        q = q >> 1u64
+        exp = exp + 1i64
+    }
+    let fracmask: u64 = (1u64 << fb.to_u64()) - 1u64
+    let maxexp: u64 = (1u32 << eb).to_u64() - 1u64
+    if q >= (1u64 << fb.to_u64()) {
+        let e2: i64 = exp + bias
+        if e2 >= maxexp.to_i64() {
+            return ((sbit64 << signshift) | (maxexp << fb.to_u64())).to_u32()
+        }
+        let expbits: u32 = e2.to_u32()
+        if expbits < 1u32 {
+            expbits = 1u32
+        }
+        return ((sbit64 << signshift) | (expbits.to_u64() << fb.to_u64()) | (q & fracmask)).to_u32()
+    }
+    ((sbit64 << signshift) | (q & fracmask)).to_u32()
+}
+
+@overflow(wrap)
+pub fn add(a: u32, b: u32) -> u32 {
+    if is_nan(a) || is_nan(b) {
+        return CANON_NAN
+    }
+    let ai: bool = is_inf(a)
+    let bi: bool = is_inf(b)
+    if ai || bi {
+        if ai && bi && (((a ^ b) >> 31u32) != 0u32) {
+            return CANON_NAN
+        }
+        if ai {
+            return a
+        }
+        return b
+    }
+    let ua: Unpacked = unpack_f32(a)
+    let ub: Unpacked = unpack_f32(b)
+    let sign_zero: u32 = (a & b) >> 31u32
+    let a_big: bool = ua.exp > ub.exp || (ua.exp == ub.exp && ua.mant >= ub.mant)
+    let big: Unpacked = ua
+    let small: Unpacked = ub
+    if !a_big {
+        big = ub
+        small = ua
+    }
+    let d: i64 = big.exp - small.exp
+    let big_fixed: u64 = big.mant << 32u64
+    let small_fixed: u64 = small.mant << 32u64
+    let b_fixed: u64 = 0u64
+    let sticky: bool = false
+    if d >= 64i64 {
+        b_fixed = 0u64
+        sticky = small_fixed != 0u64
+    } else if d > 0i64 {
+        let sr: (u64, bool) = shr_sticky(small_fixed, d.to_u32())
+        b_fixed = sr.0
+        sticky = sr.1
+    } else {
+        b_fixed = small_fixed
+    }
+    let r: u64 = 0u64
+    let r_sticky: bool = false
+    let r_sign: u32 = big.sign
+    if big.sign == small.sign {
+        r = big_fixed + b_fixed
+        r_sticky = sticky
+        r_sign = big.sign
+    } else {
+        if big.exp == small.exp && big.mant == small.mant {
+            return pack(sign_zero, 0u64, false, 0i64, 23u32, 8u32, 0u32)
+        }
+        r = big_fixed - b_fixed
+        if sticky {
+            r = r - 1u64
+        }
+        r_sticky = sticky
+        r_sign = big.sign
+    }
+    if r == 0u64 && !r_sticky {
+        return pack(sign_zero, 0u64, false, 0i64, 23u32, 8u32, 0u32)
+    }
+    pack(r_sign, r, r_sticky, big.exp - 32i64, 23u32, 8u32, 0u32)
+}
+
+pub fn sub(a: u32, b: u32) -> u32 {
+    add(a, b ^ 0x80000000u32)
+}
+
+@overflow(wrap)
+pub fn mul(a: u32, b: u32) -> u32 {
+    if is_nan(a) || is_nan(b) {
+        return CANON_NAN
+    }
+    let sign: u32 = ((a ^ b) >> 31u32) & 1u32
+    let az: bool = is_zero(a)
+    let bz: bool = is_zero(b)
+    let ai: bool = is_inf(a)
+    let bi: bool = is_inf(b)
+    if (ai && bz) || (bi && az) {
+        return CANON_NAN
+    }
+    if ai || bi {
+        return (sign << 31u32) | POS_INF
+    }
+    if az || bz {
+        return sign << 31u32
+    }
+    let ua: Unpacked = unpack_f32(a)
+    let ub: Unpacked = unpack_f32(b)
+    let m: u64 = ua.mant * ub.mant
+    pack(sign, m, false, ua.exp + ub.exp, 23u32, 8u32, 0u32)
+}
+
+@overflow(wrap)
+pub fn div(a: u32, b: u32) -> u32 {
+    if is_nan(a) || is_nan(b) {
+        return CANON_NAN
+    }
+    let sign: u32 = ((a ^ b) >> 31u32) & 1u32
+    let az: bool = is_zero(a)
+    let bz: bool = is_zero(b)
+    let ai: bool = is_inf(a)
+    let bi: bool = is_inf(b)
+    if (ai && bi) || (az && bz) {
+        return CANON_NAN
+    }
+    let inf: u32 = (sign << 31u32) | POS_INF
+    if ai || bz {
+        return inf
+    }
+    if bi || az {
+        return sign << 31u32
+    }
+    let ua: Unpacked = unpack_f32(a)
+    let ub: Unpacked = unpack_f32(b)
+    let pa: u32 = bit_len64(ua.mant)
+    let pb: u32 = bit_len64(ub.mant)
+    let s: i64 = 32i64 + pb.to_i64() - pa.to_i64()
+    let num: u64 = ua.mant << s.to_u32().to_u64()
+    let q: u64 = num / ub.mant
+    let rem: u64 = num - q * ub.mant
+    pack(sign, q, rem != 0u64, ua.exp - ub.exp - s, 23u32, 8u32, 0u32)
+}
+
+pub fn madd(acc: u32, a: u32, b: u32) -> u32 {
+    add(acc, mul(a, b))
+}
+
+pub fn msub(acc: u32, a: u32, b: u32) -> u32 {
+    sub(acc, mul(a, b))
+}
+
+@overflow(wrap)
+pub fn compare(a: u32, b: u32) -> u8 {
+    if is_nan(a) || is_nan(b) {
+        return 3u8
+    }
+    let ka: i64 = if (a >> 31u32) != 0u32 {
+        -(a & 0x7FFFFFFFu32).to_i64()
+    } else {
+        a.to_i64()
+    }
+    let kb: i64 = if (b >> 31u32) != 0u32 {
+        -(b & 0x7FFFFFFFu32).to_i64()
+    } else {
+        b.to_i64()
+    }
+    if ka < kb {
+        8u8
+    } else if ka > kb {
+        2u8
+    } else {
+        6u8
+    }
+}
+
+pub fn minmax(a: u32, b: u32, maximum: bool) -> u32 {
+    let flags: u8 = compare(a, b)
+    if is_nan(a) {
+        return b
+    }
+    if is_nan(b) {
+        return a
+    }
+    if is_zero(a) && is_zero(b) {
+        if maximum {
+            return a & b
+        }
+        return a | b
+    }
+    let choose_a: bool = if maximum { flags == 2u8 } else { flags == 8u8 }
+    if choose_a {
+        return a
+    }
+    b
+}
+
+pub fn fmin(a: u32, b: u32) -> u32 {
+    minmax(a, b, false)
+}
+
+pub fn fmax(a: u32, b: u32) -> u32 {
+    minmax(a, b, true)
+}
+
+/// Magnitude rounded to an integer according to `mode` (0 even, 1 trunc,
+/// 2 ceil, 3 floor). Returns (magnitude, too_large_for_u64).
+@overflow(wrap)
+priv fn round_to_int_mag(bits: u32, mode: u32) -> (u64, bool) {
+    let sign: u32 = (bits >> 31u32) & 1u32
+    let u: Unpacked = unpack_f32(bits)
+    let m: u64 = u.mant
+    let e: i64 = u.exp
+    if m == 0u64 {
+        return (0u64, false)
+    }
+    if e >= 0i64 {
+        if e >= 40i64 {
+            return (0u64, true)
+        }
+        return (m << e.to_u32().to_u64(), false)
+    }
+    let sh: i64 = -e
+    let q: u64 = 0u64
+    let above: bool = false
+    let tie: bool = false
+    let rem_nz: bool = false
+    if sh >= 64i64 {
+        q = 0u64
+        above = false
+        tie = false
+        rem_nz = m != 0u64
+    } else {
+        let sh32: u32 = sh.to_u32()
+        q = m >> sh32.to_u64()
+        let mask: u64 = (1u64 << sh32.to_u64()) - 1u64
+        let rem: u64 = m & mask
+        let half: u64 = 1u64 << (sh32 - 1u32).to_u64()
+        above = rem > half
+        tie = rem == half
+        rem_nz = rem != 0u64
+    }
+    let inc: bool = false
+    if mode == 0u32 {
+        inc = above || (tie && ((q & 1u64) != 0u64))
+    } else if mode == 1u32 {
+        inc = false
+    } else if mode == 2u32 {
+        if sign == 0u32 {
+            inc = rem_nz
+        }
+    } else {
+        if sign == 1u32 {
+            inc = rem_nz
+        }
+    }
+    if inc {
+        q = q + 1u64
+    }
+    (q, false)
+}
+
+@overflow(wrap)
+pub fn ftoi(bits: u32, mode: u32) -> u32 {
+    let sign: u32 = (bits >> 31u32) & 1u32
+    if is_nan(bits) || is_inf(bits) {
+        if sign != 0u32 {
+            return 0x80000000u32
+        }
+        return 0x7FFFFFFFu32
+    }
+    let res: (u64, bool) = round_to_int_mag(bits, mode)
+    let mag: u64 = res.0
+    if res.1 || mag >= 0x80000000u64 {
+        if sign != 0u32 {
+            return 0x80000000u32
+        }
+        return 0x7FFFFFFFu32
+    }
+    if sign != 0u32 {
+        return 0u32 - mag.to_u32()
+    }
+    mag.to_u32()
+}
+
+@overflow(wrap)
+pub fn ftou(bits: u32, mode: u32) -> u32 {
+    let sign: u32 = (bits >> 31u32) & 1u32
+    if is_nan(bits) || is_inf(bits) {
+        if sign != 0u32 {
+            return 0u32
+        }
+        return 0xFFFFFFFFu32
+    }
+    let res: (u64, bool) = round_to_int_mag(bits, mode)
+    let mag: u64 = res.0
+    if sign != 0u32 {
+        return 0u32
+    }
+    if res.1 || mag > 0xFFFFFFFFu64 {
+        return 0xFFFFFFFFu32
+    }
+    mag.to_u32()
+}
+
+@overflow(wrap)
+pub fn ftof(bits: u32, mode: u32) -> u32 {
+    if is_nan(bits) {
+        return (bits & 0x80000000u32) | 0x7FC00000u32
+    }
+    if is_inf(bits) {
+        return bits
+    }
+    let sign: u32 = (bits >> 31u32) & 1u32
+    let ef: u32 = (bits >> 23u32) & 0xFFu32
+    if ef >= 150u32 {
+        return bits
+    }
+    let res: (u64, bool) = round_to_int_mag(bits, mode)
+    pack(sign, res.0, false, 0i64, 23u32, 8u32, 0u32)
+}
+
+@overflow(wrap)
+pub fn itof(bits: u32) -> u32 {
+    let sign: u32 = (bits >> 31u32) & 1u32
+    let mag: u32 = if sign != 0u32 { 0u32 - bits } else { bits }
+    pack(sign, mag.to_u64(), false, 0i64, 23u32, 8u32, 0u32)
+}
+
+pub fn utof(bits: u32) -> u32 {
+    pack(0u32, bits.to_u64(), false, 0i64, 23u32, 8u32, 0u32)
+}
+
+@overflow(wrap)
+pub fn to_half_low(bits: u32) -> u32 {
+    if is_nan(bits) {
+        let sign: u32 = (bits >> 16u32) & 0x8000u32
+        let payload: u32 = if (bits & 0x400000u32) != 0u32 { 0x7E00u32 } else { 0x7C01u32 }
+        return sign | payload
+    }
+    if is_inf(bits) {
+        let sign: u32 = (bits >> 16u32) & 0x8000u32
+        return sign | 0x7C00u32
+    }
+    let u: Unpacked = unpack_f32(bits)
+    pack(u.sign, u.mant, false, u.exp, 10u32, 5u32, 0u32)
+}
+
+@overflow(wrap)
+pub fn from_half(bits: u32) -> u32 {
+    let h: u32 = bits & 0xFFFFu32
+    let sign: u32 = (h >> 15u32) & 1u32
+    let ef: u32 = (h >> 10u32) & 0x1Fu32
+    let frac: u32 = h & 0x3FFu32
+    if ef == 31u32 {
+        if frac == 0u32 {
+            return (sign << 31u32) | POS_INF
+        }
+        if (h & 0x200u32) != 0u32 {
+            return (sign << 31u32) | 0x7FC00000u32
+        }
+        return (sign << 31u32) | CANON_NAN
+    }
+    if ef == 0u32 {
+        return pack(sign, frac.to_u64(), false, -24i64, 23u32, 8u32, 0u32)
+    }
+    let m: u64 = (frac | 0x400u32).to_u64()
+    pack(sign, m, false, ef.to_i64() - 25i64, 23u32, 8u32, 0u32)
+}
+
+/// Pack an integer fixed-point value `mag * 2^-frac_bits` (positive magnitude
+/// with separate sign bit) to binary32 nearest-even. Used by copex.
+@overflow(wrap)
+pub fn from_fixed(sign: u32, mag: u64, frac_bits: i64) -> u32 {
+    pack(sign & 1u32, mag, false, -frac_bits, 23u32, 8u32, 0u32)
+}

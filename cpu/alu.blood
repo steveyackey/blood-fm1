@@ -1,96 +1,1091 @@
-// ALU/constants/moves/logic/shifts/bitops group.
-// Foundation forms implemented: li.u8, li.s16, add.rrr, sub.rrr, mov.rr.
-// Everything else returns Outcome.Gap before touching state.
+// ALU/bitops/constants/logic/moves/shifts group.
+//
+// Dispatch is by the base form id (`isa.form_base`), so parallel `.p` twins
+// use the plain form's semantics and canonical field names. Semantics and
+// flags follow pi32v2-isa `tools/hwtest/semantics/p.py`, `k2.py`, cpu-spec
+// §3 and the hardware recordings; multiply/divide forms belong to the mul
+// group and return Gap here.
 
 namespace groups.alu
 
-priv fn reg_field(dec: isa.Decoded, name: u8) -> Option<u64> {
+priv fn rg(dec: isa.Decoded, name: u8) -> u64 {
     match isa.field_named(dec, name) {
-        .Some(f) => .Some(f.value.to_u64()),
-        .None => .None,
+        .Some(f) => f.value.to_u64(),
+        .None => 0u64,
     }
 }
 
-priv fn imm_field(dec: isa.Decoded, name: u8) -> Option<u32> {
+/// Decoded value of a non-register field as u32 (low 32 bits of signed
+/// uimm/simm, modimm/bit/invbit value, raw index for enums and sr).
+priv fn rv(dec: isa.Decoded, name: u8) -> u32 {
     match isa.field_named(dec, name) {
-        .Some(f) => .Some(f.value.to_u32()),
-        .None => .None,
+        .Some(f) => f.value.to_u32(),
+        .None => 0u32,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Arithmetic helpers.
+
+priv fn do_add(mut st: cpu.Cpu, dst: u64, a: u32, b: u32) {
+    let r: u32 = a.wrapping_add(b)
+    st.write_r(dst, r)
+    st.apply_add_flags(a, b, r)
+}
+
+priv fn do_sub(mut st: cpu.Cpu, dst: u64, a: u32, b: u32) {
+    let r: u32 = a.wrapping_sub(b)
+    st.write_r(dst, r)
+    st.apply_sub_flags(a, b, r)
+}
+
+priv fn do_addc(mut st: cpu.Cpu, dst: u64, a: u32, b: u32, cin: u32) {
+    let r: u32 = a.wrapping_add(b).wrapping_add(cin)
+    st.write_r(dst, r)
+    st.write_flags(cpu.flags_addc(a, b, cin, r), cpu.FLAGS_MASK)
+}
+
+priv fn do_subc(mut st: cpu.Cpu, dst: u64, a: u32, b: u32, cin: u32) {
+    // a - b - (1 - c) == a + ~b + c
+    let nb: u32 = b ^ 0xFFFFFFFFu32
+    let r: u32 = a.wrapping_add(nb).wrapping_add(cin)
+    st.write_r(dst, r)
+    st.write_flags(cpu.flags_addc(a, nb, cin, r), cpu.FLAGS_MASK)
+}
+
+@overflow(wrap)
+priv fn do_add_brev(mut st: cpu.Cpu, dst: u64, a: u32, b: u32) {
+    let ra: u32 = std.u32.reverse_bits(a)
+    let rb: u32 = std.u32.reverse_bits(b)
+    let rsum: u32 = ra.wrapping_add(rb)
+    let carry: bool = ra.to_u64() + rb.to_u64() > 0xFFFFFFFFu64
+    let v: bool = (((ra ^ rsum) & (rb ^ rsum)) & 0x80000000u32) != 0u32
+    let r: u32 = std.u32.reverse_bits(rsum)
+    st.write_r(dst, r)
+    let f: u8 = cpu.flags_nz(r)
+        | (if carry { cpu.FLAG_C } else { 0u8 })
+        | (if v { cpu.FLAG_V } else { 0u8 })
+    st.write_flags(f, cpu.FLAGS_MASK)
+}
+
+// ---------------------------------------------------------------------------
+// Logic helpers.
+
+priv fn do_nz(mut st: cpu.Cpu, dst: u64, r: u32) {
+    st.write_r(dst, r)
+    st.set_nz(r)
+}
+
+@overflow(wrap)
+priv fn do_xchg(mut st: cpu.Cpu, dst: u64, x: u32, tval: u32) {
+    let raw: u32 = tval & 63u32
+    let c: i32 = raw.to_i32()
+    let cc: i32 = if c >= 32i32 { c - 64i32 } else { c }
+    let cy: bool = st.flag_c()
+    let r: u32 = x
+    if cc > 0i32 {
+        let k: u32 = cc.to_u32()
+        r = x << k
+        cy = ((x >> (32u32 - k)) & 1u32) != 0u32
+    } else if cc < 0i32 {
+        let k: u32 = (0i32 - cc).to_u32()
+        if k >= 32u32 {
+            r = 0u32
+        } else {
+            r = x >> k
+        }
+        cy = ((x >> (k - 1u32)) & 1u32) != 0u32
+    }
+    st.write_r(dst, r)
+    st.set_nzc(r, cy)
+}
+
+// ---------------------------------------------------------------------------
+// 32-bit shifts and rotates.
+
+@overflow(wrap)
+priv fn shift_lsl(x: u32, c: u32, cin: bool) -> (u32, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 32u32 { 32u32 } else { c }
+    if cc == 32u32 {
+        return (0u32, (x & 1u32) != 0u32)
+    }
+    (x << cc, ((x >> (32u32 - cc)) & 1u32) != 0u32)
+}
+
+@overflow(wrap)
+priv fn shift_lsr(x: u32, c: u32, cin: bool) -> (u32, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 32u32 { 32u32 } else { c }
+    let cy: bool = ((x >> (cc - 1u32)) & 1u32) != 0u32
+    if cc == 32u32 {
+        return (0u32, cy)
+    }
+    (x >> cc, cy)
+}
+
+@overflow(wrap)
+priv fn shift_asr(x: u32, c: u32, cin: bool) -> (u32, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 32u32 { 32u32 } else { c }
+    let cy: bool = ((x >> (cc - 1u32)) & 1u32) != 0u32
+    let sx: i32 = x.to_i32()
+    if cc == 32u32 {
+        if sx < 0i32 {
+            return (0xFFFFFFFFu32, cy)
+        }
+        return (0u32, cy)
+    }
+    ((sx >> cc.to_i32()).to_u32(), cy)
+}
+
+@overflow(wrap)
+priv fn shift_shl3(x: u32, c: u32, cin: bool) -> (u32, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 32u32 { 32u32 } else { c }
+    let cy: bool = ((x >> (32u32 - cc)) & 1u32) != 0u32
+    let v: i64 = x.to_i32().to_i64() << cc.to_i64()
+    if v > 0x7FFFFFFFi64 {
+        return (0x7FFFFFFFu32, cy)
+    }
+    if v < -0x80000000i64 {
+        return (0x80000000u32, cy)
+    }
+    (v.to_u32(), cy)
+}
+
+/// kind: 0 lsl, 1 lsr, 2 asr, 3 shl3.
+priv fn shift32_kind(kind: u32, x: u32, c: u32, cin: bool) -> (u32, bool) {
+    if kind == 0u32 {
+        return shift_lsl(x, c, cin)
+    }
+    if kind == 1u32 {
+        return shift_lsr(x, c, cin)
+    }
+    if kind == 2u32 {
+        return shift_asr(x, c, cin)
+    }
+    shift_shl3(x, c, cin)
+}
+
+@overflow(wrap)
+priv fn shift_kind_from(id: str) -> u32 {
+    if id.starts_with("lsl.") {
+        return 0u32
+    }
+    if id.starts_with("lsr.") {
+        return 1u32
+    }
+    if id.starts_with("asr.") {
+        return 2u32
+    }
+    3u32
+}
+
+priv fn do_shift32(mut st: cpu.Cpu, kind: u32, dst: u64, x: u32, c: u32) {
+    let cin: bool = st.flag_c()
+    let res: (u32, bool) = shift32_kind(kind, x, c, cin)
+    st.write_r(dst, res.0)
+    st.set_nzc(res.0, res.1)
+}
+
+@overflow(wrap)
+priv fn ror32(x: u32, c: u32) -> u32 {
+    let k: u32 = c & 31u32
+    if k == 0u32 {
+        return x
+    }
+    (x >> k) | (x << (32u32 - k))
+}
+
+/// Rotate the 33-bit value (carry, x) right by c (0..32).
+@overflow(wrap)
+priv fn cycc32(x: u32, c: u32, cin: bool) -> (u32, bool) {
+    let cc: u32 = if c > 32u32 { 32u32 } else { c }
+    let v: u64 = (if cin { 0x100000000u64 } else { 0u64 }) | x.to_u64()
+    let k: u32 = (33u32 - cc) % 33u32
+    let rotated: u64 = ((v << k.to_u64()) | (v >> (33u32 - k).to_u64())) & 0x1FFFFFFFFu64
+    ((rotated & 0xFFFFFFFFu64).to_u32(), ((rotated >> 32u64) & 1u64) != 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// 64-bit pair shifts and rotates.
+
+@overflow(wrap)
+priv fn shift64_lsl(x: u64, c: u32, cin: bool) -> (u64, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 64u32 { 64u32 } else { c }
+    if cc == 64u32 {
+        return (0u64, (x & 1u64) != 0u64)
+    }
+    let k: u64 = cc.to_u64()
+    let cy: bool = ((x >> (64u64 - k)) & 1u64) != 0u64
+    (x << k, cy)
+}
+
+@overflow(wrap)
+priv fn shift64_lsr(x: u64, c: u32, cin: bool) -> (u64, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 64u32 { 64u32 } else { c }
+    let k: u64 = cc.to_u64()
+    let cy: bool = ((x >> (k - 1u64)) & 1u64) != 0u64
+    if cc == 64u32 {
+        return (0u64, cy)
+    }
+    (x >> k, cy)
+}
+
+@overflow(wrap)
+priv fn shift64_asr(x: u64, c: u32, cin: bool) -> (u64, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 64u32 { 64u32 } else { c }
+    let k: u64 = cc.to_u64()
+    let cy: bool = ((x >> (k - 1u64)) & 1u64) != 0u64
+    let sx: i64 = x.to_i64()
+    if cc == 64u32 {
+        if sx < 0i64 {
+            return (0xFFFFFFFFFFFFFFFFu64, cy)
+        }
+        return (0u64, cy)
+    }
+    ((sx >> k.to_i64()).to_u64(), cy)
+}
+
+@overflow(wrap)
+priv fn shift64_shl3(x: u64, c: u32, cin: bool) -> (u64, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 64u32 { 64u32 } else { c }
+    let k: u64 = cc.to_u64()
+    let cy: bool = ((x >> (64u64 - k)) & 1u64) != 0u64
+    let sx: i64 = x.to_i64()
+    if sx == 0i64 {
+        return (0u64, cy)
+    }
+    if cc == 64u32 {
+        if sx < 0i64 {
+            return (0x8000000000000000u64, cy)
+        }
+        return (0x7FFFFFFFFFFFFFFFu64, cy)
+    }
+    let sh: i64 = k.to_i64()
+    if sx > 0i64 {
+        let maxv: i64 = 0x7FFFFFFFFFFFFFFFi64
+        if sx > (maxv >> sh) {
+            return (0x7FFFFFFFFFFFFFFFu64, cy)
+        }
+        return (sx.to_u64() << k, cy)
+    }
+    // negative: allowed while sx >= -(2^(63-cc))
+    let pow: i64 = 1i64 << (63u32 - cc).to_i64()
+    if sx < (0i64 - pow) {
+        return (0x8000000000000000u64, cy)
+    }
+    (sx.to_u64() << k, cy)
+}
+
+@overflow(wrap)
+priv fn rot64_ror(x: u64, c: u32, cin: bool) -> (u64, bool) {
+    let k: u32 = c % 64u32
+    if k == 0u32 {
+        return (x, cin)
+    }
+    let kk: u64 = k.to_u64()
+    ((x >> kk) | (x << (64u64 - kk)), cin)
+}
+
+@overflow(wrap)
+priv fn rot64_rorc(x: u64, c: u32, cin: bool) -> (u64, bool) {
+    if c == 0u32 {
+        return (x, cin)
+    }
+    let cc: u32 = if c > 64u32 { 64u32 } else { c }
+    if cc == 64u32 {
+        let res: u64 = (if cin { 1u64 } else { 0u64 }) | ((x << 1u64) & 0xFFFFFFFFFFFFFFFEu64)
+        return (res, ((x >> 63u64) & 1u64) != 0u64)
+    }
+    let k: u64 = cc.to_u64()
+    let cy: bool = ((x >> (k - 1u64)) & 1u64) != 0u64
+    let hi: u64 = if cin { 1u64 << (64u64 - k) } else { 0u64 }
+    let wrapbits: u64 = if cc == 1u32 {
+        0u64
+    } else {
+        let mask: u64 = (1u64 << (k - 1u64)) - 1u64
+        (x & mask) << (65u64 - k)
+    }
+    ((x >> k) | hi | wrapbits, cy)
+}
+
+/// kind: 0 lsl, 1 lsr, 2 asr, 3 shl3, 4 ror, 5 rorc (cycc).
+priv fn shift64_kind(kind: u32, x: u64, c: u32, cin: bool) -> (u64, bool) {
+    if kind == 0u32 {
+        return shift64_lsl(x, c, cin)
+    }
+    if kind == 1u32 {
+        return shift64_lsr(x, c, cin)
+    }
+    if kind == 2u32 {
+        return shift64_asr(x, c, cin)
+    }
+    if kind == 3u32 {
+        return shift64_shl3(x, c, cin)
+    }
+    if kind == 4u32 {
+        return rot64_ror(x, c, cin)
+    }
+    rot64_rorc(x, c, cin)
+}
+
+priv fn do_pair_shift(mut st: cpu.Cpu, kind: u32, pair: u64, c: u32) {
+    let x: u64 = st.get_pair64(pair)
+    let cin: bool = st.flag_c()
+    let res: (u64, bool) = shift64_kind(kind, x, c, cin)
+    st.write_pair64(pair, res.0)
+    let f: u8 = if res.1 { cpu.FLAG_C } else { 0u8 }
+    st.write_flags(f, cpu.FLAG_C)
+}
+
+// ---------------------------------------------------------------------------
+// Pair right shift with rounding/saturation (`shiftr`).
+
+priv fn sat_i32(q: i64) -> u32 {
+    if q > 0x7FFFFFFFi64 {
+        return 0x7FFFFFFFu32
+    }
+    if q < -0x80000000i64 {
+        return 0x80000000u32
+    }
+    q.to_u32()
+}
+
+@overflow(wrap)
+priv fn shiftr_pair(x: u64, count: u32, arith: bool, mode: u32) -> (u32, bool) {
+    let c: u32 = if count > 64u32 { 64u32 } else { count }
+    let cy: bool = if c == 0u32 {
+        false
+    } else {
+        ((x >> (c - 1u32).to_u64()) & 1u64) != 0u64
+    }
+    if arith {
+        let sx: i64 = x.to_i64()
+        if c == 0u32 {
+            return (sat_i32(sx), cy)
+        }
+        if c == 64u32 {
+            let minv: i64 = -9223372036854775808i64
+            let q: i64 = if sx == minv && mode == 2u32 { -1i64 } else { 0i64 }
+            return (sat_i32(q), cy)
+        }
+        let sh: i64 = c.to_i64()
+        let q0: i64 = sx >> sh
+        let rem: u64 = (sx - (q0 << sh)).to_u64()
+        let half: u64 = 1u64 << (c - 1u32).to_u64()
+        let q: i64 = q0
+        if rem > half {
+            q = q + 1i64
+        } else if rem == half {
+            if mode == 0u32 {
+                q = q + 1i64
+            } else if mode == 1u32 {
+                q = q + (q & 1i64)
+            } else if mode == 2u32 {
+                if sx >= 0i64 {
+                    q = q + 1i64
+                }
+            } else {
+                if sx < 0i64 {
+                    q = q + 1i64
+                }
+            }
+        }
+        return (sat_i32(q), cy)
+    }
+    let q0: u64 = if c == 64u32 { 0u64 } else { x >> c.to_u64() }
+    let rem: u64 = if c == 64u32 { x } else { x - (q0 << c.to_u64()) }
+    let half: u64 = if c == 0u32 { 0u64 } else { 1u64 << (c - 1u32).to_u64() }
+    let q: u64 = q0
+    if c > 0u32 {
+        if rem > half {
+            q = q + 1u64
+        } else if rem == half {
+            if mode == 0u32 {
+                q = q + 1u64
+            } else if mode == 1u32 {
+                q = q + (q & 1u64)
+            } else if mode == 2u32 {
+                q = q + 1u64
+            }
+        }
+    }
+    let r: u32 = if q > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { q.to_u32() }
+    (r, cy)
+}
+
+// ---------------------------------------------------------------------------
+// Bit-field helpers and lane shifts.
+
+@overflow(wrap)
+priv fn field_width(p: u32, l: u32) -> u32 {
+    if p >= 32u32 {
+        return 0u32
+    }
+    let avail: u32 = 32u32 - p
+    if l < avail {
+        return l
+    }
+    avail
+}
+
+@overflow(wrap)
+priv fn do_uextra(src: u32, p: u32, l: u32) -> u32 {
+    let w: u32 = field_width(p, l)
+    if w == 0u32 {
+        return 0u32
+    }
+    let mask: u32 = if w >= 32u32 { 0xFFFFFFFFu32 } else { (1u32 << w) - 1u32 }
+    (src >> p) & mask
+}
+
+@overflow(wrap)
+priv fn do_sextra(src: u32, p: u32, l: u32) -> u32 {
+    if l == 0u32 {
+        return 0u32
+    }
+    let mask: u32 = if l >= 32u32 { 0xFFFFFFFFu32 } else { (1u32 << l) - 1u32 }
+    let raw: u32 = if p >= 32u32 { 0u32 } else { (src >> p) & mask }
+    let signbit: u32 = 1u32 << (l - 1u32)
+    if (raw & signbit) != 0u32 {
+        return raw | (0xFFFFFFFFu32 ^ mask)
+    }
+    raw
+}
+
+@overflow(wrap)
+priv fn do_insert(old: u32, src: u32, p: u32, l: u32) -> u32 {
+    let w: u32 = field_width(p, l)
+    if w == 0u32 {
+        return old
+    }
+    let field: u32 = if w >= 32u32 { 0xFFFFFFFFu32 } else { (1u32 << w) - 1u32 }
+    let mask: u32 = field << p
+    (old & (0xFFFFFFFFu32 ^ mask)) | ((src << p) & mask)
+}
+
+priv fn sext16(h: u32) -> i32 {
+    let v: u32 = h & 0xFFFFu32
+    if (v & 0x8000u32) != 0u32 {
+        return (v | 0xFFFF0000u32).to_i32()
+    }
+    v.to_i32()
+}
+
+@overflow(wrap)
+priv fn asr_vh_half(x: u32, n: u32) -> u32 {
+    if n == 0u32 {
+        return x
+    }
+    let h0: i32 = sext16(x & 0xFFFFu32)
+    let h1: i32 = sext16((x >> 16u32) & 0xFFFFu32)
+    let bias: i32 = 1i32 << (n - 1u32).to_i32()
+    let r0: u32 = ((h0 + bias) >> n.to_i32()).to_u32() & 0xFFFFu32
+    let r1: u32 = ((h1 + bias) >> n.to_i32()).to_u32() & 0xFFFFu32
+    r0 | (r1 << 16u32)
+}
+
+@overflow(wrap)
+priv fn lsr_vb(x: u32, n: u32) -> u32 {
+    let b0: u32 = ((x & 0xFFu32) >> n) << 0u32
+    let b1: u32 = (((x >> 8u32) & 0xFFu32) >> n) << 8u32
+    let b2: u32 = (((x >> 16u32) & 0xFFu32) >> n) << 16u32
+    let b3: u32 = (((x >> 24u32) & 0xFFu32) >> n) << 24u32
+    b0 | b1 | b2 | b3
+}
+
+// ---------------------------------------------------------------------------
+// Group dispatch.
 
 @overflow(wrap)
 pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
     let id: str = isa.form_id(dec.base)
-    if id == "li.u8" || id == "li.s16" {
-        let r: u64 = match reg_field(dec, 'r') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let n: u32 = match imm_field(dec, 'n') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
+
+    // ---- constants and constant moves ----
+    if id == "li.u8" || id == "li.neg5" || id == "li.modimm" || id == "li.s16" || id == "li.u32" {
+        let r: u64 = rg(dec, 'r')
+        let n: u32 = rv(dec, 'n')
         st.write_r(r, n)
         return cpu.Outcome.Continue
     }
+    if id == "li.sr_u32" {
+        let s: u64 = rg(dec, 's')
+        let n: u32 = rv(dec, 'n')
+        st.set_sr(s, n)
+        return cpu.Outcome.Continue
+    }
+    if id == "li.zero_hi" {
+        let r: u64 = rg(dec, 'r')
+        st.write_r(r, 0u32)
+        return cpu.Outcome.Continue
+    }
+    if id == "li.zero_pair" {
+        let p: u64 = rg(dec, 'p')
+        st.write_pair64(p, 0u64)
+        return cpu.Outcome.Continue
+    }
     if id == "li.half" {
-        let r: u64 = match reg_field(dec, 'r') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let n: u32 = match imm_field(dec, 'n') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let m: u32 = match imm_field(dec, 'm') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        if (n & 1u32) == 0u32 {
+        let r: u64 = rg(dec, 'r')
+        let n: u32 = rv(dec, 'n')
+        let m: u32 = rv(dec, 'm')
+        if n == 0u32 {
             st.write_r_low_half(r, m & 0xFFFFu32)
         } else {
             st.write_r_high_half(r, m & 0xFFFFu32)
         }
         return cpu.Outcome.Continue
     }
-    if id == "mov.rr" {
-        let x: u64 = match reg_field(dec, 'x') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let y: u64 = match reg_field(dec, 'y') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let value: u32 = st.get_r(y)
-        st.write_r(x, value)
+    if id == "li.byte" {
+        let r: u64 = rg(dec, 'r')
+        let n: u32 = rv(dec, 'n')
+        let m: u32 = rv(dec, 'm')
+        st.write_r_byte(r, 8u32 * n, m)
         return cpu.Outcome.Continue
     }
-    if id == "add.rrr" || id == "sub.rrr" {
-        let d: u64 = match reg_field(dec, 'd') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let a_idx: u64 = match reg_field(dec, 'a') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let b_idx: u64 = match reg_field(dec, 'b') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let a: u32 = st.get_r(a_idx)
-        let b: u32 = st.get_r(b_idx)
-        if id == "add.rrr" {
-            let result: u32 = a.wrapping_add(b)
-            st.write_r(d, result)
-            st.apply_add_flags(a, b, result)
+    if id == "mov.half" {
+        let r: u64 = rg(dec, 'r')
+        let n: u32 = rv(dec, 'n')
+        let s: u64 = rg(dec, 's')
+        let m: u32 = rv(dec, 'm')
+        let sv: u32 = st.get_r(s)
+        let src: u32 = if m == 0u32 { sv & 0xFFFFu32 } else { (sv >> 16u32) & 0xFFFFu32 }
+        if n == 0u32 {
+            st.write_r_low_half(r, src)
         } else {
-            let result: u32 = a.wrapping_sub(b)
-            st.write_r(d, result)
-            st.apply_sub_flags(a, b, result)
+            st.write_r_high_half(r, src)
         }
         return cpu.Outcome.Continue
     }
+
+    // ---- moves ----
+    if id == "mov.rr" {
+        let x: u64 = rg(dec, 'x')
+        let y: u64 = rg(dec, 'y')
+        let v: u32 = st.get_r(y)
+        st.write_r(x, v)
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.sp_usp" || id == "mov.sp_uspn" {
+        st.sp = st.usp
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.sp_ssp" || id == "mov.sp_sspn" {
+        st.sp = st.ssp
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.usp_sp" || id == "mov.uspn_sp" {
+        st.usp = st.sp
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.ssp_sp" || id == "mov.sspn_sp" {
+        st.ssp = st.sp
+        return cpu.Outcome.Continue
+    }
+    if id == "cc.set" {
+        let v: u32 = rv(dec, 'v')
+        let f: u8 = if v != 0u32 { cpu.FLAG_C } else { 0u8 }
+        st.write_flags(f, cpu.FLAG_C)
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.r_sr" {
+        let r: u64 = rg(dec, 'r')
+        let s: u64 = rg(dec, 's')
+        let v: u32 = st.get_sr(s)
+        st.write_r(r, v)
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.sr_r" {
+        let s: u64 = rg(dec, 's')
+        let r: u64 = rg(dec, 'r')
+        let v: u32 = st.get_r(r)
+        st.set_sr(s, v)
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.pair" {
+        let d: u64 = rg(dec, 'd')
+        let s: u64 = rg(dec, 's')
+        let v: u64 = st.get_pair64(s)
+        st.write_pair64(d, v)
+        return cpu.Outcome.Continue
+    }
+    if id == "or.bit" {
+        let r: u64 = rg(dec, 'r')
+        let b: u32 = rv(dec, 'b')
+        let res: u32 = st.get_r(r) | b
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- arithmetic (add/sub/ext/addc/subc/brev/sp forms) ----
+    if id == "add.rrr" {
+        let d: u64 = rg(dec, 'd')
+        let a: u32 = st.get_r(rg(dec, 'a'))
+        let b: u32 = st.get_r(rg(dec, 'b'))
+        do_add(mut st, d, a, b)
+        return cpu.Outcome.Continue
+    }
+    if id == "sub.rrr" {
+        let d: u64 = rg(dec, 'd')
+        let a: u32 = st.get_r(rg(dec, 'a'))
+        let b: u32 = st.get_r(rg(dec, 'b'))
+        do_sub(mut st, d, a, b)
+        return cpu.Outcome.Continue
+    }
+    if id == "add.rr" {
+        let d: u64 = rg(dec, 'd')
+        let s: u64 = rg(dec, 's')
+        let a: u32 = st.get_r(d)
+        let b: u32 = st.get_r(s)
+        do_add(mut st, d, a, b)
+        return cpu.Outcome.Continue
+    }
+    if id == "add.rrr.l" {
+        let r: u64 = rg(dec, 'r')
+        let a: u32 = st.get_r(rg(dec, 's'))
+        let b: u32 = st.get_r(rg(dec, 't'))
+        do_add(mut st, r, a, b)
+        return cpu.Outcome.Continue
+    }
+    if id == "sub.rrr.l" {
+        let r: u64 = rg(dec, 'r')
+        let a: u32 = st.get_r(rg(dec, 's'))
+        let b: u32 = st.get_r(rg(dec, 't'))
+        do_sub(mut st, r, a, b)
+        return cpu.Outcome.Continue
+    }
+    if id == "add.rri" {
+        let d: u64 = rg(dec, 'd')
+        let s: u64 = rg(dec, 's')
+        do_add(mut st, d, st.get_r(s), rv(dec, 'n'))
+        return cpu.Outcome.Continue
+    }
+    if id == "add.ri.neg7" || id == "add.ri.u5" || id == "add.ri.u5_hi" || id == "add.ri.u6_hi" {
+        let r: u64 = rg(dec, 'r')
+        do_add(mut st, r, st.get_r(r), rv(dec, 'n'))
+        return cpu.Outcome.Continue
+    }
+    if id == "add.r_sp_i" || id == "add.r_sp_i.l" {
+        let r: u64 = rg(dec, 'r')
+        let n: u32 = rv(dec, 'n')
+        let v: u32 = st.sp.wrapping_add(n)
+        st.write_r(r, v)
+        return cpu.Outcome.Continue
+    }
+    if id == "add.sp_i" || id == "add.sp_i.l" {
+        let n: u32 = rv(dec, 'n')
+        st.sp = st.sp.wrapping_add(n)
+        return cpu.Outcome.Continue
+    }
+    if id == "rsub.modimm.rri" {
+        let r: u64 = rg(dec, 'r')
+        let n: u32 = rv(dec, 'n')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        do_sub(mut st, r, n, s)
+        return cpu.Outcome.Continue
+    }
+    if id == "add.modimm.rri" {
+        let r: u64 = rg(dec, 'r')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        do_add(mut st, r, s, rv(dec, 'n'))
+        return cpu.Outcome.Continue
+    }
+    if id == "sub.modimm.rri" {
+        let r: u64 = rg(dec, 'r')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        do_sub(mut st, r, s, rv(dec, 'n'))
+        return cpu.Outcome.Continue
+    }
+    if id == "add.s14.rri" {
+        let r: u64 = rg(dec, 'r')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        do_add(mut st, r, s, rv(dec, 'n'))
+        return cpu.Outcome.Continue
+    }
+    if id == "addc.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let a: u32 = st.get_r(rg(dec, 's'))
+        let b: u32 = st.get_r(rg(dec, 't'))
+        let cin: u32 = if st.flag_c() { 1u32 } else { 0u32 }
+        do_addc(mut st, r, a, b, cin)
+        return cpu.Outcome.Continue
+    }
+    if id == "subc.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let a: u32 = st.get_r(rg(dec, 's'))
+        let b: u32 = st.get_r(rg(dec, 't'))
+        let cin: u32 = if st.flag_c() { 1u32 } else { 0u32 }
+        do_subc(mut st, r, a, b, cin)
+        return cpu.Outcome.Continue
+    }
+    if id == "add.brev.rr" {
+        let r: u64 = rg(dec, 'r')
+        let a: u32 = st.get_r(r)
+        let b: u32 = st.get_r(rg(dec, 's'))
+        do_add_brev(mut st, r, a, b)
+        return cpu.Outcome.Continue
+    }
+    if id == "ext.b0.u" || id == "ext.b0.s" || id == "ext.l.u" || id == "ext.l.s" {
+        let d: u64 = rg(dec, 'd')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        let res: u32 = if id == "ext.b0.u" {
+            s & 0xFFu32
+        } else if id == "ext.b0.s" {
+            (s & 0xFFu32) ^ 0x80u32
+        } else if id == "ext.l.u" {
+            s & 0xFFFFu32
+        } else {
+            (s & 0xFFFFu32) ^ 0x8000u32
+        }
+        let widened: u32 = if id == "ext.b0.s" {
+            res.wrapping_sub(0x80u32)
+        } else if id == "ext.l.s" {
+            res.wrapping_sub(0x8000u32)
+        } else {
+            res
+        }
+        do_nz(mut st, d, widened)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- logic ----
+    if id == "and.rr" || id == "or.rr" || id == "xor.rr" {
+        let d: u64 = rg(dec, 'd')
+        let s: u64 = rg(dec, 's')
+        let a: u32 = st.get_r(d)
+        let b: u32 = st.get_r(s)
+        let res: u32 = if id == "and.rr" {
+            a & b
+        } else if id == "or.rr" {
+            a | b
+        } else {
+            a ^ b
+        }
+        do_nz(mut st, d, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "not.rr" {
+        let d: u64 = rg(dec, 'd')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        do_nz(mut st, d, 0xFFFFFFFFu32 ^ s)
+        return cpu.Outcome.Continue
+    }
+    if id == "xor.bit" {
+        let r: u64 = rg(dec, 'r')
+        let b: u32 = rv(dec, 'b')
+        do_nz(mut st, r, st.get_r(r) ^ b)
+        return cpu.Outcome.Continue
+    }
+    if id == "and.invbit" {
+        let r: u64 = rg(dec, 'r')
+        let b: u32 = rv(dec, 'b')
+        do_nz(mut st, r, st.get_r(r) & b)
+        return cpu.Outcome.Continue
+    }
+    if id == "or.modimm.rri" || id == "xor.modimm.rri" || id == "and.modimm.rri" || id == "and.nmodimm.rri" {
+        let r: u64 = rg(dec, 'r')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        let n: u32 = rv(dec, 'n')
+        let res: u32 = if id == "or.modimm.rri" {
+            s | n
+        } else if id == "xor.modimm.rri" {
+            s ^ n
+        } else {
+            s & n
+        }
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "or.rrr" || id == "xor.rrr" || id == "and.rrr" || id == "bic.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let a: u32 = st.get_r(rg(dec, 's'))
+        let b: u32 = st.get_r(rg(dec, 't'))
+        let res: u32 = if id == "or.rrr" {
+            a | b
+        } else if id == "xor.rrr" {
+            a ^ b
+        } else if id == "and.rrr" {
+            a & b
+        } else {
+            a & (0xFFFFFFFFu32 ^ b)
+        }
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "or.bit.rrr" || id == "xor.bit.rrr" || id == "and.bit.rrr" || id == "and.invbit.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let a: u32 = st.get_r(rg(dec, 's'))
+        let bit: u32 = 1u32 << (st.get_r(rg(dec, 't')) & 31u32)
+        let mask: u32 = if id == "and.invbit.rrr" { 0xFFFFFFFFu32 ^ bit } else { bit }
+        let res: u32 = if id == "or.bit.rrr" {
+            a | mask
+        } else if id == "xor.bit.rrr" {
+            a ^ mask
+        } else {
+            a & mask
+        }
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "xchg.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let t: u32 = st.get_r(rg(dec, 't'))
+        do_xchg(mut st, r, x, t)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- bitops ----
+    if id == "popcnt.rr" {
+        // Hardware observation: popcnt.rr changes nothing.
+        return cpu.Outcome.Continue
+    }
+    if id == "popcnt.r_pair" {
+        let r: u64 = rg(dec, 'r')
+        let s: u64 = rg(dec, 's')
+        let src: u32 = st.get_r(cpu.pair_lo_index(s)) & 0xFFFFu32
+        st.write_r_low_half(r, src)
+        return cpu.Outcome.Continue
+    }
+    if id == "rev8.rr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        do_nz(mut st, r, std.u32.swap_bytes(x))
+        return cpu.Outcome.Continue
+    }
+    if id == "rev16.rr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let res: u32 = ((x & 0x00FF00FFu32) << 8u32) | ((x >> 8u32) & 0x00FF00FFu32)
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "revs.rr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let lo: u32 = x & 0xFFFFu32
+        let sw: u32 = ((lo & 0xFFu32) << 8u32) | ((lo >> 8u32) & 0xFFu32)
+        let res: u32 = if (sw & 0x8000u32) != 0u32 { sw | 0xFFFF0000u32 } else { sw }
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "clz.rr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        do_nz(mut st, r, std.u32.leading_zeros(x))
+        return cpu.Outcome.Continue
+    }
+    if id == "cls.rr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let y: u32 = if (x & 0x80000000u32) != 0u32 { x ^ 0xFFFFFFFFu32 } else { x }
+        do_nz(mut st, r, std.u32.leading_zeros(y))
+        return cpu.Outcome.Continue
+    }
+    if id == "sgn.rr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let res: u32 = if x == 0u32 {
+            0u32
+        } else if (x & 0x80000000u32) != 0u32 {
+            0xFFFFFFFFu32
+        } else {
+            1u32
+        }
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "insert.rrii" || id == "uextra.rrii" || id == "sextra.rrii" {
+        let r: u64 = rg(dec, 'r')
+        let s: u64 = rg(dec, 's')
+        let p: u32 = rv(dec, 'n')
+        let l: u32 = rv(dec, 'm')
+        let src: u32 = st.get_r(s)
+        let res: u32 = if id == "insert.rrii" {
+            do_insert(st.get_r(r), src, p, l)
+        } else if id == "uextra.rrii" {
+            do_uextra(src, p, l)
+        } else {
+            do_sextra(src, p, l)
+        }
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "insert.rrriirii" || id == "uextra.rrriirii" || id == "sextra.rrriirii" {
+        let r: u64 = rg(dec, 'r')
+        let s: u64 = rg(dec, 's')
+        let src: u32 = st.get_r(s)
+        let tv: u32 = st.get_r(rg(dec, 't'))
+        let p: u32 = (tv >> 8u32) & 31u32
+        let l: u32 = tv & 31u32
+        let res: u32 = if id == "insert.rrriirii" {
+            do_insert(st.get_r(r), src, p, l)
+        } else if id == "uextra.rrriirii" {
+            do_uextra(src, p, l)
+        } else {
+            do_sextra(src, p, l)
+        }
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- shifts ----
+    if id == "lsl.rr" || id == "lsr.rr" || id == "asr.rr" || id == "shl3.rr" {
+        let d: u64 = rg(dec, 'd')
+        let x: u32 = st.get_r(d)
+        let c: u32 = st.get_r(rg(dec, 's')) & 0xFFu32
+        do_shift32(mut st, shift_kind_from(id), d, x, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "lsl.rri" || id == "lsr.rri" || id == "asr.rri" || id == "shl3.rri" {
+        let d: u64 = rg(dec, 'd')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let c: u32 = rv(dec, 'n')
+        do_shift32(mut st, shift_kind_from(id), d, x, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "lsl.rri.l" || id == "lsr.rri.l" || id == "asr.rri.l" || id == "shl3.rri.l" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let c: u32 = rv(dec, 'n')
+        do_shift32(mut st, shift_kind_from(id), r, x, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "lsl.rrr" || id == "lsr.rrr" || id == "asr.rrr" || id == "shl3.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let c: u32 = st.get_r(rg(dec, 't')) & 0xFFu32
+        do_shift32(mut st, shift_kind_from(id), r, x, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "ror.rri" {
+        let r: u64 = rg(dec, 'r')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        let res: u32 = ror32(s, rv(dec, 'n'))
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "ror.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let s: u32 = st.get_r(rg(dec, 's'))
+        let res: u32 = ror32(s, st.get_r(rg(dec, 't')))
+        do_nz(mut st, r, res)
+        return cpu.Outcome.Continue
+    }
+    if id == "cycc.rri" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let res: (u32, bool) = cycc32(x, rv(dec, 'n'), st.flag_c())
+        st.write_r(r, res.0)
+        st.set_nzc(res.0, res.1)
+        return cpu.Outcome.Continue
+    }
+    if id == "cycc.rrr" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let res: (u32, bool) = cycc32(x, st.get_r(rg(dec, 't')) & 0xFFu32, st.flag_c())
+        st.write_r(r, res.0)
+        st.set_nzc(res.0, res.1)
+        return cpu.Outcome.Continue
+    }
+    if id == "lsl.pair.i" || id == "lsr.pair.i" || id == "asr.pair.i" || id == "shl3.pair.i" {
+        let p: u64 = rg(dec, 'r')
+        let c: u32 = rv(dec, 'n')
+        do_pair_shift(mut st, shift_kind_from(id), p, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "lsl.pair.r" || id == "lsr.pair.r" || id == "asr.pair.r" || id == "shl3.pair.r" {
+        let p: u64 = rg(dec, 'r')
+        let c: u32 = st.get_r(rg(dec, 's')) & 0xFFu32
+        do_pair_shift(mut st, shift_kind_from(id), p, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "ror.pi" {
+        let p: u64 = rg(dec, 'r')
+        let c: u32 = rv(dec, 'n')
+        do_pair_shift(mut st, 4u32, p, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "ror.pr" {
+        let p: u64 = rg(dec, 'r')
+        let c: u32 = st.get_r(rg(dec, 's')) & 0xFFu32
+        do_pair_shift(mut st, 4u32, p, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "cycc.pi" {
+        let p: u64 = rg(dec, 'r')
+        let c: u32 = rv(dec, 'n')
+        do_pair_shift(mut st, 5u32, p, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "cycc.pr" {
+        let p: u64 = rg(dec, 'r')
+        let c: u32 = st.get_r(rg(dec, 's')) & 0xFFu32
+        do_pair_shift(mut st, 5u32, p, c)
+        return cpu.Outcome.Continue
+    }
+    if id == "shiftr.rpi.mode" {
+        let r: u64 = rg(dec, 'r')
+        let x: u64 = st.get_pair64(rg(dec, 's'))
+        let arith: bool = rv(dec, 'n') != 0u32
+        let res: (u32, bool) = shiftr_pair(x, rv(dec, 'm'), arith, rv(dec, 'p'))
+        st.write_r(r, res.0)
+        st.set_nzc(res.0, res.1)
+        return cpu.Outcome.Continue
+    }
+    if id == "shiftr.rpr.mode" {
+        let r: u64 = rg(dec, 'r')
+        let x: u64 = st.get_pair64(rg(dec, 's'))
+        let arith: bool = rv(dec, 'n') != 0u32
+        let c: u32 = st.get_r(rg(dec, 't')) & 0xFFu32
+        let res: (u32, bool) = shiftr_pair(x, c, arith, rv(dec, 'm'))
+        st.write_r(r, res.0)
+        st.set_nzc(res.0, res.1)
+        return cpu.Outcome.Continue
+    }
+    if id == "asr.ppi.rnd.vh" {
+        let rp: u64 = rg(dec, 'r')
+        let sp: u64 = rg(dec, 's')
+        let n: u32 = rv(dec, 'n')
+        let sl: u64 = cpu.pair_lo_index(sp)
+        let dl: u64 = cpu.pair_lo_index(rp)
+        let x0: u32 = st.get_r(sl)
+        let x1: u32 = st.get_r(sl + 1u64)
+        let y0: u32 = asr_vh_half(x0, n)
+        let y1: u32 = asr_vh_half(x1, n)
+        st.write_r(dl, y0)
+        st.write_r(dl + 1u64, y1)
+        return cpu.Outcome.Continue
+    }
+    if id == "lsr.rri.vb" {
+        let r: u64 = rg(dec, 'r')
+        let x: u32 = st.get_r(rg(dec, 's'))
+        let n: u32 = rv(dec, 'n')
+        st.write_r(r, lsr_vb(x, n))
+        return cpu.Outcome.Continue
+    }
+
+    // Multiply/divide forms are owned by the mul group: leave them as gaps.
     cpu.Outcome.Gap { form: id }
 }

@@ -190,12 +190,16 @@ fn fault_result(pc: u32, dec: isa.Decoded, kind: u8, addr: u32) -> StepResult {
 /// Execute one decoded instruction through its group module.
 pub fn execute_form<B: Bus>(mut cpu: Cpu, mut bus: B, dec: isa.Decoded) -> Outcome {
     let g: u8 = isa.form_group(dec.base)
-    if g == GROUP_FPU {
+    let id: str = isa.form_id(dec.base)
+    let mul_owned: bool = g == GROUP_MULTIPLY
+        || (g == GROUP_ARITHMETIC && (id.starts_with("mul.") || id.starts_with("div.") || id.starts_with("madd") || id.starts_with("msub")))
+        || (g == GROUP_DSP && (id.starts_with("mul") || id.starts_with("madd") || id.starts_with("msub") || id.starts_with("sum") || id.starts_with("sad4") || id.starts_with("add4")))
+    if g == GROUP_FPU || id.starts_with("copex") {
         groups.fpu.exec(mut cpu, mut bus, dec)
+    } else if mul_owned {
+        groups.mul.exec(mut cpu, mut bus, dec)
     } else if g == GROUP_DSP {
         groups.dsp.exec(mut cpu, mut bus, dec)
-    } else if g == GROUP_MULTIPLY {
-        groups.mul.exec(mut cpu, mut bus, dec)
     } else if g == GROUP_MEMORY || g == GROUP_STACK {
         groups.mem.exec(mut cpu, mut bus, dec)
     } else if g == GROUP_BRANCHES || g == GROUP_JUMPS || g == GROUP_RETURNS || g == GROUP_CONTROL || g == GROUP_CACHE {

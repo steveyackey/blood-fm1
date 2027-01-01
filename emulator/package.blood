@@ -3,4 +3,9 @@ Package {
     version: "0.1.0"
     entry: "emulator.main"
     caps: [.Env, .Fs, .Process, .Stdio]
+    deps: [
+        Dep { name: "cpu" }
+        Dep { name: "isa" }
+        Dep { name: "package" }
+    ]
 }

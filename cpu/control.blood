@@ -1,19 +1,23 @@
-// Control/branch group and flow framework.
+// Control/branch/jump/return/cache group and flow framework.
 //
 // This file owns the framework's `if`/`rep` bookkeeping (`scan_block_end`,
-// `finish_step`, `push_pred_skip`) and a small foundation set of control flow
-// forms: nop, csync, trigger, idle, goto.s/l/r, call.s/l/r, rts, rti,
-// rtx, rte, beqz, bnez, rep, rep.i, and if.eq.rr / if.ne.rr / if.lt.rr /
-// if.ge.rr block openers. Later branch/control agents extend the form set;
-// every other form returns Outcome.Gap before touching state.
+// `finish_step`, `push_pred_skip`) and every form in the table groups
+// branches, jumps, returns, control and cache. Semantics follow cpu-spec
+// §2-3, the `b2.py`/`v3.py`/`v4.py`/`v5.py` models and the hardware
+// recordings; unresolved forms (`bunknown*`, `bfunknown`, `syscall`,
+// `hbkpt`) return Outcome.Gap with the form id before touching state.
 
 namespace groups.control
 
 pub const IF_DEPTH_MAX: u32 = 32
 
+// ---------------------------------------------------------------------------
+// `if`/`rep` framework helpers.
+
 /// Scan `units` semantic units forward from `start`, where a pair is one unit
 /// (head+partner bytes), a nested `if` block is one unit including its parts,
-/// and a `rep` header includes its body bytes. Returns the address after them.
+/// and a `rep` header includes its body bytes. Returns the address after them
+/// and whether the depth cap cut the scan.
 @overflow(wrap)
 priv fn scan_block_in<B: cpu.Bus>(
     mut bus: B,
@@ -71,25 +75,34 @@ priv fn scan_block_in<B: cpu.Bus>(
 }
 
 /// Address after `units` semantic units starting at `start` (public helper for
-/// branch/block agents).
+/// branch/block agents). On a depth cut the scan address is returned (matches
+/// the reference `block_end_in`).
 pub fn scan_block_end<B: cpu.Bus>(mut bus: B, start: u32, units: u32) -> u32 {
     let r: (u32, bool) = scan_block_in(mut bus, start, units, 0u32, false)
-    if r.1 {
-        return start
-    }
     r.0
 }
 
-/// Push an `if` then-part skip; depth capped at 32 (returns false when full).
+/// Push an `if` then-part skip. Replaces an existing entry for the same
+/// `then_end`; depth capped at 32 (returns false when full).
 pub fn push_pred_skip(mut cpu: cpu.Cpu, then_end: u32, else_end: u32, then_start: u32) -> bool {
-    if cpu.pred_skips.len() >= 32u64 {
+    let kept = Vec.new<cpu.PredSkip>()
+    let i: u64 = 0u64
+    while i < cpu.pred_skips.len() {
+        let s: cpu.PredSkip = cpu.pred_skips[i]
+        if s.then_end != then_end {
+            kept.push(s)
+        }
+        i = i + 1u64
+    }
+    if kept.len() >= 32u64 {
         return false
     }
-    cpu.pred_skips.push(cpu.PredSkip {
+    kept.push(cpu.PredSkip {
         then_end: then_end,
         else_end: else_end,
         then_start: then_start,
     })
+    cpu.pred_skips = kept
     true
 }
 
@@ -169,18 +182,22 @@ pub fn finish_step(
 }
 
 // ---------------------------------------------------------------------------
-// Foundation control-flow forms.
+// Field and condition helpers.
 
 priv fn reg_field(dec: isa.Decoded, name: u8) -> Option<u64> {
     match isa.field_named(dec, name) {
-        .Some(f) => .Some(f.value.to_u64()),
+        .Some(f) => .Some(f.value.to_u64() & 15u64),
         .None => .None,
     }
 }
 
 priv fn imm_field(dec: isa.Decoded, name: u8) -> Option<u32> {
     match isa.field_named(dec, name) {
-        .Some(f) => .Some(f.value.to_u32()),
+        .Some(f) => .Some(if f.value < 0i64 {
+            (f.value & 0xFFFFFFFFi64).to_u32()
+        } else {
+            f.value.to_u32()
+        }),
         .None => .None,
     }
 }
@@ -190,33 +207,424 @@ priv fn branch_to(st: cpu.Cpu, dec: isa.Decoded, off: u32) -> cpu.Outcome {
     cpu.Outcome.Branch { target: fallthrough.wrapping_add(off) }
 }
 
-/// Control/branch/return/cache group entry point.
+/// Relation codes: 0 eq, 1 ne, 2 ge, 3 lt, 4 gt, 5 le.
+priv fn rel_holds(a: u32, b: u32, rel: u8, signed: bool) -> bool {
+    let x: u32 = if signed { a ^ 0x80000000u32 } else { a }
+    let y: u32 = if signed { b ^ 0x80000000u32 } else { b }
+    if rel == 0u8 {
+        x == y
+    } else if rel == 1u8 {
+        x != y
+    } else if rel == 2u8 {
+        x >= y
+    } else if rel == 3u8 {
+        x < y
+    } else if rel == 4u8 {
+        x > y
+    } else {
+        x <= y
+    }
+}
+
+priv fn is_float_nan(x: u32) -> bool {
+    (x & 0x7FFFFFFFu32) > 0x7F800000u32
+}
+
+/// Sign/magnitude ordering key: negatives are negative, +0 and -0 are both 0.
+priv fn float_key(x: u32) -> i64 {
+    let mag: u64 = (x & 0x7FFFFFFFu32).to_u64()
+    let k: i64 = mag.to_i64()
+    if (x & 0x80000000u32) != 0u32 {
+        0i64 - k
+    } else {
+        k
+    }
+}
+
+// Float condition codes: 1 eq, 2 ne, 3 ge, 4 lt, 5 gt, 6 le,
+// 7 ueq, 8 une, 9 uge, 10 ult, 11 ugt, 12 ule, 13 uno, 14 ord.
+priv fn float_cond(a: u32, b: u32, code: u8) -> bool {
+    let un: bool = is_float_nan(a) || is_float_nan(b)
+    if un {
+        // Ordered conditions are false on NaN; unordered-or conditions are true.
+        return code >= 7u8 && code <= 13u8
+    }
+    let x: i64 = float_key(a)
+    let y: i64 = float_key(b)
+    if code == 1u8 || code == 7u8 {
+        x == y
+    } else if code == 2u8 || code == 8u8 {
+        x != y
+    } else if code == 3u8 || code == 9u8 {
+        x >= y
+    } else if code == 4u8 || code == 10u8 {
+        x < y
+    } else if code == 5u8 || code == 11u8 {
+        x > y
+    } else if code == 6u8 || code == 12u8 {
+        x <= y
+    } else if code == 13u8 {
+        false
+    } else if code == 14u8 {
+        true
+    } else {
+        false
+    }
+}
+
+/// Map a floating branch/block id to its float condition code, or 255.
+priv fn float_code_of(id: str) -> u8 {
+    if id.starts_with("bfeq.") || id.starts_with("iff.eq.") {
+        return 1u8
+    }
+    if id.starts_with("bfne.") || id.starts_with("iff.ne.") {
+        return 2u8
+    }
+    if id.starts_with("bfge.") || id.starts_with("iff.ge.") {
+        return 3u8
+    }
+    if id.starts_with("bflt.") || id.starts_with("iff.lt.") {
+        return 4u8
+    }
+    if id.starts_with("bfgt.") || id.starts_with("iff.gt.") {
+        return 5u8
+    }
+    if id.starts_with("bfle.") || id.starts_with("iff.le.") {
+        return 6u8
+    }
+    if id.starts_with("bfueq.") || id.starts_with("iff.ueq.") {
+        return 7u8
+    }
+    if id.starts_with("bfune.") || id.starts_with("iff.une.") {
+        return 8u8
+    }
+    if id.starts_with("bfuge.") || id.starts_with("iff.uge.") {
+        return 9u8
+    }
+    if id.starts_with("bfult.") || id.starts_with("iff.ult.") {
+        return 10u8
+    }
+    if id.starts_with("bfugt.") || id.starts_with("iff.ugt.") {
+        return 11u8
+    }
+    if id.starts_with("bfule.") || id.starts_with("iff.ule.") {
+        return 12u8
+    }
+    if id.starts_with("bfuno.") || id.starts_with("iff.uno.") {
+        return 13u8
+    }
+    if id.starts_with("bford.") || id.starts_with("iff.ord.") {
+        return 14u8
+    }
+    255u8
+}
+
+/// Classify an ordinary compare-and-branch id. Low 3 bits are the relation
+/// (0 eq, 1 ne, 2 ge, 3 lt, 4 gt, 5 le), bit 3 signed, bit 4 masked AND-test.
+/// 255 when the id is not one of these forms.
+priv fn classify_cmp(id: str) -> u8 {
+    let rel: u8 = 255u8
+    let signed: bool = false
+    let anded: bool = false
+    if id.starts_with("beq.") {
+        rel = 0u8
+        if id.starts_with("beq.and.") {
+            anded = true
+        }
+    } else if id.starts_with("bne.") {
+        rel = 1u8
+        if id.starts_with("bne.and.") {
+            anded = true
+        }
+    } else if id.starts_with("bge.") {
+        rel = 2u8
+    } else if id.starts_with("bges.") {
+        rel = 2u8
+        signed = true
+    } else if id.starts_with("blt.") {
+        rel = 3u8
+    } else if id.starts_with("blts.") {
+        rel = 3u8
+        signed = true
+    } else if id.starts_with("bgt.") {
+        rel = 4u8
+    } else if id.starts_with("bgts.") {
+        rel = 4u8
+        signed = true
+    } else if id.starts_with("ble.") {
+        rel = 5u8
+    } else if id.starts_with("bles.") {
+        rel = 5u8
+        signed = true
+    } else {
+        return 255u8
+    }
+    let code: u8 = rel
+    let code2: u8 = if signed { code | 8u8 } else { code }
+    if anded { code2 | 16u8 } else { code2 }
+}
+
+/// Branch on psr flags: 0 eq, 1 ne, 2 cs, 3 cc, 4 hi, 5 ls, 6 ge, 7 lt, 8 gt, 9 le.
+priv fn flag_holds(st: cpu.Cpu, cond: u8) -> bool {
+    let n: bool = st.flag_n()
+    let z: bool = st.flag_z()
+    let c: bool = st.flag_c()
+    let v: bool = st.flag_v()
+    if cond == 0u8 {
+        z
+    } else if cond == 1u8 {
+        !z
+    } else if cond == 2u8 {
+        c
+    } else if cond == 3u8 {
+        !c
+    } else if cond == 4u8 {
+        c && !z
+    } else if cond == 5u8 {
+        !c || z
+    } else if cond == 6u8 {
+        n == v
+    } else if cond == 7u8 {
+        n != v
+    } else if cond == 8u8 {
+        !z && n == v
+    } else {
+        z || n != v
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block openers (`if`/`ifs`/`iff`, including AND forms).
+
+priv fn exec_block<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
+    let id: str = isa.form_id(dec.base)
+    let r: u64 = match reg_field(dec, 'r') {
+        .Some(v) => v,
+        .None => { return cpu.Outcome.Gap { form: id } }
+    }
+    let a: u32 = st.get_r(r)
+    let b: u32 = 0u32
+    let taken: bool = false
+
+    if id.starts_with("if.eq.and.") || id.starts_with("if.ne.and.") {
+        if id.ends_with(".rr") {
+            let s: u64 = match reg_field(dec, 's') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+            b = st.get_r(s)
+        } else {
+            b = match imm_field(dec, 'n') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+        }
+        if id.starts_with("if.eq.and.") {
+            taken = (a & b) == 0u32
+        } else {
+            taken = (a & b) != 0u32
+        }
+    } else if id.starts_with("if.unknown.") {
+        let s: u64 = match reg_field(dec, 's') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        b = st.get_r(s)
+        taken = (a & b) == 0u32
+    } else if id.starts_with("iff.ne.rr.") {
+        // On the AC791N all six `iff.ne.rr.1..6` encodings test AND-nonzero.
+        let s: u64 = match reg_field(dec, 's') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        b = st.get_r(s)
+        taken = (a & b) != 0u32
+    } else if id.contains(".rr") {
+        let s: u64 = match reg_field(dec, 's') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        b = st.get_r(s)
+        if id.starts_with("iff.") {
+            let fc: u8 = float_code_of(id)
+            if fc == 255u8 {
+                return cpu.Outcome.Gap { form: id }
+            }
+            taken = float_cond(a, b, fc)
+        } else {
+            let signed: bool = id.starts_with("ifs.")
+            let rel: u8 = if id.starts_with("if.eq.") || id.starts_with("ifs.eq.") {
+                0u8
+            } else if id.starts_with("if.ne.") || id.starts_with("ifs.ne.") {
+                1u8
+            } else if id.starts_with("if.ge.") || id.starts_with("ifs.ge.") {
+                2u8
+            } else if id.starts_with("if.lt.") || id.starts_with("ifs.lt.") {
+                3u8
+            } else if id.starts_with("if.gt.") || id.starts_with("ifs.gt.") {
+                4u8
+            } else if id.starts_with("if.le.") || id.starts_with("ifs.le.") {
+                5u8
+            } else {
+                return cpu.Outcome.Gap { form: id }
+            }
+            taken = rel_holds(a, b, rel, signed)
+        }
+    } else {
+        // Immediate block (s12 or modimm), field name `n`.
+        b = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        if id.starts_with("iff.") {
+            let fc: u8 = float_code_of(id)
+            if fc == 255u8 {
+                return cpu.Outcome.Gap { form: id }
+            }
+            taken = float_cond(a, b, fc)
+        } else {
+            if id.starts_with("ifs.") {
+                let rel: u8 = if id.starts_with("ifs.ge.") {
+                    2u8
+                } else if id.starts_with("ifs.lt.") {
+                    3u8
+                } else if id.starts_with("ifs.gt.") {
+                    4u8
+                } else if id.starts_with("ifs.le.") {
+                    5u8
+                } else {
+                    return cpu.Outcome.Gap { form: id }
+                }
+                taken = rel_holds(a, b, rel, true)
+            } else {
+                let rel: u8 = if id.starts_with("if.eq.") {
+                    0u8
+                } else if id.starts_with("if.ne.") {
+                    1u8
+                } else if id.starts_with("if.ge.") {
+                    2u8
+                } else if id.starts_with("if.lt.") {
+                    3u8
+                } else if id.starts_with("if.gt.") {
+                    4u8
+                } else if id.starts_with("if.le.") {
+                    5u8
+                } else {
+                    return cpu.Outcome.Gap { form: id }
+                }
+                taken = rel_holds(a, b, rel, false)
+            }
+        }
+    }
+
+    let then_units: u32 = match isa.block_then_units(dec) {
+        .Some(v) => v.to_u32(),
+        .None => { return cpu.Outcome.Gap { form: id } }
+    }
+    let else_units: u32 = match isa.block_else_units(dec) {
+        .Some(v) => v.to_u32(),
+        .None => { return cpu.Outcome.Gap { form: id } }
+    }
+    let next: u32 = st.pc.wrapping_add(dec.length.to_u32())
+    let then_end: u32 = scan_block_end(mut bus, next, then_units)
+    let else_end: u32 = scan_block_end(mut bus, then_end, else_units)
+    if taken {
+        if else_units > 0u32 {
+            let _pushed: bool = push_pred_skip(mut st, then_end, else_end, next)
+        }
+        return cpu.Outcome.Continue
+    }
+    cpu.Outcome.Branch { target: then_end }
+}
+
+// ---------------------------------------------------------------------------
+// Control, cache, jumps, returns and branches entry point.
+
 @overflow(wrap)
 pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
     let id: str = isa.form_id(dec.base)
-    if id == "nop" || id == "csync" || id == "trigger" {
+
+    // --- control and cache no-ops (no architectural data effect in step 2) ---
+    if id == "nop" || id == "csync" || id == "trigger" || id == "ssync"
+        || id == "sevl" || id == "sevg" || id == "wfe"
+        || id == "lockclr" || id == "lockset"
+        || id == "pfetch" || id == "iflush" || id == "flush" || id == "flushinv" {
+        return cpu.Outcome.Continue
+    }
+    // swi has no visible register/flag/sp effect without an interrupt
+    // controller; delivery to vector 120+n is outside this step-2 core.
+    if id == "swi" {
         return cpu.Outcome.Continue
     }
     if id == "idle" {
         bus.idle()
         return cpu.Outcome.Idle
     }
-    if id == "beqz" || id == "bnez" {
-        let r: u64 = match reg_field(dec, 'r') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let off: u32 = match imm_field(dec, 'n') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let val: u32 = st.get_r(r)
-        let taken: bool = if id == "beqz" { val == 0u32 } else { val != 0u32 }
-        if taken {
-            return branch_to(st, dec, off)
-        }
+    if id == "cli" {
+        st.ie = false
         return cpu.Outcome.Continue
     }
+    if id == "sti" {
+        st.ie = true
+        return cpu.Outcome.Continue
+    }
+    if id == "cli.r" {
+        let x: u64 = match reg_field(dec, 'x') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let old: u32 = st.get_sr(cpu.SR_ICFG)
+        st.write_r(x, old)
+        st.ie = false
+        return cpu.Outcome.Continue
+    }
+    if id == "sti.r" {
+        let x: u64 = match reg_field(dec, 'x') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let v: u32 = st.get_r(x)
+        st.ie = (v & 0x200u32) != 0u32
+        return cpu.Outcome.Continue
+    }
+    if id == "btbclr" {
+        // AC791N application observation: illegal-instruction exception with
+        // EMU_MSG bit 1. The original delayed path is not modelled yet.
+        st.schedule_exception(cpu.EXC_ILLEGAL, 0u32, 0u32, st.pc, 0u32)
+        return cpu.Outcome.Continue
+    }
+    if id == "bkpt" {
+        // ROM-download context observed behavior (run 4 replay): continue at
+        // the word at [sp], advancing sp by four.
+        let target: u32 = bus.read32(st.sp)
+        st.sp = st.sp.wrapping_add(4u32)
+        return cpu.Outcome.Branch { target: target }
+    }
+    if id == "syscall" || id == "hbkpt" {
+        // Trap vector / privilege-mode delivery is unresolved in this core
+        // (needs the interrupt/debug vector table, not part of step 2).
+        return cpu.Outcome.Gap { form: id }
+    }
+
+    // --- returns ---
+    if id == "rts" || id == "rtss" {
+        return cpu.Outcome.Branch { target: st.get_sr(cpu.SR_RETS) }
+    }
+    if id == "rtx" || id == "rthw" {
+        return cpu.Outcome.Branch { target: st.get_sr(cpu.SR_RETX) }
+    }
+    if id == "rte" {
+        return cpu.Outcome.Branch { target: st.get_sr(cpu.SR_RETE) }
+    }
+    if id == "rtns" {
+        return cpu.Outcome.Branch { target: st.get_sr(cpu.SR_RETI) }
+    }
+    if id == "rti" {
+        let target: u32 = st.return_from_irq()
+        return cpu.Outcome.Branch { target: target }
+    }
+
+    // --- unconditional jumps / calls ---
     if id == "goto.s" || id == "goto.l" {
         let off: u32 = match imm_field(dec, 'n') {
             .Some(v) => v,
@@ -231,7 +639,16 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
         }
         return cpu.Outcome.Branch { target: st.get_r(x) }
     }
-    if id == "call.s" || id == "call.l" {
+    if id == "call.s" || id == "call.l" || id == "call.xl" {
+        let off: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let fallthrough: u32 = st.pc.wrapping_add(dec.length.to_u32())
+        st.set_sr(cpu.SR_RETS, fallthrough)
+        return cpu.Outcome.Branch { target: fallthrough.wrapping_add(off) }
+    }
+    if id == "gotoss.xl" {
         let off: u32 = match imm_field(dec, 'n') {
             .Some(v) => v,
             .None => { return cpu.Outcome.Gap { form: id } }
@@ -249,19 +666,208 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
         st.set_sr(cpu.SR_RETS, fallthrough)
         return cpu.Outcome.Branch { target: st.get_r(x) }
     }
-    if id == "rts" {
-        return cpu.Outcome.Branch { target: st.get_sr(cpu.SR_RETS) }
-    }
-    if id == "rtx" {
-        return cpu.Outcome.Branch { target: st.get_sr(cpu.SR_RETX) }
-    }
-    if id == "rte" {
-        return cpu.Outcome.Branch { target: st.get_sr(cpu.SR_RETE) }
-    }
-    if id == "rti" {
-        let target: u32 = st.return_from_irq()
+    if id == "callns.r" {
+        // Run-5 probes: encoded field x low two bits select the return bank
+        // (0 rets/rtss, 1 reti/rtns, 2 retx/rthw, 3 rete). Mode effects and a
+        // zero target remain unresolved; no register or rets write observed.
+        let x: u64 = match reg_field(dec, 'x') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let bank: u64 = x & 3u64
+        let target: u32 = if bank == 0u64 {
+            st.get_sr(cpu.SR_RETS)
+        } else if bank == 1u64 {
+            st.get_sr(cpu.SR_RETI)
+        } else if bank == 2u64 {
+            st.get_sr(cpu.SR_RETX)
+        } else {
+            st.get_sr(cpu.SR_RETE)
+        }
         return cpu.Outcome.Branch { target: target }
     }
+
+    // --- table branches ---
+    if id == "tbb" || id == "tbh" {
+        let x: u64 = match reg_field(dec, 'x') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let fallthrough: u32 = st.pc.wrapping_add(dec.length.to_u32())
+        let idx: u32 = st.get_r(x)
+        let slot: u32 = fallthrough.wrapping_add(idx)
+        let e: u32 = if id == "tbb" {
+            bus.read8(slot).to_u32()
+        } else {
+            bus.read16(slot).to_u32()
+        }
+        return cpu.Outcome.Branch { target: fallthrough.wrapping_add(2u32.wrapping_mul(e)) }
+    }
+
+    // --- simple branches ---
+    if id == "beqz" || id == "bnez" {
+        let r: u64 = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let off: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let val: u32 = st.get_r(r)
+        let taken: bool = if id == "beqz" { val == 0u32 } else { val != 0u32 }
+        if taken {
+            return branch_to(st, dec, off)
+        }
+        return cpu.Outcome.Continue
+    }
+    if id == "dbnz.r" {
+        let r: u64 = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let off: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let value: u32 = st.get_r(r).wrapping_sub(1u32)
+        st.write_r(r, value)
+        if value != 0u32 {
+            return branch_to(st, dec, off)
+        }
+        return cpu.Outcome.Continue
+    }
+    if id == "ifs2ns.c" || id == "ifs2ns.s" {
+        let off: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let bit0: bool = (st.get_r(0u64) & 1u32) != 0u32
+        let taken: bool = if id == "ifs2ns.c" { !bit0 } else { bit0 }
+        if taken {
+            return branch_to(st, dec, off)
+        }
+        return cpu.Outcome.Continue
+    }
+    if id.starts_with("bc.") {
+        let cond: u8 = if id == "bc.eq" {
+            0u8
+        } else if id == "bc.ne" {
+            1u8
+        } else if id == "bc.cs" {
+            2u8
+        } else if id == "bc.cc" {
+            3u8
+        } else if id == "bc.hi" {
+            4u8
+        } else if id == "bc.ls" {
+            5u8
+        } else if id == "bc.ge" {
+            6u8
+        } else if id == "bc.lt" {
+            7u8
+        } else if id == "bc.gt" {
+            8u8
+        } else if id == "bc.le" {
+            9u8
+        } else {
+            return cpu.Outcome.Gap { form: id }
+        }
+        let off: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        if flag_holds(st, cond) {
+            return branch_to(st, dec, off)
+        }
+        return cpu.Outcome.Continue
+    }
+
+    // --- if/ifs/iff block openers ---
+    if id.starts_with("if.") || id.starts_with("ifs.") || id.starts_with("iff.") {
+        return exec_block(mut st, mut bus, dec)
+    }
+
+    // --- floating compare-and-branch ---
+    if id.starts_with("bf") {
+        let fc: u8 = float_code_of(id)
+        if fc == 255u8 {
+            // bfunknown.rr.l: unnamed condition, no rule on the chip.
+            return cpu.Outcome.Gap { form: id }
+        }
+        let r: u64 = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let s: u64 = match reg_field(dec, 's') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let off: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        if float_cond(st.get_r(r), st.get_r(s), fc) {
+            return branch_to(st, dec, off)
+        }
+        return cpu.Outcome.Continue
+    }
+
+    // --- ordinary compare-and-branch (signed/unsigned, rr/ri/modimm, long, AND) ---
+    let cc: u8 = classify_cmp(id)
+    if cc != 255u8 {
+        let r: u64 = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let a: u32 = st.get_r(r)
+        let masked: bool = (cc & 16u8) != 0u8
+        let signed: bool = (cc & 8u8) != 0u8
+        let rel: u8 = cc & 7u8
+        let b: u32 = 0u32
+        let off: u32 = 0u32
+        if id == "beq.and.ri" || id == "bne.and.ri" {
+            b = match imm_field(dec, 'n') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+            off = match imm_field(dec, 'm') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+        } else if id.contains(".rr") {
+            let s: u64 = match reg_field(dec, 's') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+            b = st.get_r(s)
+            off = match imm_field(dec, 'n') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+        } else {
+            b = match imm_field(dec, 'i') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+            off = match imm_field(dec, 'n') {
+                .Some(v) => v,
+                .None => { return cpu.Outcome.Gap { form: id } }
+            }
+        }
+        let taken: bool = if masked {
+            let m: u32 = a & b
+            if rel == 0u8 { m == 0u32 } else { m != 0u32 }
+        } else {
+            rel_holds(a, b, rel, signed)
+        }
+        if taken {
+            return branch_to(st, dec, off)
+        }
+        return cpu.Outcome.Continue
+    }
+
+    // --- rep loops ---
     if id == "rep" || id == "rep.i" {
         let body: u32 = match isa.body_length(dec) {
             .Some(v) => v.to_u32(),
@@ -299,47 +905,6 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
         }
         return cpu.Outcome.Continue
     }
-    if id == "if.eq.rr" || id == "if.ne.rr" || id == "if.lt.rr" || id == "if.ge.rr" {
-        let r: u64 = match reg_field(dec, 'r') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let s: u64 = match reg_field(dec, 's') {
-            .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let then_units: u32 = match isa.block_then_units(dec) {
-            .Some(v) => v.to_u32(),
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let else_units: u32 = match isa.block_else_units(dec) {
-            .Some(v) => v.to_u32(),
-            .None => { return cpu.Outcome.Gap { form: id } }
-        }
-        let a: u32 = st.get_r(r)
-        let b: u32 = st.get_r(s)
-        let cond: bool = if id == "if.eq.rr" {
-            a == b
-        } else if id == "if.ne.rr" {
-            a != b
-        } else if id == "if.lt.rr" {
-            a < b
-        } else {
-            a >= b
-        }
-        let next: u32 = st.pc.wrapping_add(dec.length.to_u32())
-        let then_end: u32 = scan_block_end(mut bus, next, then_units)
-        let else_end: u32 = scan_block_end(mut bus, then_end, else_units)
-        if cond {
-            if else_units > 0u32 {
-                let pushed: bool = push_pred_skip(mut st, then_end, else_end, next)
-                if !pushed {
-                    // Depth cap: behave as if no else skip entry.
-                }
-            }
-            return cpu.Outcome.Continue
-        }
-        return cpu.Outcome.Branch { target: then_end }
-    }
+
     cpu.Outcome.Gap { form: id }
 }

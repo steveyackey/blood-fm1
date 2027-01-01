@@ -1,0 +1,654 @@
+// Focused ALU group tests: forms with few/no hardware replay cases and the
+// tricky flag/edge semantics of p.py/k2.py.
+
+namespace cpu
+
+priv const A_PC: u32 = 0x01C30000u32
+
+priv fn alu_run(mut cpu: Cpu, bytes: [u8]) {
+    let bus: RamBus = RamBus.with_ram_size(0x40000u64)
+    bus.put_bytes(A_PC, bytes)
+    let cache: DecodeCache = DecodeCache.new()
+    cpu.pc = A_PC
+    let r: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r.status == StepStatus.Ok
+}
+
+// --- small encoders from the isa table encoding strings ---
+
+@overflow(wrap)
+priv fn enc_shift_rri(kind: u32, d: u32, s: u32, nraw: u32) -> [u8; 2] {
+    let base: u32 = if kind == 0u32 {
+        0xA000u32
+    } else if kind == 1u32 {
+        0xA080u32
+    } else if kind == 2u32 {
+        0xA088u32
+    } else {
+        0xA008u32
+    }
+    let w: u32 = base | ((nraw & 31u32) << 8u32) | ((s & 7u32) << 4u32) | (d & 7u32)
+    [(w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_mov_r_sr(r: u32, s: u64) -> [u8; 4] {
+    let ss: u32 = (s & 15u64).to_u32()
+    let w: u32 = ((r & 15u32) << 12u32) | (ss << 8u32)
+    [0x64u8, 0xE0u8, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_mov_sr_r(s: u64, r: u32) -> [u8; 4] {
+    let ss: u32 = (s & 15u64).to_u32()
+    let w: u32 = ((r & 15u32) << 12u32) | (ss << 8u32) | 0x80u32
+    [0x64u8, 0xE0u8, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_li_sr_u32(s: u64, n: u32) -> [u8; 6] {
+    let ss: u32 = (s & 15u64).to_u32()
+    let w: u32 = 0xFFE0u32 | ss
+    [
+        (w & 0xFFu32).to_u8(),
+        ((w >> 8u32) & 0xFFu32).to_u8(),
+        (n & 0xFFu32).to_u8(),
+        ((n >> 8u32) & 0xFFu32).to_u8(),
+        ((n >> 16u32) & 0xFFu32).to_u8(),
+        ((n >> 24u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+@overflow(wrap)
+priv fn enc_li_byte(r: u32, lane: u32, m: u32) -> [u8; 4] {
+    let w1: u32 = ((r & 15u32) << 12u32) | ((lane & 3u32) << 10u32) | (m & 0xFFu32)
+    [0x20u8, 0xE0u8, (w1 & 0xFFu32).to_u8(), ((w1 >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_li_half(r: u32, half: u32, m: u32) -> [u8; 4] {
+    let w0: u32 = 0xE000u32 | ((half & 1u32) << 4u32) | (r & 15u32)
+    [
+        (w0 & 0xFFu32).to_u8(),
+        ((w0 >> 8u32) & 0xFFu32).to_u8(),
+        (m & 0xFFu32).to_u8(),
+        ((m >> 8u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+@overflow(wrap)
+priv fn enc_mov_half(r: u32, n: u32, s: u32, m: u32) -> [u8; 4] {
+    let w1: u32 = ((r & 15u32) << 12u32)
+        | ((s & 15u32) << 8u32)
+        | ((n & 1u32) << 7u32)
+        | ((m & 1u32) << 6u32)
+    [0x68u8, 0xE0u8, (w1 & 0xFFu32).to_u8(), ((w1 >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_field_rrii(kind: u32, r: u32, s: u32, p: u32, l: u32) -> [u8; 4] {
+    let w0: u32 = (if kind == 0u32 { 0xE1A0u32 } else { 0xE1B0u32 }) | (r & 15u32)
+    let w1: u32 = ((s & 15u32) << 12u32)
+        | ((p & 31u32) << 7u32)
+        | ((l & 31u32) << 2u32)
+        | (if kind == 2u32 { 1u32 } else { 0u32 })
+    [
+        (w0 & 0xFFu32).to_u8(),
+        ((w0 >> 8u32) & 0xFFu32).to_u8(),
+        (w1 & 0xFFu32).to_u8(),
+        ((w1 >> 8u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+@overflow(wrap)
+priv fn enc_field_rrriirii(kind: u32, r: u32, s: u32, t: u32) -> [u8; 4] {
+    let w0: u32 = if kind == 0u32 { 0xE198u32 } else { 0xE19Cu32 }
+    let w1: u32 = ((r & 15u32) << 12u32)
+        | ((t & 15u32) << 8u32)
+        | ((s & 15u32) << 4u32)
+        | (if kind == 2u32 { 1u32 } else { 0u32 })
+    [
+        (w0 & 0xFFu32).to_u8(),
+        ((w0 >> 8u32) & 0xFFu32).to_u8(),
+        (w1 & 0xFFu32).to_u8(),
+        ((w1 >> 8u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+@overflow(wrap)
+priv fn enc_shiftr_rpi(r: u32, sp: u32, arith: u32, m: u32, mode: u32) -> [u8; 4] {
+    let w: u32 = ((r & 15u32) << 12u32)
+        | ((arith & 1u32) << 11u32)
+        | (((mode >> 1u32) & 1u32) << 10u32)
+        | (((m >> 4u32) & 3u32) << 8u32)
+        | ((sp & 7u32) << 5u32)
+        | ((mode & 1u32) << 4u32)
+        | (m & 15u32)
+    [0xD2u8, 0xE1u8, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_shiftr_rpr(r: u32, sp: u32, arith: u32, t: u32, mode: u32) -> [u8; 4] {
+    let w: u32 = ((r & 15u32) << 12u32)
+        | ((t & 15u32) << 8u32)
+        | ((sp & 7u32) << 5u32)
+        | ((mode & 3u32) << 1u32)
+        | (arith & 1u32)
+    [0xD3u8, 0xE1u8, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_asr_vh(rdp: u32, rsp: u32, n: u32) -> [u8; 4] {
+    let w: u32 = ((rdp & 7u32) << 13u32) | ((rsp & 7u32) << 5u32) | (1u32 << 3u32) | (n & 7u32)
+    [0x11u8, 0xE4u8, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_lsr_vb(r: u32, s: u32, n: u32) -> [u8; 4] {
+    let w: u32 = ((r & 15u32) << 12u32) | ((s & 15u32) << 4u32) | (n & 7u32)
+    [0x11u8, 0xE4u8, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_pair_i(op1: u8, op2: u8, pair: u32, nraw: u32) -> [u8; 4] {
+    let w: u32 = ((pair & 7u32) << 13u32)
+        | (((nraw >> 4u32) & 3u32) << 8u32)
+        | (nraw & 15u32)
+    [op1, op2, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn enc_cycc_pr(pair: u32, s: u32) -> [u8; 4] {
+    let w: u32 = ((pair & 7u32) << 13u32) | ((s & 15u32) << 8u32) | 1u32
+    [0xDCu8, 0xE1u8, (w & 0xFFu32).to_u8(), ((w >> 8u32) & 0xFFu32).to_u8()]
+}
+
+// ---------------------------------------------------------------------------
+
+test "alu sp usp ssp dedicated moves" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.flags = 0xAu8
+    cpu.sp = 0x10u32
+    cpu.usp = 0x20u32
+    cpu.ssp = 0x30u32
+    alu_run(mut cpu, b"\x40\x14") // sp = usp
+    assert cpu.sp == 0x20u32 && cpu.usp == 0x20u32 && cpu.ssp == 0x30u32
+    assert cpu.flags == 0xAu8
+
+    cpu.sp = 0x10u32
+    alu_run(mut cpu, b"\x41\x14") // sp = ssp
+    assert cpu.sp == 0x30u32 && cpu.usp == 0x20u32 && cpu.ssp == 0x30u32
+
+    cpu.sp = 0x10u32
+    alu_run(mut cpu, b"\x42\x14") // usp = sp
+    assert cpu.sp == 0x10u32 && cpu.usp == 0x10u32 && cpu.ssp == 0x30u32
+
+    cpu.sp = 0x10u32
+    alu_run(mut cpu, b"\x43\x14") // ssp = sp
+    assert cpu.sp == 0x10u32 && cpu.usp == 0x10u32 && cpu.ssp == 0x10u32
+
+    // The dedicated n-forms access the normal banks on this chip.
+    cpu.sp = 0x10u32
+    cpu.usp = 0xAAu32
+    cpu.ssp = 0xBBu32
+    alu_run(mut cpu, b"\x44\x14") // sp = uspn
+    assert cpu.sp == 0xAAu32
+    cpu.sp = 0x10u32
+    alu_run(mut cpu, b"\x45\x14") // sp = sspn
+    assert cpu.sp == 0xBBu32
+    cpu.sp = 0x44u32
+    alu_run(mut cpu, b"\x46\x14") // uspn = sp
+    assert cpu.usp == 0x44u32
+    cpu.sp = 0x55u32
+    alu_run(mut cpu, b"\x47\x14") // sspn = sp
+    assert cpu.ssp == 0x55u32
+    assert cpu.flags == 0xAu8
+}
+
+test "alu special register moves and writes" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.set_r(1u64, 0u32)
+    cpu.set_sr(SR_RETI, 0xFFFFFFFFu32)
+    alu_run(mut cpu, enc_mov_r_sr(1u32, SR_RETI))
+    assert cpu.get_r(1u64) == 0x07FFFFFEu32
+
+    cpu.set_r(2u64, 0x12345679u32)
+    alu_run(mut cpu, enc_li_sr_u32(SR_RETI, 0x12345679u32))
+    assert cpu.get_sr(SR_RETI) == 0x02345678u32
+    assert cpu.get_r(2u64) == 0x12345679u32
+
+    // pc write falls through and does not jump.
+    cpu.pc = A_PC
+    let pc_before: u32 = cpu.pc
+    cpu.set_r(3u64, 0x01C31234u32)
+    let bus: RamBus = RamBus.with_ram_size(0x40000u64)
+    let code: [u8; 4] = enc_mov_sr_r(SR_PC, 3u32)
+    bus.put_bytes(A_PC, code)
+    let cache: DecodeCache = DecodeCache.new()
+    let r: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r.status == StepStatus.Ok
+    assert cpu.get_r(3u64) == 0x01C31234u32
+    assert cpu.pc == pc_before + 4u32
+    alu_run(mut cpu, enc_li_sr_u32(SR_PC, 0x02000000u32))
+    assert cpu.pc == A_PC + 6u32
+
+    // psr write sets only the low flags; psr read returns storage high bits | flags.
+    cpu.sreg_store[SREG_PSR] = 0x12345670u32
+    cpu.flags = 0x5u8
+    alu_run(mut cpu, enc_mov_r_sr(4u32, SR_PSR))
+    assert cpu.get_r(4u64) == 0x12345675u32
+    assert cpu.flags == 0x5u8
+    cpu.set_r(5u64, 0x0Fu32)
+    alu_run(mut cpu, enc_mov_sr_r(SR_PSR, 5u32))
+    assert cpu.flags == 0x0Fu8
+    assert cpu.sreg_store[SREG_PSR] == 0x12345670u32
+    alu_run(mut cpu, enc_li_sr_u32(SR_PSR, 0u32))
+    assert cpu.flags == 0u8
+
+    // sp/usp/ssp keep independent banks through mov.sr_r and mov.r_sr.
+    cpu.usp = 0x111u32
+    cpu.ssp = 0x222u32
+    cpu.set_r(6u64, 0x333u32)
+    alu_run(mut cpu, enc_mov_sr_r(SR_USP, 6u32))
+    assert cpu.usp == 0x333u32
+    alu_run(mut cpu, enc_mov_r_sr(7u32, SR_SSP))
+    assert cpu.get_r(7u64) == 0x222u32
+    cpu.set_r(8u64, 0x444u32)
+    alu_run(mut cpu, enc_mov_sr_r(SR_SP, 8u32))
+    assert cpu.sp == 0x444u32 && cpu.usp == 0x333u32 && cpu.ssp == 0x222u32
+}
+
+test "alu constants cc and halves" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.flags = 0x5u8
+
+    cpu.set_r(0u64, 0xFFFFFFFFu32)
+    alu_run(mut cpu, b"\x10\x20") // li.neg5 r0 = -32
+    assert cpu.get_r(0u64) == 0xFFFFFFE0u32
+    alu_run(mut cpu, b"\x10\x3f") // li.neg5 r0 = -1
+    assert cpu.get_r(0u64) == 0xFFFFFFFFu32
+    assert cpu.flags == 0x5u8
+
+    cpu.set_r(8u64, 0xDEADBEEFu32)
+    alu_run(mut cpu, b"\xc0\x14") // li.zero_hi r8 = 0
+    assert cpu.get_r(8u64) == 0u32
+    cpu.set_r(15u64, 0x12345678u32)
+    alu_run(mut cpu, b"\xc7\x14") // li.zero_hi r15 = 0
+    assert cpu.get_r(15u64) == 0u32
+
+    cpu.set_r(0u64, 1u32)
+    cpu.set_r(1u64, 2u32)
+    alu_run(mut cpu, b"\x80\x14") // li.zero_pair pair0 = 0
+    assert cpu.get_r(0u64) == 0u32 && cpu.get_r(1u64) == 0u32
+    cpu.set_r(14u64, 3u32)
+    cpu.set_r(15u64, 4u32)
+    alu_run(mut cpu, b"\x8e\x14") // li.zero_pair pair7 = 0
+    assert cpu.get_r(14u64) == 0u32 && cpu.get_r(15u64) == 0u32
+
+    // li.byte r3.b2 = 0xAB preserves the other bytes.
+    cpu.set_r(3u64, 0x11223344u32)
+    alu_run(mut cpu, enc_li_byte(3u32, 2u32, 0xABu32))
+    assert cpu.get_r(3u64) == 0x11AB3344u32
+
+    // li.half r5.h = 0xBEEF, r5.l = 0x5678.
+    cpu.set_r(5u64, 0x11223344u32)
+    alu_run(mut cpu, enc_li_half(5u32, 1u32, 0xBEEFu32))
+    assert cpu.get_r(5u64) == 0xBEEF3344u32
+    alu_run(mut cpu, enc_li_half(5u32, 0u32, 0x5678u32))
+    assert cpu.get_r(5u64) == 0xBEEF5678u32
+
+    // mov.half r2.l = r3.h; mov.half r2.h = r3.l.
+    cpu.set_r(2u64, 0xAABBCCDDu32)
+    cpu.set_r(3u64, 0x11223344u32)
+    alu_run(mut cpu, enc_mov_half(2u32, 0u32, 3u32, 1u32))
+    assert cpu.get_r(2u64) == 0xAABB1122u32
+    alu_run(mut cpu, enc_mov_half(2u32, 1u32, 3u32, 0u32))
+    assert cpu.get_r(2u64) == 0x33441122u32
+    assert cpu.flags == 0x5u8
+
+    // mov.pair pair3 = pair0.
+    cpu.set_r(0u64, 0x12345678u32)
+    cpu.set_r(1u64, 0x9ABCDEF0u32)
+    cpu.set_r(6u64, 0u32)
+    cpu.set_r(7u64, 0u32)
+    alu_run(mut cpu, b"\x06\x15")
+    assert cpu.get_r(6u64) == 0x12345678u32
+    assert cpu.get_r(7u64) == 0x9ABCDEF0u32
+
+    // cc.set writes only C.
+    cpu.flags = 0xDu8
+    alu_run(mut cpu, b"\x00\x14")
+    assert cpu.flags == 0xDu8 // C was clear? 0xD = N Z V, wait 0xD has C=0 already
+    cpu.flags = 0xBu8 // N C V
+    alu_run(mut cpu, b"\x00\x14") // cc = 0 clears C
+    assert cpu.flags == 0x9u8
+    alu_run(mut cpu, b"\x01\x14") // cc = 1 sets C
+    assert cpu.flags == 0xBu8
+
+    // or.bit writes N/Z and keeps C/V.
+    cpu.set_r(0u64, 0u32)
+    cpu.flags = 0x3u8 // C | V
+    alu_run(mut cpu, b"\x30\x20") // r0 |= 1
+    assert cpu.get_r(0u64) == 1u32
+    assert cpu.flags == 0x3u8
+    cpu.set_r(0u64, 0x80000000u32)
+    alu_run(mut cpu, b"\x30\x20")
+    assert cpu.get_r(0u64) == 0x80000001u32
+    assert cpu.flags == 0xBu8 // N | C | V
+
+    // popcnt.rr changes nothing; popcnt.r_pair copies the low half of the low register.
+    cpu.set_r(0u64, 0x12345678u32)
+    cpu.set_r(1u64, 0x9ABCDEF0u32)
+    cpu.flags = 0xAu8
+    alu_run(mut cpu, b"\x70\xe0\xc0\x00")
+    assert cpu.get_r(0u64) == 0x12345678u32 && cpu.get_r(1u64) == 0x9ABCDEF0u32
+    assert cpu.flags == 0xAu8
+    cpu.set_r(5u64, 0xAAAA5555u32)
+    alu_run(mut cpu, b"\x6c\xe0\x00\x52") // r5 = popcnt(pair1) -> low half of r2
+    // pair1 low register is r2, which was not set here (0 after reset above? set it)
+    cpu.set_r(2u64, 0xFFFFBEEFu32)
+    alu_run(mut cpu, b"\x6c\xe0\x00\x52")
+    assert cpu.get_r(5u64) == 0xAAAABEEFu32
+    assert cpu.flags == 0xAu8
+}
+
+test "alu bitfields and edge clipping" {
+    let cpu: Cpu = Cpu.new(0u8)
+
+    // insert l=0 changes nothing but still writes N/Z.
+    cpu.set_r(0u64, 0x12345678u32)
+    cpu.set_r(1u64, 0xFFFFFFFFu32)
+    cpu.flags = 0xFu8
+    alu_run(mut cpu, enc_field_rrii(0u32, 0u32, 1u32, 0u32, 0u32))
+    assert cpu.get_r(0u64) == 0x12345678u32
+    assert cpu.flags == 0x3u8 // N=0 Z=0, C|V kept
+
+    // insert p=4 l=8 from src 0xA5 into 0 -> 0xA50.
+    cpu.set_r(0u64, 0u32)
+    cpu.set_r(1u64, 0xA5u32)
+    alu_run(mut cpu, enc_field_rrii(0u32, 0u32, 1u32, 4u32, 8u32))
+    assert cpu.get_r(0u64) == 0xA50u32
+    assert cpu.flags == 0x3u8
+
+    // Field clipped at bit 31: p=30 l=8 copies only src bits 0..1.
+    cpu.set_r(0u64, 0xFFFFFFFFu32)
+    cpu.set_r(1u64, 0x00000001u32)
+    alu_run(mut cpu, enc_field_rrii(0u32, 0u32, 1u32, 30u32, 8u32))
+    assert cpu.get_r(0u64) == 0x7FFFFFFFu32
+
+    // uextra p=30 l=8 clipped to 2 bits.
+    cpu.set_r(1u64, 0xC0000000u32)
+    alu_run(mut cpu, enc_field_rrii(1u32, 0u32, 1u32, 30u32, 8u32))
+    assert cpu.get_r(0u64) == 3u32
+
+    // sextra p=28 l=8: missing high bits read 0, so 0x8 is positive 8 (no bit 7).
+    cpu.set_r(1u64, 0x80000000u32)
+    alu_run(mut cpu, enc_field_rrii(2u32, 0u32, 1u32, 28u32, 8u32))
+    assert cpu.get_r(0u64) == 8u32
+    // sextra p=28 l=4 of 0xF0000000 -> -1.
+    cpu.set_r(1u64, 0xF0000000u32)
+    alu_run(mut cpu, enc_field_rrii(2u32, 0u32, 1u32, 28u32, 4u32))
+    assert cpu.get_r(0u64) == 0xFFFFFFFFu32
+
+    // Register p/l variants: t bits 12:8 = p, bits 4:0 = l.
+    cpu.set_r(1u64, 0u32)
+    cpu.set_r(2u64, 0xA5u32)
+    cpu.set_r(3u64, 0x0408u32)
+    alu_run(mut cpu, enc_field_rrriirii(0u32, 1u32, 2u32, 3u32))
+    assert cpu.get_r(1u64) == 0xA50u32
+
+    cpu.set_r(1u64, 0xC0000000u32)
+    alu_run(mut cpu, enc_field_rrriirii(1u32, 4u32, 1u32, 3u32)) // uextra p=4 l=8 -> low byte 0
+    assert cpu.get_r(4u64) == 0u32
+    cpu.set_r(3u64, 0x1E08u32) // p=30, l=8
+    alu_run(mut cpu, enc_field_rrriirii(2u32, 5u32, 1u32, 3u32))
+    assert cpu.get_r(5u64) == 3u32
+}
+
+test "alu shifts flags and edge counts" {
+    let cpu: Cpu = Cpu.new(0u8)
+
+    // lsl immediate raw 0 means 32: result 0, carry = bit 0, V kept.
+    cpu.set_r(1u64, 0x80000001u32)
+    cpu.flags = 0x9u8 // N | V
+    alu_run(mut cpu, enc_shift_rri(0u32, 0u32, 1u32, 0u32))
+    assert cpu.get_r(0u64) == 0u32
+    assert cpu.flags == 0x7u8 // Z | C | V
+
+    // lsr immediate raw 0 means 32: result 0, carry = bit 31.
+    cpu.set_r(1u64, 0x80000000u32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shift_rri(1u32, 0u32, 1u32, 0u32))
+    assert cpu.get_r(0u64) == 0u32
+    assert cpu.flags == 0x7u8
+
+    // asr uses sign fill and carry is the last bit shifted out.
+    cpu.set_r(1u64, 0x80000000u32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shift_rri(2u32, 0u32, 1u32, 1u32))
+    assert cpu.get_r(0u64) == 0xC0000000u32
+    assert cpu.flags == 0x9u8 // N | V
+
+    // lsl carry out of bit 31.
+    cpu.set_r(1u64, 0xFFFFFFFFu32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shift_rri(0u32, 0u32, 1u32, 1u32))
+    assert cpu.get_r(0u64) == 0xFFFFFFFEu32
+    assert cpu.flags == 0xBu8 // N | C | V
+
+    // shl3 saturates signed; positive and negative.
+    cpu.set_r(1u64, 0x40000000u32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shift_rri(3u32, 0u32, 1u32, 2u32))
+    assert cpu.get_r(0u64) == 0x7FFFFFFFu32
+    assert cpu.flags == 0x3u8 // C | V (carry bit30 set)
+    cpu.set_r(1u64, 0x80000000u32)
+    cpu.flags = 0u8
+    alu_run(mut cpu, enc_shift_rri(3u32, 0u32, 1u32, 1u32))
+    assert cpu.get_r(0u64) == 0x80000000u32
+    assert cpu.flags == 0xAu8 // N | C
+
+    // Register shift count >= 32 shifts all out; count 0 keeps carry.
+    cpu.set_r(1u64, 1u32)
+    cpu.set_r(2u64, 32u32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, b"\xc8\xe1\x10\x02") // lsl.rrr r0 = r1 << r2
+    assert cpu.get_r(0u64) == 0u32
+    assert cpu.flags == 0x7u8
+    cpu.set_r(2u64, 0u32)
+    cpu.flags = 0x1u8
+    cpu.set_r(1u64, 0xFFFFFFFFu32)
+    alu_run(mut cpu, b"\xc8\xe1\x10\x02")
+    assert cpu.get_r(0u64) == 0xFFFFFFFFu32
+    assert cpu.flags == 0x9u8 // N kept? N=1, Z=0, C old=0, V=1 => 9
+
+    // ror writes N/Z only, keeps C/V; raw 0 means 32 (identity).
+    cpu.set_r(0u64, 1u32)
+    cpu.set_r(1u64, 1u32)
+    cpu.flags = 0x9u8 // N | V
+    alu_run(mut cpu, b"\xc4\xe1\x00\x00")
+    assert cpu.get_r(0u64) == 1u32
+    assert cpu.flags == 0x1u8 // N/Z recomputed (0,0), C/V kept
+    alu_run(mut cpu, b"\xc4\xe1\x11\x00") // r0 = r1 <> 1
+    assert cpu.get_r(0u64) == 0x80000000u32
+    assert cpu.flags == 0x9u8 // N | V
+
+    // cycc.rri r0 = r0 <c> 1 with x=0, C=1 -> 0x80000000, C=0.
+    cpu.set_r(0u64, 0u32)
+    cpu.flags = 0x3u8 // C | V
+    alu_run(mut cpu, b"\xc4\xe1\x01\x08")
+    assert cpu.get_r(0u64) == 0x80000000u32
+    assert cpu.flags == 0x9u8 // N | V (C cleared)
+
+    // xchg: positive count shift left, negative count right zero fill, 0 keeps C.
+    cpu.set_r(1u64, 0x40000000u32)
+    cpu.set_r(2u64, 1u32)
+    cpu.flags = 0u8
+    alu_run(mut cpu, b"\xcc\xe1\x12\x02") // r0 = r1 >< r2
+    assert cpu.get_r(0u64) == 0x80000000u32
+    assert cpu.flags == 0x8u8 // N
+    cpu.set_r(1u64, 0x40000000u32)
+    cpu.set_r(2u64, 63u32) // -1
+    cpu.flags = 0u8
+    alu_run(mut cpu, b"\xcc\xe1\x12\x02")
+    assert cpu.get_r(0u64) == 0x20000000u32
+    assert cpu.flags == 0u8
+    cpu.set_r(1u64, 0x80000000u32)
+    cpu.set_r(2u64, 0u32)
+    cpu.flags = 0xBu8 // N C V
+    alu_run(mut cpu, b"\xcc\xe1\x12\x02")
+    assert cpu.get_r(0u64) == 0x80000000u32
+    assert cpu.flags == 0xBu8
+
+    // lane forms write no flags.
+    cpu.set_r(0u64, 0x80FF7F01u32)
+    cpu.flags = 0x6u8
+    alu_run(mut cpu, enc_lsr_vb(1u32, 0u32, 2u32))
+    assert cpu.get_r(1u64) == 0x203F1F00u32
+    assert cpu.flags == 0x6u8
+
+    cpu.set_r(0u64, 0x00008000u32)
+    cpu.set_r(1u64, 0x0001FFFFu32)
+    cpu.flags = 0xAu8
+    alu_run(mut cpu, enc_asr_vh(1u32, 0u32, 1u32))
+    assert cpu.get_r(2u64) == 0x0000C000u32
+    assert cpu.get_r(3u64) == 0x00010000u32
+    assert cpu.flags == 0xAu8
+}
+
+test "alu pair shifts and shiftr" {
+    let cpu: Cpu = Cpu.new(0u8)
+
+    // lsl.pair.i raw 0 means 64: only C is written (N/Z/V kept).
+    cpu.set_r(0u64, 1u32)
+    cpu.set_r(1u64, 0u32)
+    cpu.flags = 0x9u8 // N | V
+    alu_run(mut cpu, enc_pair_i(0xD0u8, 0xE1u8, 0u32, 0u32))
+    assert cpu.get_r(0u64) == 0u32 && cpu.get_r(1u64) == 0u32
+    assert cpu.flags == 0xBu8 // N | C | V (Z not set)
+
+    // lsl.pair.i by 1.
+    cpu.set_r(0u64, 1u32)
+    cpu.set_r(1u64, 0u32)
+    cpu.flags = 0x8u8 // N, C clear
+    alu_run(mut cpu, enc_pair_i(0xD0u8, 0xE1u8, 0u32, 1u32))
+    assert cpu.get_r(0u64) == 2u32 && cpu.get_r(1u64) == 0u32
+    assert cpu.flags == 0x8u8
+
+    // ror.pi raw 0 (64) leaves pair and C unchanged.
+    cpu.set_r(0u64, 0x80000001u32)
+    cpu.set_r(1u64, 0x00000002u32)
+    cpu.flags = 0x5u8 // Z | C
+    alu_run(mut cpu, enc_pair_i(0xD4u8, 0xE1u8, 0u32, 0u32))
+    assert cpu.get_r(0u64) == 0x80000001u32 && cpu.get_r(1u64) == 0x00000002u32
+    assert cpu.flags == 0x5u8
+
+    // cycc.pr rotates the 65-bit (carry, pair) right by the low 8 bits of r2.
+    cpu.set_r(0u64, 0u32)
+    cpu.set_r(1u64, 0u32)
+    cpu.set_r(2u64, 1u32)
+    cpu.flags = 0xFu8
+    alu_run(mut cpu, enc_cycc_pr(0u32, 2u32))
+    assert cpu.get_r(0u64) == 0u32 && cpu.get_r(1u64) == 0x80000000u32
+    assert cpu.flags == 0xDu8 // N | Z | V kept, C cleared
+
+    // shiftr.rpi.mode: x=1 >> 1 ties -> up=1, zero=0.
+    cpu.set_r(0u64, 1u32)
+    cpu.set_r(1u64, 0u32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shiftr_rpi(4u32, 0u32, 0u32, 1u32, 0u32))
+    assert cpu.get_r(4u64) == 1u32
+    assert cpu.flags == 0x3u8 // C | V
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shiftr_rpi(4u32, 0u32, 0u32, 1u32, 3u32))
+    assert cpu.get_r(4u64) == 0u32
+    assert cpu.flags == 0x7u8 // Z | C | V
+
+    // Arithmetic -1 >>> 1 tie: round (away from zero) keeps -1.
+    cpu.set_r(0u64, 0xFFFFFFFFu32)
+    cpu.set_r(1u64, 0xFFFFFFFFu32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shiftr_rpi(4u32, 0u32, 1u32, 1u32, 2u32))
+    assert cpu.get_r(4u64) == 0xFFFFFFFFu32
+    assert cpu.flags == 0xBu8 // N | C | V
+
+    // Register count clamps to 64. Logical x == 2^63 tie even -> 0, C=bit63.
+    cpu.set_r(0u64, 0u32)
+    cpu.set_r(1u64, 0x80000000u32)
+    cpu.set_r(2u64, 0xFFu32)
+    cpu.flags = 0x1u8
+    alu_run(mut cpu, enc_shiftr_rpr(4u32, 0u32, 0u32, 2u32, 1u32))
+    assert cpu.get_r(4u64) == 0u32
+    assert cpu.flags == 0x7u8 // Z | C | V
+
+    // Arithmetic shift by 64 of i64 min: tie at -0.5, round away from zero -> -1.
+    cpu.set_r(0u64, 0u32)
+    cpu.set_r(1u64, 0x80000000u32)
+    cpu.set_r(2u64, 64u32)
+    cpu.flags = 0u8
+    alu_run(mut cpu, enc_shiftr_rpr(4u32, 0u32, 1u32, 2u32, 2u32))
+    assert cpu.get_r(4u64) == 0xFFFFFFFFu32
+    assert cpu.flags == 0xAu8 // N | C
+
+    // Arithmetic shift by 64 of -1 rounds to 0 in round mode.
+    cpu.set_r(0u64, 0xFFFFFFFFu32)
+    cpu.set_r(1u64, 0xFFFFFFFFu32)
+    cpu.flags = 0u8
+    alu_run(mut cpu, enc_shiftr_rpr(4u32, 0u32, 1u32, 2u32, 2u32))
+    assert cpu.get_r(4u64) == 0u32
+    assert cpu.flags == 0x6u8 // Z | C
+}
+
+test "alu arithmetic sp adds and carry forms" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.sp = 0x100u32
+    cpu.flags = 0x5u8
+    alu_run(mut cpu, b"\xe2\x9f") // sp += -4
+    assert cpu.sp == 0xFCu32
+    assert cpu.flags == 0x5u8
+    alu_run(mut cpu, b"\xf0\xe8\xfc\x1f") // sp += -4 (long)
+    assert cpu.sp == 0xF8u32
+    assert cpu.flags == 0x5u8
+    cpu.set_r(0u64, 0u32)
+    alu_run(mut cpu, b"\xe8\x9f") // r0 = sp + 127
+    assert cpu.get_r(0u64) == 0xF8u32 + 127u32
+    assert cpu.flags == 0x5u8
+    alu_run(mut cpu, b"\xf8\xe8\xff\x0f") // r0 = sp + 4095 (low 12 bits)
+    assert cpu.get_r(0u64) == 0xF8u32 + 0xFFFu32
+    assert cpu.flags == 0x5u8
+
+    // addc/subc all flags including carry-in.
+    cpu.set_r(2u64, 0xFFFFFFFFu32)
+    cpu.set_r(3u64, 0u32)
+    cpu.flags = 0x2u8 // C=1
+    alu_run(mut cpu, b"\xb8\xe0\x20\x13") // r1 = r2 + r3 + c
+    assert cpu.get_r(1u64) == 0u32
+    assert cpu.flags == 0x6u8 // Z | C
+    cpu.set_r(2u64, 3u32)
+    cpu.set_r(3u64, 3u32)
+    cpu.flags = 0u8 // C=0 -> borrow in
+    alu_run(mut cpu, b"\xb8\xe0\x22\x13") // r1 = r2 - r3 - !c = -1
+    assert cpu.get_r(1u64) == 0xFFFFFFFFu32
+    assert cpu.flags == 0x8u8 // N (borrow, so C=0)
+    cpu.set_r(2u64, 5u32)
+    cpu.set_r(3u64, 3u32)
+    cpu.flags = 0x2u8 // C=1
+    alu_run(mut cpu, b"\xb8\xe0\x22\x13") // 5 - 3 = 2, C=1
+    assert cpu.get_r(1u64) == 2u32
+    assert cpu.flags == 0x2u8
+
+    // add.brev reverses operands and result, full flags.
+    cpu.set_r(1u64, 1u32)
+    cpu.set_r(2u64, 1u32)
+    cpu.flags = 0u8
+    alu_run(mut cpu, b"\xb0\xe0\x00\x12") // r1 += r2 (brev)
+    assert cpu.get_r(1u64) == 0u32
+    assert cpu.flags == 0x7u8 // Z | C | V
+
+    // ext.l.s writes N/Z and keeps C/V.
+    cpu.set_r(1u64, 0x00008001u32)
+    cpu.flags = 0x3u8 // C | V
+    alu_run(mut cpu, b"\x98\x17") // r0 = r1.l (s)
+    assert cpu.get_r(0u64) == 0xFFFF8001u32
+    assert cpu.flags == 0xBu8 // N | C | V
+}

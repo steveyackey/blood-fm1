@@ -1,9 +1,934 @@
-// DSP group. Filled by a later semantic agent.
-// Contract: return Outcome.Gap { form } before touching state for any form
-// not implemented here.
+// DSP group: saturating/abs/minmax, packed lanes, shifts, packing, compares.
+// Forms owned by the multiply/FPU agents (ids starting mul/madd/msub/sum/
+// sad4/add4 and copex.*) return Gap here and are handled in their groups.
+//
+// Semantics follow pi32v2-isa tools/hwtest/semantics/{q,r,p}.py and
+// cpu-spec.md §3; flags are preserved unless the model says otherwise.
 
 namespace groups.dsp
 
+// ---------------------------------------------------------------------------
+// Field and value helpers.
+
+priv fn f_reg(dec: isa.Decoded, name: u8) -> u64 {
+    match isa.field_named(dec, name) {
+        .Some(f) => {
+            if f.kind == isa.KIND_PAIR {
+                (f.value.to_u64() & 7u64) * 2u64
+            } else {
+                f.value.to_u64()
+            }
+        }
+        .None => 0u64
+    }
+}
+
+priv fn f_imm(dec: isa.Decoded, name: u8) -> i64 {
+    match isa.field_named(dec, name) {
+        .Some(f) => f.value,
+        .None => 0i64
+    }
+}
+
+priv fn f_enum(dec: isa.Decoded, name: u8) -> u32 {
+    match isa.field_named(dec, name) {
+        .Some(f) => f.value.to_u32(),
+        .None => 0u32
+    }
+}
+
+priv fn f_pair_regs(dec: isa.Decoded, name: u8) -> (u64, u64) {
+    let raw: u64 = match isa.field_named(dec, name) {
+        .Some(f) => f.value.to_u64(),
+        .None => 0u64
+    }
+    let pair: u64 = raw >> 2u64
+    (2u64 * pair + ((raw >> 1u64) & 1u64), 2u64 * pair + (raw & 1u64))
+}
+
+priv fn pair64(st: cpu.Cpu, low: u64) -> u64 {
+    st.get_r(low).to_u64() | (st.get_r(low + 1u64).to_u64() << 32u64)
+}
+
+priv fn half_val(v: u32, high: bool) -> u32 {
+    if high { (v >> 16u32) & 0xFFFFu32 } else { v & 0xFFFFu32 }
+}
+
+priv fn write_half(mut st: cpu.Cpu, reg: u64, high: bool, v: u32) {
+    if high {
+        st.write_r_high_half(reg, v & 0xFFFFu32)
+    } else {
+        st.write_r_low_half(reg, v & 0xFFFFu32)
+    }
+}
+
+priv fn low32(x: i64) -> u32 {
+    (x.to_u64() & 0xFFFFFFFFu64).to_u32()
+}
+
+@overflow(wrap)
+priv fn sext(v: u64, bits: u32) -> i64 {
+    if bits >= 64u32 {
+        return v.to_i64()
+    }
+    let mask: u64 = (1u64 << bits.to_u64()) - 1u64
+    let x: u64 = v & mask
+    let sign_bit: u64 = 1u64 << (bits - 1u32).to_u64()
+    if (x & sign_bit) != 0u64 {
+        x.to_i64() - (1i64 << bits.to_i64())
+    } else {
+        x.to_i64()
+    }
+}
+
+@overflow(wrap)
+priv fn sat_i64(x: i64, bits: u32) -> i64 {
+    let lo: i64 = -(1i64 << (bits - 1u32).to_i64())
+    let hi: i64 = (1i64 << (bits - 1u32).to_i64()) - 1i64
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@overflow(wrap)
+priv fn usat_i64(x: i64, bits: u32) -> i64 {
+    let hi: i64 = (1i64 << bits.to_i64()) - 1i64
+    if x < 0i64 { 0i64 } else if x > hi { hi } else { x }
+}
+
+priv fn nz_bits(result: u64, bits: u32) -> u8 {
+    let mask: u64 = if bits >= 32u32 { 0xFFFFFFFFu64 } else { (1u64 << bits.to_u64()) - 1u64 }
+    let x: u64 = result & mask
+    let f: u8 = 0u8
+    if x == 0u64 { f = f | cpu.FLAG_Z }
+    let sb: u64 = 1u64 << (bits - 1u32).to_u64()
+    if (x & sb) != 0u64 { f = f | cpu.FLAG_N }
+    f
+}
+
+// Signed saturating left shift within `bits` (bits <= 32), by unsigned n.
+@overflow(wrap)
+priv fn sat_shl_signed(val: i64, n: u32, bits: u32) -> i64 {
+    if n == 0u32 { return val }
+    if val == 0i64 { return 0i64 }
+    let maxv: i64 = (1i64 << (bits - 1u32).to_i64()) - 1i64
+    let minv: i64 = -(1i64 << (bits - 1u32).to_i64())
+    if n >= bits {
+        if val > 0i64 { return maxv } else { return minv }
+    }
+    let max_thresh: i64 = maxv >> n.to_i64()
+    if val > max_thresh { return maxv }
+    let min_thresh: i64 = -(1i64 << (bits - 1u32 - n).to_i64())
+    if val < min_thresh { return minv }
+    val << n.to_i64()
+}
+
+// DSP lane add/sub with a mode 0..7 ((usat),(ssat),(usat,x2),(ssat,x2),
+// (uavg),(savg),(rnd,uavg),(rnd,savg)).
+@overflow(wrap)
+priv fn lane_op(a_in: u64, b_in: u64, sign: i64, mode: u32, bits: u32) -> u32 {
+    let is_signed: bool = mode == 1u32 || mode == 3u32 || mode == 5u32 || mode == 7u32
+    let x2: bool = mode == 2u32 || mode == 3u32
+    let average: bool = mode >= 4u32
+    let rnd: bool = mode == 6u32 || mode == 7u32
+    let a_i: i64 = if is_signed { sext(a_in, bits) } else { a_in.to_i64() }
+    let b_i: i64 = if is_signed { sext(b_in, bits) } else { b_in.to_i64() }
+    let t: i64 = if sign > 0i64 { a_i + b_i } else { a_i - b_i }
+    if !average {
+        if x2 {
+            t = t * 2i64
+            if sign < 0i64 && !is_signed && t >= (1i64 << bits.to_i64()) {
+                t = 0i64
+            }
+        }
+        if is_signed {
+            t = sat_i64(t, bits)
+        } else {
+            t = usat_i64(t, bits)
+        }
+    } else {
+        if rnd { t = t + 1i64 }
+        t = t >> 1i64
+    }
+    let mask: u64 = if bits >= 64u32 {
+        0xFFFFFFFFFFFFFFFFu64
+    } else {
+        (1u64 << bits.to_u64()) - 1u64
+    }
+    (t.to_u64() & mask).to_u32()
+}
+
+// shift_lane: kind 0 lsl, 1 shl3, 2 lsr, 3 asr (r.py shift_lane).
+@overflow(wrap)
+priv fn shift_lane(kind: u32, v: u32, n: u32, bits: u32) -> u32 {
+    let mask: u32 = if bits >= 32u32 { 0xFFFFFFFFu32 } else { (1u32 << bits) - 1u32 }
+    let val: u32 = v & mask
+    if kind == 0u32 {
+        if n < bits { (val << n) & mask } else { 0u32 }
+    } else if kind == 2u32 {
+        if n < bits { val >> n } else { 0u32 }
+    } else if kind == 3u32 {
+        let s: i64 = sext(val.to_u64(), bits)
+        let k: u32 = if n < bits { n } else { bits }
+        let r: i64 = s >> k.to_i64()
+        (r.to_u64() & mask.to_u64()).to_u32()
+    } else {
+        let s: i64 = sext(val.to_u64(), bits)
+        let r: i64 = sat_shl_signed(s, n, bits)
+        (r.to_u64() & mask.to_u64()).to_u32()
+    }
+}
+
+@overflow(wrap)
+priv fn plain_shift_pair(x: u64, n: i64) -> u64 {
+    if n > 0i64 {
+        x << n.to_u64()
+    } else if n < 0i64 {
+        let k: i64 = -n
+        if k >= 64i64 { 0u64 } else { x >> k.to_u64() }
+    } else {
+        x
+    }
+}
+
+@overflow(wrap)
+priv fn sat_shift_pair(x: u64, n: i64) -> u64 {
+    let val: i64 = x.to_i64()
+    let maxv: i64 = 9223372036854775807i64
+    let minv: i64 = -9223372036854775807i64 - 1i64
+    let res: i64 = if n == 0i64 {
+        val
+    } else if n > 0i64 {
+        let k: u32 = n.to_u32()
+        if val == 0i64 {
+            0i64
+        } else if val > 0i64 {
+            if val > (maxv >> k.to_i64()) { maxv } else { val << k.to_i64() }
+        } else {
+            let min_thresh: i64 = -(1i64 << (63u32 - k).to_i64())
+            if val < min_thresh { minv } else { val << k.to_i64() }
+        }
+    } else {
+        let k: i64 = -n
+        if k >= 63i64 {
+            if val < 0i64 { -1i64 } else { 0i64 }
+        } else {
+            val >> k
+        }
+    }
+    res.to_u64()
+}
+
+@overflow(wrap)
+priv fn xchg_lane16(src: u32, n: i64, sat: bool) -> u32 {
+    let raw: u32 = src & 0xFFFFu32
+    if !sat {
+        if n > 0i64 {
+            (raw << n.to_u32()) & 0xFFFFu32
+        } else if n < 0i64 {
+            let k: i64 = -n
+            if k >= 16i64 { 0u32 } else { raw >> k.to_u32() }
+        } else {
+            raw
+        }
+    } else {
+        let v: i64 = sext(raw.to_u64(), 16u32)
+        let r: i64 = if n > 0i64 {
+            sat_shl_signed(v, n.to_u32(), 16u32)
+        } else if n < 0i64 {
+            v >> (-n)
+        } else {
+            v
+        }
+        (r.to_u64() & 0xFFFFu64).to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exec.
+
+@overflow(wrap)
 pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
-    cpu.Outcome.Gap { form: isa.form_id(dec.base) }
+    let id: str = isa.form_id(dec.base)
+
+    // Unnamed compare encodings reset the chip on hardware (likely illegal).
+    if id.contains(".unknown") {
+        return cpu.Outcome.Fault { kind: cpu.EXC_ILLEGAL, addr: 0u32 }
+    }
+
+    // ---- sat8 / sat16 / vsat16 ----
+    if id == "sat8.u.rhrh" || id == "sat8.s.rhrh" {
+        let r: u64 = f_reg(dec, 'r')
+        let dn: u32 = f_enum(dec, 'n')
+        let s: u64 = f_reg(dec, 's')
+        let sm: u32 = f_enum(dec, 'm')
+        let src: u32 = half_val(st.get_r(s), sm != 0u32)
+        let is_signed: bool = id == "sat8.s.rhrh"
+        let x: i64 = if is_signed { sext(src.to_u64(), 16u32) } else { src.to_i64() }
+        let y: i64 = if is_signed { sat_i64(x, 8u32) } else { usat_i64(x, 8u32) }
+        write_half(mut st, r, dn != 0u32, y.to_u32())
+        st.write_flags(nz_bits(y.to_u64(), 16u32), cpu.FLAG_N | cpu.FLAG_Z)
+        return cpu.Outcome.Continue
+    }
+    if id == "sat16.u.rr" || id == "sat16.s.rr" || id == "sat8.u.rr" || id == "sat8.s.rr" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let is_signed: bool = id == "sat16.s.rr" || id == "sat8.s.rr"
+        let raw: u32 = st.get_r(s)
+        let x: i64 = if is_signed { sext(raw.to_u64(), 32u32) } else { raw.to_i64() }
+        let y: i64 = if is_signed { sat_i64(x, 16u32) } else { usat_i64(x, 16u32) }
+        st.write_r(r, low32(y))
+        st.write_flags(nz_bits(y.to_u64(), 32u32), cpu.FLAG_N | cpu.FLAG_Z)
+        return cpu.Outcome.Continue
+    }
+    if id == "vsat16.u.rp" || id == "vsat16.s.rp" {
+        let r: u64 = f_reg(dec, 'r')
+        let p: u64 = f_reg(dec, 'p')
+        let pval: u64 = pair64(st, p)
+        let is_signed: bool = id == "vsat16.s.rp"
+        let out: u32 = 0u32
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let h: u64 = (pval >> (16u64 * k)) & 0xFFFFu64
+            let y: i64 = if is_signed {
+                sat_i64(sext(h, 16u32), 8u32)
+            } else {
+                usat_i64(h.to_i64(), 8u32)
+            }
+            let b: u32 = (y.to_u64() & 0xFFu64).to_u32()
+            out = out | (b << (8u32 * k.to_u32()))
+            k = k + 1u64
+        }
+        st.write_r(r, out)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- xchg ----
+    if id == "xchg.pr" || id == "xchg.pr.sat" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let pval: u64 = pair64(st, r)
+        let cnt: u64 = (st.get_r(s) & 0x7Fu32).to_u64()
+        let n: i64 = sext(cnt, 7u32)
+        let is_sat: bool = id == "xchg.pr.sat"
+        let y: u64 = if is_sat { sat_shift_pair(pval, n) } else { plain_shift_pair(pval, n) }
+        let carry: bool = if n == 0i64 {
+            (st.flags & cpu.FLAG_C) != 0u8
+        } else {
+            let sh: u64 = if n > 0i64 {
+                (64i64 - n).to_u64()
+            } else {
+                (-n - 1i64).to_u64()
+            }
+            let shm: u64 = if sh >= 64u64 { 63u64 } else { sh }
+            ((pval >> shm.to_u32()) & 1u64) != 0u64
+        }
+        st.write_r(r, low32(y.to_i64()))
+        st.write_r(r + 1u64, (y >> 32u64).to_u32())
+        st.write_flags(if carry { cpu.FLAG_C } else { 0u8 }, cpu.FLAG_C)
+        return cpu.Outcome.Continue
+    }
+    if id == "xchg.rhrhr" || id == "xchg.rhrhr.sat" {
+        let r: u64 = f_reg(dec, 'r')
+        let dn: u32 = f_enum(dec, 'n')
+        let s: u64 = f_reg(dec, 's')
+        let sm: u32 = f_enum(dec, 'm')
+        let t: u64 = f_reg(dec, 't')
+        let src: u32 = half_val(st.get_r(s), sm != 0u32)
+        let cnt: u64 = (st.get_r(t) & 0x1Fu32).to_u64()
+        let n: i64 = sext(cnt, 5u32)
+        let y: u32 = xchg_lane16(src, n, id == "xchg.rhrhr.sat")
+        write_half(mut st, r, dn != 0u32, y)
+        return cpu.Outcome.Continue
+    }
+    if id == "xchg.rrr.sat" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let t: u64 = f_reg(dec, 't')
+        let src: u32 = st.get_r(s)
+        let cnt: u64 = (st.get_r(t) & 0x3Fu32).to_u64()
+        let n: i64 = sext(cnt, 6u32)
+        let v: i64 = sext(src.to_u64(), 32u32)
+        let res: i64 = if n > 0i64 {
+            sat_shl_signed(v, n.to_u32(), 32u32)
+        } else if n < 0i64 {
+            v >> (-n)
+        } else {
+            v
+        }
+        let y: u32 = low32(res)
+        let carry: bool = if n == 0i64 {
+            (st.flags & cpu.FLAG_C) != 0u8
+        } else {
+            let sh: u64 = if n > 0i64 {
+                (32i64 - n).to_u64()
+            } else {
+                (-n - 1i64).to_u64()
+            }
+            ((src.to_u64() >> sh.to_u32()) & 1u64) != 0u64
+        }
+        st.write_r(r, y)
+        let f: u8 = (st.flags & cpu.FLAG_V)
+            | (if carry { cpu.FLAG_C } else { 0u8 })
+            | nz_bits(y.to_u64(), 32u32)
+        st.write_flags(f, cpu.FLAG_N | cpu.FLAG_Z | cpu.FLAG_C)
+        return cpu.Outcome.Continue
+    }
+    if id == "xchg.v.rrr" || id == "xchg.rrr.sat.v" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let t: u64 = f_reg(dec, 't')
+        let src: u32 = st.get_r(s)
+        let cnt: u64 = (st.get_r(t) & 0x1Fu32).to_u64()
+        let n: i64 = sext(cnt, 5u32)
+        let sat: bool = id == "xchg.rrr.sat.v"
+        let lo: u32 = xchg_lane16(src & 0xFFFFu32, n, sat)
+        let hi: u32 = xchg_lane16((src >> 16u32) & 0xFFFFu32, n, sat)
+        st.write_r(r, lo | (hi << 16u32))
+        return cpu.Outcome.Continue
+    }
+
+    // ---- lsr.s/u.rpi / rpr (64-bit pair to saturated 32-bit result) ----
+    if id.starts_with("lsr.u.") || id.starts_with("lsr.s.") {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let pval: u64 = pair64(st, s)
+        let imm: bool = id.ends_with(".rpi")
+        let n: u64 = if imm {
+            f_imm(dec, 'n').to_u64()
+        } else {
+            (st.get_r(f_reg(dec, 't')) & 0xFFu32).to_u64()
+        }
+        let is_signed: bool = id.starts_with("lsr.s.")
+        let t: u32 = 0u32
+        if is_signed {
+            let km: u64 = if n < 63u64 { n } else { 63u64 }
+            let sv: i64 = pval.to_i64() >> km.to_i64()
+            let y: i64 = sat_i64(sv, 32u32)
+            t = low32(y)
+        } else {
+            let shifted: u64 = if n < 64u64 { pval >> n.to_u32() } else { 0u64 }
+            let y: u64 = if shifted > 0xFFFFFFFFu64 { 0xFFFFFFFFu64 } else { shifted }
+            t = y.to_u32()
+        }
+        let carry: bool = if n == 0u64 {
+            false
+        } else {
+            let kc: u64 = if n < 64u64 { n - 1u64 } else { 63u64 }
+            ((pval >> kc.to_u32()) & 1u64) != 0u64
+        }
+        st.write_r(r, t)
+        let f: u8 = (st.flags & cpu.FLAG_V)
+            | (if carry { cpu.FLAG_C } else { 0u8 })
+            | nz_bits(t.to_u64(), 32u32)
+        st.write_flags(f, cpu.FLAG_N | cpu.FLAG_Z | cpu.FLAG_C)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- align8/16/24 ----
+    if id == "align8.rrr" || id == "align16.rrr" || id == "align24.rrr" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let t: u64 = f_reg(dec, 't')
+        let sv: u32 = st.get_r(s)
+        let tv: u32 = st.get_r(t)
+        let n: u32 = if id == "align8.rrr" { 8u32 } else if id == "align16.rrr" { 16u32 } else { 24u32 }
+        let combined: u64 = (sv.to_u64() << 32u64) | tv.to_u64()
+        st.write_r(r, (combined >> n.to_u64()).to_u32())
+        return cpu.Outcome.Continue
+    }
+
+    // ---- pack / packb ----
+    if id == "pack.rrhrh" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let sn: u32 = f_enum(dec, 'n')
+        let t: u64 = f_reg(dec, 't')
+        let tm: u32 = f_enum(dec, 'm')
+        let hi: u32 = half_val(st.get_r(s), sn != 0u32)
+        let lo: u32 = half_val(st.get_r(t), tm != 0u32)
+        st.write_r(r, (hi << 16u32) | lo)
+        return cpu.Outcome.Continue
+    }
+    if id == "packb.rp" || id == "packb.rpe" || id == "packb.rp.stou" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let pval: u64 = pair64(st, s)
+        let mode: u32 = if id == "packb.rp" {
+            2u32
+        } else if id == "packb.rp.stou" {
+            3u32
+        } else if f_enum(dec, 'n') == 0u32 {
+            0u32
+        } else {
+            1u32
+        }
+        let out: u32 = 0u32
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let h: u64 = (pval >> (16u64 * k)) & 0xFFFFu64
+            let b: u64 = if mode == 0u32 {
+                if h > 255u64 { 255u64 } else { h }
+            } else if mode == 1u32 {
+                let y: i64 = sat_i64(sext(h, 16u32), 8u32)
+                y.to_u64() & 0xFFu64
+            } else if mode == 2u32 {
+                h & 0xFFu64
+            } else {
+                let y: i64 = usat_i64(sext(h, 16u32), 8u32)
+                y.to_u64() & 0xFFu64
+            }
+            out = out | (b.to_u32() << (8u32 * k.to_u32()))
+            k = k + 1u64
+        }
+        st.write_r(r, out)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- unpackb / unpack4 ----
+    if id == "unpackb.u.pr" || id == "unpackb.s.pr" || id == "unpack4.u.pr" || id == "unpack4.s.pr" {
+        let dest_name: u8 = if id.starts_with("unpackb.") { 'r' } else { 'p' }
+        let dst: u64 = f_reg(dec, dest_name)
+        let s: u64 = f_reg(dec, 's')
+        let src: u32 = st.get_r(s)
+        let is_signed: bool = id == "unpackb.s.pr" || id == "unpack4.s.pr"
+        let out: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let b: u64 = ((src >> (8u32 * k.to_u32())) & 0xFFu32).to_u64()
+            let y: i64 = if is_signed { sext(b, 8u32) } else { b.to_i64() }
+            let lane: u64 = y.to_u64() & 0xFFFFu64
+            out = out | (lane << (16u64 * k))
+            k = k + 1u64
+        }
+        st.write_r(dst, (out & 0xFFFFFFFFu64).to_u32())
+        st.write_r(dst + 1u64, (out >> 32u64).to_u32())
+        return cpu.Outcome.Continue
+    }
+
+    // ---- mts0 / mts1 ----
+    if id == "mts0.prr" || id == "mts1.prr" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let t: u64 = f_reg(dec, 't')
+        let sv: u64 = st.get_r(s).to_u64()
+        let tv: u64 = st.get_r(t).to_u64()
+        let is8: bool = id == "mts0.prr"
+        let bits: u64 = if is8 { 8u64 } else { 16u64 }
+        let lanes: u64 = if is8 { 4u64 } else { 2u64 }
+        let mask: u64 = if is8 { 0xFFu64 } else { 0xFFFFu64 }
+        let out: u64 = 0u64
+        let k: u64 = 0u64
+        while k < lanes {
+            let a: u64 = (sv >> (bits * k)) & mask
+            let b: u64 = (tv >> (bits * k)) & mask
+            out = out | (b << (bits * (2u64 * k)))
+            out = out | (a << (bits * (2u64 * k + 1u64)))
+            k = k + 1u64
+        }
+        st.write_r(r, (out & 0xFFFFFFFFu64).to_u32())
+        st.write_r(r + 1u64, (out >> 32u64).to_u32())
+        return cpu.Outcome.Continue
+    }
+
+    // ---- halfword and vector shifts ----
+    if id.starts_with("lsl.") || id.starts_with("shl3.") || id.starts_with("lsr.") || id.starts_with("asr.") {
+        if id.ends_with(".rhrhi") || id.ends_with(".rhrhr") || id.ends_with(".v.rri") || id.ends_with(".v.rrr") {
+            let kind: u32 = if id.starts_with("lsl.") {
+                0u32
+            } else if id.starts_with("shl3.") {
+                1u32
+            } else if id.starts_with("lsr.") {
+                2u32
+            } else {
+                3u32
+            }
+            if id.ends_with(".rhrhi") || id.ends_with(".rhrhr") {
+                let r: u64 = f_reg(dec, 'r')
+                let dn: u32 = f_enum(dec, 'n')
+                let s: u64 = f_reg(dec, 's')
+                let sm: u32 = f_enum(dec, 'm')
+                let src: u32 = half_val(st.get_r(s), sm != 0u32)
+                let count: u32 = if id.ends_with(".rhrhi") {
+                    f_imm(dec, 'p').to_u32()
+                } else {
+                    st.get_r(f_reg(dec, 't')) & 0xFFu32
+                }
+                let y: u32 = shift_lane(kind, src, count, 16u32)
+                write_half(mut st, r, dn != 0u32, y)
+                return cpu.Outcome.Continue
+            } else {
+                let r: u64 = f_reg(dec, 'r')
+                let s: u64 = f_reg(dec, 's')
+                let v: u32 = st.get_r(s)
+                let count: u32 = if id.ends_with(".v.rri") {
+                    f_imm(dec, 'n').to_u32()
+                } else {
+                    st.get_r(f_reg(dec, 't')) & 0xFFu32
+                }
+                let lo: u32 = shift_lane(kind, v & 0xFFFFu32, count, 16u32)
+                let hi: u32 = shift_lane(kind, (v >> 16u32) & 0xFFFFu32, count, 16u32)
+                st.write_r(r, lo | (hi << 16u32))
+                return cpu.Outcome.Continue
+            }
+        }
+    }
+
+    // ---- abs / negs ----
+    if id.starts_with("abs.") || id.starts_with("negs.") {
+        let is_abs: bool = id.starts_with("abs.")
+        if id.ends_with(".rhrh") {
+            let r: u64 = f_reg(dec, 'r')
+            let dn: u32 = f_enum(dec, 'n')
+            let s: u64 = f_reg(dec, 's')
+            let sm: u32 = f_enum(dec, 'm')
+            let src: u32 = half_val(st.get_r(s), sm != 0u32)
+            let v: i64 = sext(src.to_u64(), 16u32)
+            let y: i64 = sat_i64(if is_abs { if v < 0i64 { -v } else { v } } else { -v }, 16u32)
+            write_half(mut st, r, dn != 0u32, low32(y))
+            return cpu.Outcome.Continue
+        }
+        if id.ends_with(".v.rr") {
+            let r: u64 = f_reg(dec, 'r')
+            let s: u64 = f_reg(dec, 's')
+            let x: u32 = st.get_r(s)
+            let v0: i64 = sext((x & 0xFFFFu32).to_u64(), 16u32)
+            let v1: i64 = sext(((x >> 16u32) & 0xFFFFu32).to_u64(), 16u32)
+            let y0: i64 = sat_i64(if is_abs { if v0 < 0i64 { -v0 } else { v0 } } else { -v0 }, 16u32)
+            let y1: i64 = sat_i64(if is_abs { if v1 < 0i64 { -v1 } else { v1 } } else { -v1 }, 16u32)
+            st.write_r(r, (low32(y0) & 0xFFFFu32) | ((low32(y1) & 0xFFFFu32) << 16u32))
+            return cpu.Outcome.Continue
+        }
+        if id.ends_with(".rr") {
+            let r: u64 = f_reg(dec, 'r')
+            let s: u64 = f_reg(dec, 's')
+            let v: i64 = sext(st.get_r(s).to_u64(), 32u32)
+            let y: i64 = sat_i64(if is_abs { if v < 0i64 { -v } else { v } } else { -v }, 32u32)
+            st.write_r(r, low32(y))
+            return cpu.Outcome.Continue
+        }
+    }
+
+    // ---- umin/umax/smin/smax ----
+    if id.starts_with("umin.") || id.starts_with("umax.") || id.starts_with("smin.") || id.starts_with("smax.") {
+        let is_signed: bool = id.starts_with("smax.") || id.starts_with("smin.")
+        let is_max: bool = id.starts_with("umax.") || id.starts_with("smax.")
+        if id.ends_with(".rhrhrh") {
+            let r: u64 = f_reg(dec, 'r')
+            let dn: u32 = f_enum(dec, 'n')
+            let s: u64 = f_reg(dec, 's')
+            let sm: u32 = f_enum(dec, 'm')
+            let t: u64 = f_reg(dec, 't')
+            let tp: u32 = f_enum(dec, 'p')
+            let av: u32 = half_val(st.get_r(s), sm != 0u32)
+            let bv: u32 = half_val(st.get_r(t), tp != 0u32)
+            let ai: i64 = if is_signed { sext(av.to_u64(), 16u32) } else { av.to_i64() }
+            let bi: i64 = if is_signed { sext(bv.to_u64(), 16u32) } else { bv.to_i64() }
+            let sel: i64 = if is_max {
+                if ai >= bi { ai } else { bi }
+            } else {
+                if ai <= bi { ai } else { bi }
+            }
+            write_half(mut st, r, dn != 0u32, low32(sel))
+            return cpu.Outcome.Continue
+        }
+        if id.ends_with(".v.rrr") {
+            let r: u64 = f_reg(dec, 'r')
+            let s: u64 = f_reg(dec, 's')
+            let t: u64 = f_reg(dec, 't')
+            let av: u32 = st.get_r(s)
+            let bv: u32 = st.get_r(t)
+            let out: u32 = 0u32
+            let k: u32 = 0u32
+            while k < 2u32 {
+                let a: u32 = (av >> (16u32 * k)) & 0xFFFFu32
+                let b: u32 = (bv >> (16u32 * k)) & 0xFFFFu32
+                let ai: i64 = if is_signed { sext(a.to_u64(), 16u32) } else { a.to_i64() }
+                let bi: i64 = if is_signed { sext(b.to_u64(), 16u32) } else { b.to_i64() }
+                let sel: i64 = if is_max {
+                    if ai >= bi { ai } else { bi }
+                } else {
+                    if ai <= bi { ai } else { bi }
+                }
+                out = out | ((low32(sel) & 0xFFFFu32) << (16u32 * k))
+                k = k + 1u32
+            }
+            st.write_r(r, out)
+            return cpu.Outcome.Continue
+        }
+        if id.ends_with(".rrr") {
+            let r: u64 = f_reg(dec, 'r')
+            let s: u64 = f_reg(dec, 's')
+            let t: u64 = f_reg(dec, 't')
+            let av: u32 = st.get_r(s)
+            let bv: u32 = st.get_r(t)
+            let ai: i64 = if is_signed { sext(av.to_u64(), 32u32) } else { av.to_i64() }
+            let bi: i64 = if is_signed { sext(bv.to_u64(), 32u32) } else { bv.to_i64() }
+            let sel: i64 = if is_max {
+                if ai >= bi { ai } else { bi }
+            } else {
+                if ai <= bi { ai } else { bi }
+            }
+            st.write_r(r, low32(sel))
+            return cpu.Outcome.Continue
+        }
+    }
+
+    // ---- add/sub.rrre ----
+    if id == "add.rrre" || id == "sub.rrre" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let t: u64 = f_reg(dec, 't')
+        let is_sub: bool = id == "sub.rrre"
+        let is_signed: bool = f_enum(dec, 'n') == 1u32
+        let a_raw: u32 = st.get_r(s)
+        let b_raw: u32 = st.get_r(t)
+        let a: i64 = if is_signed { sext(a_raw.to_u64(), 32u32) } else { a_raw.to_i64() }
+        let b: i64 = if is_signed { sext(b_raw.to_u64(), 32u32) } else { b_raw.to_i64() }
+        let v: i64 = if is_sub { a - b } else { a + b }
+        let y: i64 = if is_signed { sat_i64(v, 32u32) } else { usat_i64(v, 32u32) }
+        st.write_r(r, low32(y))
+        return cpu.Outcome.Continue
+    }
+
+    // ---- add/sub.rhrhi / add/sub.rhrhrh ----
+    if id == "add.rhrhi" || id == "sub.rhrhi" {
+        let r: u64 = f_reg(dec, 'r')
+        let dn: u32 = f_enum(dec, 'n')
+        let s: u64 = f_reg(dec, 's')
+        let sm: u32 = f_enum(dec, 'm')
+        let a: i64 = half_val(st.get_r(s), sm != 0u32).to_i64()
+        let b: i64 = f_imm(dec, 'p')
+        let v: i64 = if id == "add.rhrhi" { a + b } else { a - b }
+        write_half(mut st, r, dn != 0u32, low32(v))
+        return cpu.Outcome.Continue
+    }
+    if id == "add.rhrhrh" || id == "sub.rhrhrh" {
+        let r: u64 = f_reg(dec, 'r')
+        let dn: u32 = f_enum(dec, 'n')
+        let s: u64 = f_reg(dec, 's')
+        let sm: u32 = f_enum(dec, 'm')
+        let t: u64 = f_reg(dec, 't')
+        let tp: u32 = f_enum(dec, 'p')
+        let a: i64 = half_val(st.get_r(s), sm != 0u32).to_i64()
+        let b: i64 = half_val(st.get_r(t), tp != 0u32).to_i64()
+        let v: i64 = if id == "add.rhrhrh" { a + b } else { a - b }
+        write_half(mut st, r, dn != 0u32, low32(v))
+        return cpu.Outcome.Continue
+    }
+
+    // ---- add/sub.rhrhrhe ----
+    if id == "add.rhrhrhe" || id == "sub.rhrhrhe" {
+        let r: u64 = f_reg(dec, 'r')
+        let dn: u32 = f_enum(dec, 'n')
+        let s: u64 = f_reg(dec, 's')
+        let sm: u32 = f_enum(dec, 'm')
+        let t: u64 = f_reg(dec, 't')
+        let tp: u32 = f_enum(dec, 'p')
+        let mode: u32 = f_enum(dec, 'q')
+        let a: u64 = half_val(st.get_r(s), sm != 0u32).to_u64()
+        let b: u64 = half_val(st.get_r(t), tp != 0u32).to_u64()
+        let sign: i64 = if id == "add.rhrhrhe" { 1i64 } else { -1i64 }
+        let y: u32 = lane_op(a, b, sign, mode, 16u32)
+        write_half(mut st, r, dn != 0u32, y)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- addadd/addsub/subadd/subsub two-lane ----
+    if id.starts_with("addadd.rrhrhrhrh.") || id.starts_with("addsub.rrhrhrhrh.") || id.starts_with("subadd.rrhrhrhrh.") || id.starts_with("subsub.rrhrhrhrh.") {
+        let s1: i64 = if id.starts_with("add") { 1i64 } else { -1i64 }
+        let s2: i64 = if id.starts_with("addadd.") || id.starts_with("subadd.") { 1i64 } else { -1i64 }
+        let mode: u32 = if id.ends_with(".rnd.savg") {
+            7u32
+        } else if id.ends_with(".rnd.uavg") {
+            6u32
+        } else if id.ends_with(".savg") {
+            5u32
+        } else if id.ends_with(".uavg") {
+            4u32
+        } else if id.ends_with(".ssat.x2") {
+            3u32
+        } else if id.ends_with(".usat.x2") {
+            2u32
+        } else if id.ends_with(".ssat") {
+            1u32
+        } else {
+            0u32
+        }
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let dn: u32 = f_enum(dec, 'n')
+        let dm: u32 = f_enum(dec, 'm')
+        let t: u64 = f_reg(dec, 't')
+        let tp: u32 = f_enum(dec, 'p')
+        let tq: u32 = f_enum(dec, 'q')
+        let sv: u32 = st.get_r(s)
+        let tv: u32 = st.get_r(t)
+        let hi: u32 = lane_op(
+            half_val(sv, dn != 0u32).to_u64(),
+            half_val(tv, tp != 0u32).to_u64(),
+            s1,
+            mode,
+            16u32,
+        )
+        let lo: u32 = lane_op(
+            half_val(sv, dm != 0u32).to_u64(),
+            half_val(tv, tq != 0u32).to_u64(),
+            s2,
+            mode,
+            16u32,
+        )
+        st.write_r(r, (hi << 16u32) | lo)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- addsub.rhrhi.mode / addsub.rhrhi.sat ----
+    if id == "addsub.rhrhi.mode" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let dn: u32 = f_enum(dec, 'n')
+        let dm: u32 = f_enum(dec, 'm')
+        let p: u32 = f_enum(dec, 'p')
+        let qv: u64 = f_imm(dec, 'q').to_u64()
+        let mode: u32 = f_enum(dec, 'i')
+        let s1: i64 = if (p & 2u32) == 0u32 { 1i64 } else { -1i64 }
+        let s2: i64 = if (p & 1u32) == 0u32 { 1i64 } else { -1i64 }
+        let sv: u32 = st.get_r(s)
+        let hi: u32 = lane_op(half_val(sv, dn != 0u32).to_u64(), qv, s1, mode, 16u32)
+        let lo: u32 = lane_op(half_val(sv, dm != 0u32).to_u64(), qv, s2, mode, 16u32)
+        st.write_r(r, (hi << 16u32) | lo)
+        return cpu.Outcome.Continue
+    }
+    if id == "addsub.rhrhi.sat" {
+        let r: u64 = f_reg(dec, 'r')
+        let dn: u32 = f_enum(dec, 'n')
+        let s: u64 = f_reg(dec, 's')
+        let sm: u32 = f_enum(dec, 'm')
+        let sign: i64 = if f_enum(dec, 'o') == 0u32 { 1i64 } else { -1i64 }
+        let pv: u64 = f_imm(dec, 'p').to_u64()
+        let mode: u32 = f_enum(dec, 'q')
+        let a: u64 = half_val(st.get_r(s), sm != 0u32).to_u64()
+        let y: u32 = lane_op(a, pv, sign, mode, 16u32)
+        write_half(mut st, r, dn != 0u32, y)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- addsub.pqq.sat ----
+    if id == "addsub.pqq.sat" {
+        let r: u64 = f_reg(dec, 'r')
+        let (a0, a1) = f_pair_regs(dec, 's')
+        let (b0, b1) = f_pair_regs(dec, 'm')
+        let nsg: u32 = f_enum(dec, 'n')
+        let mode: u32 = f_enum(dec, 'p')
+        let ra0: u32 = st.get_r(a0)
+        let rb0: u32 = st.get_r(b0)
+        let ra1: u32 = st.get_r(a1)
+        let rb1: u32 = st.get_r(b1)
+        let s1: i64 = if (nsg & 2u32) == 0u32 { 1i64 } else { -1i64 }
+        let s2: i64 = if (nsg & 1u32) == 0u32 { 1i64 } else { -1i64 }
+        let hi: u32 = lane_op(ra0.to_u64(), rb0.to_u64(), s1, mode, 32u32)
+        let lo: u32 = lane_op(ra1.to_u64(), rb1.to_u64(), s2, mode, 32u32)
+        st.write_r(r, lo)
+        st.write_r(r + 1u64, hi)
+        return cpu.Outcome.Continue
+    }
+
+    // ---- addsub.ppp.mode ----
+    if id == "addsub.ppp.mode" {
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let t: u64 = f_reg(dec, 't')
+        let nsg: u32 = f_enum(dec, 'n')
+        let mode: u32 = f_enum(dec, 'm')
+        let sv: u64 = pair64(st, s)
+        let tv: u64 = pair64(st, t)
+        let out: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let a: u64 = (sv >> (16u64 * k)) & 0xFFFFu64
+            let b: u64 = (tv >> (16u64 * k)) & 0xFFFFu64
+            let sign: i64 = if ((nsg >> k.to_u32()) & 1u32) == 0u32 { 1i64 } else { -1i64 }
+            let y: u32 = lane_op(a, b, sign, mode, 16u32)
+            out = out | (y.to_u64() << (16u64 * k))
+            k = k + 1u64
+        }
+        st.write_r(r, (out & 0xFFFFFFFFu64).to_u32())
+        st.write_r(r + 1u64, (out >> 32u64).to_u32())
+        return cpu.Outcome.Continue
+    }
+
+    // ---- all / any / cmp (.rrr.v and .ppp.v, unsigned and signed) ----
+    if id.starts_with("all.") || id.starts_with("alls.") || id.starts_with("any.") || id.starts_with("anys.") || id.starts_with("cmp.") || id.starts_with("cmps.") {
+        let reduce: u32 = if id.starts_with("all.") || id.starts_with("alls.") {
+            0u32
+        } else if id.starts_with("any.") || id.starts_with("anys.") {
+            1u32
+        } else {
+            2u32
+        }
+        let is_signed: bool = id.starts_with("alls.") || id.starts_with("anys.") || id.starts_with("cmps.")
+        let is_pair: bool = id.contains(".ppp.")
+        let cond: u32 = if id.contains(".eq.") {
+            0u32
+        } else if id.contains(".ne.") {
+            1u32
+        } else if id.contains(".ge.") {
+            2u32
+        } else if id.contains(".lt.") {
+            3u32
+        } else if id.contains(".gt.") {
+            4u32
+        } else {
+            5u32
+        }
+        let r: u64 = f_reg(dec, 'r')
+        let s: u64 = f_reg(dec, 's')
+        let t: u64 = f_reg(dec, 't')
+        let bits: u32 = if is_pair { 16u32 } else { 8u32 }
+        let mask: u64 = if is_pair { 0xFFFFu64 } else { 0xFFu64 }
+        let av: u64 = if is_pair { pair64(st, s) } else { st.get_r(s).to_u64() }
+        let bv: u64 = if is_pair { pair64(st, t) } else { st.get_r(t).to_u64() }
+        let matches: u32 = 0u32
+        let y: u64 = 0u64
+        let k: u64 = 0u64
+        while k < 4u64 {
+            let x: u64 = (av >> (bits * k.to_u32()).to_u64()) & mask
+            let z: u64 = (bv >> (bits * k.to_u32()).to_u64()) & mask
+            let xi: i64 = if is_signed { sext(x, bits) } else { x.to_i64() }
+            let zi: i64 = if is_signed { sext(z, bits) } else { z.to_i64() }
+            let m: bool = if cond == 0u32 {
+                xi == zi
+            } else if cond == 1u32 {
+                xi != zi
+            } else if cond == 2u32 {
+                xi >= zi
+            } else if cond == 3u32 {
+                xi < zi
+            } else if cond == 4u32 {
+                xi > zi
+            } else {
+                xi <= zi
+            }
+            if m {
+                matches = matches + 1u32
+                if reduce == 2u32 {
+                    y = y | (mask << (bits * k.to_u32()).to_u64())
+                }
+            }
+            k = k + 1u64
+        }
+        let all_ones: u64 = if is_pair { 0xFFFFFFFFFFFFFFFFu64 } else { 0xFFFFFFFFu64 }
+        if reduce == 0u32 {
+            if matches == 4u32 { y = all_ones } else { y = 0u64 }
+        } else if reduce == 1u32 {
+            if matches > 0u32 { y = all_ones } else { y = 0u64 }
+        }
+        if is_pair {
+            st.write_r(r, (y & 0xFFFFFFFFu64).to_u32())
+            st.write_r(r + 1u64, (y >> 32u64).to_u32())
+        } else {
+            st.write_r(r, (y & 0xFFFFFFFFu64).to_u32())
+        }
+        return cpu.Outcome.Continue
+    }
+
+    cpu.Outcome.Gap { form: id }
 }

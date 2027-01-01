@@ -1,9 +1,841 @@
-// Multiply group. Filled by a later semantic agent.
-// Contract: return Outcome.Gap { form } before touching state for any form
-// not implemented here.
+// Multiply/divide and multiply-sum DSP forms of the pi32v2 CPU.
+//
+// Covers:
+//  - multiply group (all forms, including memory-operand multiplies),
+//  - arithmetic `mul.*` and `div.*` forms,
+//  - dsp `mul*`, `madd*`, `msub*`, `sum*`, `sad4*`, `add4*` multiply/sum forms.
+// Dispatch is by base form id (`isa.form_id(dec.base)`), so `.p` twins share
+// the base implementation and the framework merges parallel pairs.
+//
+// Semantics follow pi32v2-isa tools/hwtest/semantics/{p,r,q,s,d2}.py with the
+// fm1-emu multiply.rs/dsp.rs cross-checks (hardware recordings win).
 
 namespace groups.mul
 
+// ---------------------------------------------------------------------------
+// Decoded field helpers.
+
+priv fn fval(dec: isa.Decoded, name: u8) -> i64 {
+    match isa.field_named(dec, name) {
+        .Some(f) => f.value,
+        .None => 0i64,
+    }
+}
+
+priv fn fraw(dec: isa.Decoded, name: u8) -> u32 {
+    match isa.field_raw_named(dec, name) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+}
+
+/// Register/operand index of a field. For pair fields this is the raw pair
+/// number (0..7); callers convert it with cpu.get_pair64 / write_pair64.
+priv fn freg(dec: isa.Decoded, name: u8) -> u64 {
+    (fval(dec, name) & 15i64).to_u64()
+}
+
+/// `.l` (raw 0) or `.h` (raw 1) selector.
+priv fn is_high(dec: isa.Decoded, name: u8) -> bool {
+    fraw(dec, name) != 0u32
+}
+
+/// Mode enum `(usat)`, `(ssat)`, `(usat,x2)`, `(ssat,x2)`: bit 0 signed,
+/// bit 1 doubled.
+priv fn mode_signed(dec: isa.Decoded, name: u8) -> bool {
+    (fraw(dec, name) & 1u32) != 0u32
+}
+
+priv fn mode_x2(dec: isa.Decoded, name: u8) -> bool {
+    (fraw(dec, name) & 2u32) != 0u32
+}
+
+priv fn acc_of(id: str) -> i64 {
+    if id.starts_with("madd.") {
+        1i64
+    } else if id.starts_with("msub.") {
+        -1i64
+    } else {
+        0i64
+    }
+}
+
+priv fn half_of(v: u32, high: bool) -> u32 {
+    if high {
+        (v >> 16u32) & 0xFFFFu32
+    } else {
+        v & 0xFFFFu32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Integer helpers (all wrap on arithmetic overflow; division stays guarded).
+
+@overflow(wrap)
+priv fn sx16(v: u32) -> i64 {
+    let h: u32 = v & 0xFFFFu32
+    if (h & 0x8000u32) != 0u32 {
+        h.to_i64() - 65536i64
+    } else {
+        h.to_i64()
+    }
+}
+
+priv fn sx32(v: u32) -> i64 {
+    v.to_i32().to_i64()
+}
+
+@overflow(wrap)
+priv fn sx8(v: u32) -> i64 {
+    let b: u32 = v & 0xFFu32
+    if (b & 0x80u32) != 0u32 {
+        b.to_i64() - 256i64
+    } else {
+        b.to_i64()
+    }
+}
+
+priv fn sat_u16(v: i64) -> u32 {
+    if v < 0i64 {
+        0u32
+    } else if v > 65535i64 {
+        65535u32
+    } else {
+        v.to_u32() & 0xFFFFu32
+    }
+}
+
+priv fn sat_s16(v: i64) -> u32 {
+    if v < -32768i64 {
+        0x8000u32
+    } else if v > 32767i64 {
+        0x7FFFu32
+    } else {
+        v.to_u32() & 0xFFFFu32
+    }
+}
+
+priv fn sat_u32(v: i64) -> u32 {
+    if v < 0i64 {
+        0u32
+    } else if v > 4294967295i64 {
+        0xFFFFFFFFu32
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn sat_s32(v: i64) -> u32 {
+    if v < -2147483648i64 {
+        0x80000000u32
+    } else if v > 2147483647i64 {
+        0x7FFFFFFFu32
+    } else {
+        v.to_u32()
+    }
+}
+
+priv fn sat_lane(v: i64, signed: bool, bits16: bool) -> u32 {
+    if bits16 {
+        if signed {
+            sat_s16(v)
+        } else {
+            sat_u16(v)
+        }
+    } else {
+        if signed {
+            sat_s32(v)
+        } else {
+            sat_u32(v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic group: 32-bit multiply and divide.
+
+priv fn do_mul_rr(mut st: cpu.Cpu, dec: isa.Decoded) -> cpu.Outcome {
+    let d: u64 = freg(dec, 'd')
+    let s: u64 = freg(dec, 's')
+    let r: u32 = st.get_r(d).wrapping_mul(st.get_r(s))
+    st.write_r(d, r)
+    st.set_nz(r)
+    cpu.Outcome.Continue
+}
+
+priv fn do_mul_rrr(mut st: cpu.Cpu, dec: isa.Decoded) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let t: u64 = freg(dec, 't')
+    let v: u32 = st.get_r(s).wrapping_mul(st.get_r(t))
+    st.write_r(r, v)
+    st.set_nz(v)
+    cpu.Outcome.Continue
+}
+
+priv fn do_mul_modimm(mut st: cpu.Cpu, dec: isa.Decoded) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let n: u32 = fval(dec, 'n').to_u32()
+    let v: u32 = st.get_r(s).wrapping_mul(n)
+    st.write_r(r, v)
+    st.set_nz(v)
+    cpu.Outcome.Continue
+}
+
+priv fn do_div_rrr(mut st: cpu.Cpu, dec: isa.Decoded, signed: bool) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let t: u64 = freg(dec, 't')
+    let a: u32 = st.get_r(s)
+    let b: u32 = st.get_r(t)
+    let q: u32 = 0u32
+    if b == 0u32 {
+        if (st.emu_con & 4u32) != 0u32 {
+            st.schedule_exception(cpu.EXC_DIV_ZERO, 0u32, 0u32, st.pc, cpu.EXC_DELAY_DIV_ZERO)
+        }
+    } else if signed {
+        let na: i64 = sx32(a)
+        let nb: i64 = sx32(b)
+        let ua: u64 = if na < 0i64 { 0u64.wrapping_sub(na.to_u64()) } else { na.to_u64() }
+        let ub: u64 = if nb < 0i64 { 0u64.wrapping_sub(nb.to_u64()) } else { nb.to_u64() }
+        let mag: u64 = ua / ub
+        let neg: bool = (na < 0i64) != (nb < 0i64)
+        if neg {
+            q = 0u64.wrapping_sub(mag).to_u32()
+        } else {
+            q = mag.to_u32()
+        }
+    } else {
+        q = a / b
+    }
+    st.write_r(r, q)
+    st.set_nz(q)
+    cpu.Outcome.Continue
+}
+
+priv fn do_div_ppr(mut st: cpu.Cpu, dec: isa.Decoded, signed: bool) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let t: u64 = freg(dec, 't')
+    let num: u64 = st.get_pair64(s)
+    let b: u32 = st.get_r(t)
+    let q: u64 = 0u64
+    if b == 0u32 {
+        if (st.emu_con & 4u32) != 0u32 {
+            st.schedule_exception(cpu.EXC_DIV_ZERO, 0u32, 0u32, st.pc, cpu.EXC_DELAY_DIV_ZERO)
+        }
+    } else if signed {
+        let na: i64 = num.to_i64()
+        let nb: i64 = sx32(b)
+        let ua: u64 = if na < 0i64 { 0u64.wrapping_sub(na.to_u64()) } else { na.to_u64() }
+        let ub: u64 = if nb < 0i64 { 0u64.wrapping_sub(nb.to_u64()) } else { nb.to_u64() }
+        let mag: u64 = ua / ub
+        let neg: bool = (na < 0i64) != (nb < 0i64)
+        if neg {
+            q = 0u64.wrapping_sub(mag)
+        } else {
+            q = mag
+        }
+    } else {
+        q = num / b.to_u64()
+    }
+    st.write_pair64(r, q)
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// Multiply group: 32x32 -> 64 multiply / accumulate.
+
+@overflow(wrap)
+priv fn do_prr64(mut st: cpu.Cpu, dec: isa.Decoded, signed: bool, acc: i64) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let t: u64 = freg(dec, 't')
+    let a: u32 = st.get_r(s)
+    let b: u32 = st.get_r(t)
+    let prod: u64 = 0u64
+    if signed {
+        prod = (sx32(a) * sx32(b)).to_u64()
+    } else {
+        prod = a.to_u64().wrapping_mul(b.to_u64())
+    }
+    let result: u64 = prod
+    if acc != 0i64 {
+        let old: u64 = st.get_pair64(r)
+        if acc > 0i64 {
+            let sum: u64 = old.wrapping_add(prod)
+            let carry: bool = sum < old
+            st.write_flags(if carry { cpu.FLAG_C } else { 0u8 }, cpu.FLAG_C)
+            result = sum
+        } else {
+            let diff: u64 = old.wrapping_sub(prod)
+            let no_borrow: bool = old >= prod
+            st.write_flags(if no_borrow { cpu.FLAG_C } else { 0u8 }, cpu.FLAG_C)
+            result = diff
+        }
+    }
+    st.write_pair64(r, result)
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// Memory-operand multiplies (multiply group and dsp group mem2.rh forms).
+
+@overflow(wrap)
+priv fn do_mem1<B: cpu.Bus>(
+    mut st: cpu.Cpu,
+    mut bus: B,
+    dec: isa.Decoded,
+    w16: bool,
+    signed: bool,
+    acc: i64,
+    reg_addr: bool,
+) -> cpu.Outcome {
+    let rp: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let base_addr: u32 = st.get_r(s)
+    let a_raw: u32 = if w16 {
+        st.load16(mut bus, base_addr).to_u32()
+    } else {
+        st.load32(mut bus, base_addr)
+    }
+    let b_val: u32 = 0u32
+    let inc: u32 = 0u32
+    if reg_addr {
+        let u: u64 = freg(dec, 'u')
+        let t: u64 = freg(dec, 't')
+        b_val = st.get_r(u)
+        inc = st.get_r(t)
+    } else {
+        let t: u64 = freg(dec, 't')
+        b_val = st.get_r(t)
+        inc = fval(dec, 'n').to_u32()
+    }
+    let old: u64 = if acc != 0i64 { st.get_pair64(rp) } else { 0u64 }
+    let prod: u64 = 0u64
+    if signed {
+        let a64: i64 = if w16 { sx16(a_raw) } else { sx32(a_raw) }
+        let b64: i64 = sx32(b_val)
+        prod = (a64 * b64).to_u64()
+    } else {
+        let a64: u64 = if w16 {
+            (a_raw & 0xFFFFu32).to_u64()
+        } else {
+            a_raw.to_u64()
+        }
+        let b64: u64 = b_val.to_u64()
+        prod = a64.wrapping_mul(b64)
+    }
+    let new_s: u32 = base_addr.wrapping_add(inc)
+    st.write_r(s, new_s)
+    let result: u64 = prod
+    if acc != 0i64 {
+        if acc > 0i64 {
+            let sum: u64 = old.wrapping_add(prod)
+            let carry: bool = sum < old
+            st.write_flags(if carry { cpu.FLAG_C } else { 0u8 }, cpu.FLAG_C)
+            result = sum
+        } else {
+            let diff: u64 = old.wrapping_sub(prod)
+            let no_borrow: bool = old >= prod
+            st.write_flags(if no_borrow { cpu.FLAG_C } else { 0u8 }, cpu.FLAG_C)
+            result = diff
+        }
+    }
+    st.write_pair64(rp, result)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_mem2<B: cpu.Bus>(
+    mut st: cpu.Cpu,
+    mut bus: B,
+    dec: isa.Decoded,
+    w16: bool,
+    signed: bool,
+    acc: i64,
+    reg_inc: bool,
+) -> cpu.Outcome {
+    let rp: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let addr_a: u32 = st.get_r(s)
+    let second: u64 = 0u64
+    let inc_a: u32 = 0u32
+    let inc_b: u32 = 0u32
+    if reg_inc {
+        let t: u64 = freg(dec, 't')
+        let u: u64 = freg(dec, 'u')
+        second = u
+        let tv: u32 = st.get_r(t)
+        inc_a = sx16((tv >> 16u32) & 0xFFFFu32).to_u32()
+        inc_b = sx16(tv & 0xFFFFu32).to_u32()
+    } else {
+        second = freg(dec, 't')
+        inc_a = fval(dec, 'n').to_u32()
+        inc_b = fval(dec, 'm').to_u32()
+    }
+    let base_second: u32 = st.get_r(second)
+    let a_raw: u32 = if w16 {
+        st.load16(mut bus, addr_a).to_u32()
+    } else {
+        st.load32(mut bus, addr_a)
+    }
+    let b_raw: u32 = st.load32(mut bus, base_second)
+    let old: u64 = if acc != 0i64 { st.get_pair64(rp) } else { 0u64 }
+    let prod: u64 = 0u64
+    if signed {
+        let a64: i64 = if w16 { sx16(a_raw) } else { sx32(a_raw) }
+        let b64: i64 = sx32(b_raw)
+        prod = (a64 * b64).to_u64()
+    } else {
+        let a64: u64 = if w16 {
+            (a_raw & 0xFFFFu32).to_u64()
+        } else {
+            a_raw.to_u64()
+        }
+        let b64: u64 = b_raw.to_u64()
+        prod = a64.wrapping_mul(b64)
+    }
+    let new_second: u32 = base_second.wrapping_add(inc_b)
+    st.write_r(second, new_second)
+    let new_s: u32 = addr_a.wrapping_add(inc_a)
+    st.write_r(s, new_s)
+    let result: u64 = prod
+    if acc != 0i64 {
+        if acc > 0i64 {
+            let sum: u64 = old.wrapping_add(prod)
+            let carry: bool = sum < old
+            st.write_flags(if carry { cpu.FLAG_C } else { 0u8 }, cpu.FLAG_C)
+            result = sum
+        } else {
+            let diff: u64 = old.wrapping_sub(prod)
+            let no_borrow: bool = old >= prod
+            st.write_flags(if no_borrow { cpu.FLAG_C } else { 0u8 }, cpu.FLAG_C)
+            result = diff
+        }
+    }
+    st.write_pair64(rp, result)
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// DSP group: 16x16 halfword/word multiplies and accumulators.
+
+@overflow(wrap)
+priv fn do_mul_half(mut st: cpu.Cpu, dec: isa.Decoded, acc: i64) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let t: u64 = freg(dec, 't')
+    let n_high: bool = is_high(dec, 'n')
+    let m_high: bool = is_high(dec, 'm')
+    let p_high: bool = is_high(dec, 'p')
+    let signed: bool = mode_signed(dec, 'q')
+    let x2: bool = mode_x2(dec, 'q')
+    let a_raw: u32 = half_of(st.get_r(s), m_high)
+    let b_raw: u32 = half_of(st.get_r(t), p_high)
+    let a: i64 = if signed { sx16(a_raw) } else { a_raw.to_i64() }
+    let b: i64 = if signed { sx16(b_raw) } else { b_raw.to_i64() }
+    let prod: i64 = if x2 { a * b * 2i64 } else { a * b }
+    let res: i64 = prod
+    if acc != 0i64 {
+        let lane: i64 = half_of(st.get_r(r), n_high).to_i64()
+        res = lane + acc * prod
+    }
+    let v: u32 = sat_lane(res, signed, true)
+    if n_high {
+        st.write_r_high_half(r, v)
+    } else {
+        st.write_r_low_half(r, v)
+    }
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_mul_word(mut st: cpu.Cpu, dec: isa.Decoded, acc: i64) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let t: u64 = freg(dec, 't')
+    let n_high: bool = is_high(dec, 'n')
+    let m_high: bool = is_high(dec, 'm')
+    let signed: bool = mode_signed(dec, 'p')
+    let x2: bool = mode_x2(dec, 'p')
+    let a_raw: u32 = half_of(st.get_r(s), n_high)
+    let b_raw: u32 = half_of(st.get_r(t), m_high)
+    let a: i64 = if signed { sx16(a_raw) } else { a_raw.to_i64() }
+    let b: i64 = if signed { sx16(b_raw) } else { b_raw.to_i64() }
+    let prod: i64 = if x2 { a * b * 2i64 } else { a * b }
+    let res: i64 = prod
+    if acc != 0i64 {
+        let base: i64 = if signed {
+            sx32(st.get_r(r))
+        } else {
+            st.get_r(r).to_i64()
+        }
+        res = base + acc * prod
+    }
+    let v: u32 = sat_lane(res, signed, false)
+    st.write_r(r, v)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_mul_imm(mut st: cpu.Cpu, dec: isa.Decoded, signed: bool, acc: i64) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let n_high: bool = is_high(dec, 'n')
+    let m: i64 = fval(dec, 'm')
+    let a_raw: u32 = half_of(st.get_r(s), n_high)
+    let a: i64 = if signed { sx16(a_raw) } else { a_raw.to_i64() }
+    let prod: i64 = a * m
+    let res: i64 = prod
+    if acc != 0i64 {
+        let base: i64 = if signed {
+            sx32(st.get_r(r))
+        } else {
+            st.get_r(r).to_i64()
+        }
+        res = base + acc * prod
+    }
+    let v: u32 = sat_lane(res, signed, false)
+    st.write_r(r, v)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_mul2(
+    mut st: cpu.Cpu,
+    dec: isa.Decoded,
+    pair: bool,
+    imm_b: bool,
+    acc: i64,
+    signed: bool,
+    x2: bool,
+    imm_val: i64,
+) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let s_val: u32 = st.get_r(s)
+    let a_hi_raw: u32 = half_of(s_val, is_high(dec, 'n'))
+    let a_lo_raw: u32 = half_of(s_val, is_high(dec, 'm'))
+    let b_hi_i: i64 = 0i64
+    let b_lo_i: i64 = 0i64
+    if imm_b {
+        b_hi_i = imm_val
+        b_lo_i = imm_val
+    } else {
+        let t: u64 = freg(dec, 't')
+        let t_val: u32 = st.get_r(t)
+        let b_hi_raw: u32 = half_of(t_val, is_high(dec, 'p'))
+        let b_lo_raw: u32 = half_of(t_val, is_high(dec, 'q'))
+        b_hi_i = if signed { sx16(b_hi_raw) } else { b_hi_raw.to_i64() }
+        b_lo_i = if signed { sx16(b_lo_raw) } else { b_lo_raw.to_i64() }
+    }
+    let a_hi_i: i64 = if signed { sx16(a_hi_raw) } else { a_hi_raw.to_i64() }
+    let a_lo_i: i64 = if signed { sx16(a_lo_raw) } else { a_lo_raw.to_i64() }
+    let p_hi: i64 = if x2 { a_hi_i * b_hi_i * 2i64 } else { a_hi_i * b_hi_i }
+    let p_lo: i64 = if x2 { a_lo_i * b_lo_i * 2i64 } else { a_lo_i * b_lo_i }
+    if pair {
+        let hi_idx: u64 = cpu.pair_hi_index(r)
+        let lo_idx: u64 = cpu.pair_lo_index(r)
+        let base_hi: u32 = st.get_r(hi_idx)
+        let base_lo: u32 = st.get_r(lo_idx)
+        let res_hi: i64 = p_hi
+        let res_lo: i64 = p_lo
+        if acc != 0i64 {
+            let b_hi: i64 = if signed { sx32(base_hi) } else { base_hi.to_i64() }
+            let b_lo: i64 = if signed { sx32(base_lo) } else { base_lo.to_i64() }
+            res_hi = b_hi + acc * p_hi
+            res_lo = b_lo + acc * p_lo
+        }
+        let out_hi: u32 = sat_lane(res_hi, signed, false)
+        let out_lo: u32 = sat_lane(res_lo, signed, false)
+        let packed: u64 = out_lo.to_u64() | (out_hi.to_u64() << 32u64)
+        st.write_pair64(r, packed)
+    } else {
+        let dest: u32 = st.get_r(r)
+        let lane_hi: i64 = ((dest >> 16u32) & 0xFFFFu32).to_i64()
+        let lane_lo: i64 = (dest & 0xFFFFu32).to_i64()
+        let res_hi: i64 = p_hi
+        let res_lo: i64 = p_lo
+        if acc != 0i64 {
+            res_hi = lane_hi + acc * p_hi
+            res_lo = lane_lo + acc * p_lo
+        }
+        let out_hi: u32 = sat_lane(res_hi, signed, true)
+        let out_lo: u32 = sat_lane(res_lo, signed, true)
+        st.write_r(r, (out_hi << 16u32) | (out_lo & 0xFFFFu32))
+    }
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// DSP group: byte-lane and sum forms.
+
+@overflow(wrap)
+priv fn do_mul4(mut st: cpu.Cpu, dec: isa.Decoded, signed_b: bool, imm: bool, acc: bool) -> cpu.Outcome {
+    let rp: u64 = freg(dec, 'r')
+    let s: u64 = freg(dec, 's')
+    let av: u32 = st.get_r(s)
+    let bv: u32 = if imm { 0u32 } else { st.get_r(freg(dec, 't')) }
+    let n_imm: i64 = if imm { fval(dec, 'n') } else { 0i64 }
+    let accv: u64 = if acc { st.get_pair64(rp) } else { 0u64 }
+    let out: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let a: i64 = ((av.to_u64() >> (8u64 * k)) & 0xFFu64).to_i64()
+        let prod: i64 = 0i64
+        if imm {
+            prod = a * n_imm
+        } else {
+            let braw: u32 = ((bv.to_u64() >> (8u64 * k)) & 0xFFu64).to_u32()
+            let b: i64 = if signed_b { sx8(braw) } else { braw.to_i64() }
+            prod = a * b
+        }
+        let lane: i64 = prod
+        if acc {
+            let acc_lane: i64 = ((accv >> (16u64 * k)) & 0xFFFFu64).to_i64()
+            lane = acc_lane + prod
+        }
+        let v: u64 = lane.to_u64() & 0xFFFFu64
+        out = out | (v << (16u64 * k))
+        k = k + 1u64
+    }
+    st.write_pair64(rp, out)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_add4_avg(mut st: cpu.Cpu, dec: isa.Decoded) -> cpu.Outcome {
+    let r: u64 = freg(dec, 'r')
+    let a: u32 = st.get_r(freg(dec, 's'))
+    let b: u32 = st.get_r(freg(dec, 't'))
+    let out: u32 = 0u32
+    let k: u32 = 0u32
+    while k < 4u32 {
+        let sh: u32 = 8u32 * k
+        let ab: u32 = (a >> sh) & 0xFFu32
+        let bb: u32 = (b >> sh) & 0xFFu32
+        let avg: u32 = (ab + bb + 1u32) >> 1u32
+        out = out | ((avg & 0xFFu32) << sh)
+        k = k + 1u32
+    }
+    st.write_r(r, out)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_add4_ppr(mut st: cpu.Cpu, dec: isa.Decoded) -> cpu.Outcome {
+    let rp: u64 = freg(dec, 'r')
+    let sp: u64 = freg(dec, 's')
+    let acc: u64 = st.get_pair64(sp)
+    let bv: u64 = st.get_r(freg(dec, 't')).to_u64()
+    let out: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let a_lane: u64 = (acc >> (16u64 * k)) & 0xFFFFu64
+        let b_lane: u64 = (bv >> (8u64 * k)) & 0xFFu64
+        let v: u64 = (a_lane + b_lane) & 0xFFFFu64
+        out = out | (v << (16u64 * k))
+        k = k + 1u64
+    }
+    st.write_pair64(rp, out)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_add4_prr(mut st: cpu.Cpu, dec: isa.Decoded) -> cpu.Outcome {
+    let rp: u64 = freg(dec, 'r')
+    let sign: i64 = if fraw(dec, 'n') == 0u32 { 1i64 } else { -1i64 }
+    let av: u64 = st.get_r(freg(dec, 's')).to_u64()
+    let bv: u64 = st.get_r(freg(dec, 't')).to_u64()
+    let out: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let a_lane: i64 = ((av >> (8u64 * k)) & 0xFFu64).to_i64()
+        let b_lane: i64 = ((bv >> (8u64 * k)) & 0xFFu64).to_i64()
+        let v: u64 = (a_lane + sign * b_lane).to_u64() & 0xFFFFu64
+        out = out | (v << (16u64 * k))
+        k = k + 1u64
+    }
+    st.write_pair64(rp, out)
+    cpu.Outcome.Continue
+}
+
+@overflow(wrap)
+priv fn do_sad4(mut st: cpu.Cpu, dec: isa.Decoded) -> cpu.Outcome {
+    let rp: u64 = freg(dec, 'r')
+    let acc: u64 = st.get_pair64(rp)
+    let av: u64 = st.get_r(freg(dec, 's')).to_u64()
+    let bv: u64 = st.get_r(freg(dec, 't')).to_u64()
+    let out: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let c: i64 = ((acc >> (16u64 * k)) & 0xFFFFu64).to_i64()
+        let a: i64 = ((av >> (8u64 * k)) & 0xFFu64).to_i64()
+        let b: i64 = ((bv >> (8u64 * k)) & 0xFFu64).to_i64()
+        let diff: i64 = a - b
+        let mag: i64 = if diff < 0i64 { 0i64 - diff } else { diff }
+        let sum: i64 = c + mag
+        let lane: i64 = if sum > 65535i64 { 65535i64 } else { sum }
+        out = out | (lane.to_u64() << (16u64 * k))
+        k = k + 1u64
+    }
+    st.write_pair64(rp, out)
+    cpu.Outcome.Continue
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch.
+
+@overflow(wrap)
 pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
-    cpu.Outcome.Gap { form: isa.form_id(dec.base) }
+    let id: str = isa.form_id(dec.base)
+
+    // Arithmetic group: 32-bit multiply / divide.
+    if id == "mul.rr" {
+        return do_mul_rr(mut st, dec)
+    }
+    if id == "mul.rrr" {
+        return do_mul_rrr(mut st, dec)
+    }
+    if id == "mul.modimm.rri" {
+        return do_mul_modimm(mut st, dec)
+    }
+    if id == "div.u.rrr" {
+        return do_div_rrr(mut st, dec, false)
+    }
+    if id == "div.s.rrr" {
+        return do_div_rrr(mut st, dec, true)
+    }
+    if id == "div.u.ppr" {
+        return do_div_ppr(mut st, dec, false)
+    }
+    if id == "div.s.ppr" {
+        return do_div_ppr(mut st, dec, true)
+    }
+
+    // Multiply group: 32x32 -> 64 pair multiply / accumulate.
+    if id == "mul.u.prr" {
+        return do_prr64(mut st, dec, false, 0i64)
+    }
+    if id == "mul.s.prr" {
+        return do_prr64(mut st, dec, true, 0i64)
+    }
+    if id == "madd.u.prr" {
+        return do_prr64(mut st, dec, false, 1i64)
+    }
+    if id == "madd.s.prr" {
+        return do_prr64(mut st, dec, true, 1i64)
+    }
+    if id == "msub.u.prr" {
+        return do_prr64(mut st, dec, false, -1i64)
+    }
+    if id == "msub.s.prr" {
+        return do_prr64(mut st, dec, true, -1i64)
+    }
+
+    // Byte-lane mul4 multiply / accumulate.
+    if id == "mul4.u.prr" {
+        return do_mul4(mut st, dec, false, false, false)
+    }
+    if id == "mul4.m.prr" {
+        return do_mul4(mut st, dec, true, false, false)
+    }
+    if id == "mul4.m.pri" {
+        return do_mul4(mut st, dec, true, true, false)
+    }
+    if id == "madd.mul4.u.prr" {
+        return do_mul4(mut st, dec, false, false, true)
+    }
+    if id == "madd.mul4.m.prr" {
+        return do_mul4(mut st, dec, true, false, true)
+    }
+
+    // Six mem2.hh.i encodings reset the chip; no architectural result model.
+    if id == "mul.mem2.hh.i.u" || id == "mul.mem2.hh.i.s"
+        || id == "madd.mem2.hh.i.u" || id == "madd.mem2.hh.i.s"
+        || id == "msub.mem2.hh.i.u" || id == "msub.mem2.hh.i.s" {
+        return cpu.Outcome.Gap { form: id }
+    }
+
+    // Memory-operand multiplies.
+    if id.starts_with("mul.mem1.") || id.starts_with("madd.mem1.") || id.starts_with("msub.mem1.") {
+        let acc: i64 = acc_of(id)
+        let signed: bool = id.ends_with(".s")
+        let w16: bool = id.contains(".h.")
+        let reg_addr: bool = id.contains(".r.")
+        return do_mem1(mut st, mut bus, dec, w16, signed, acc, reg_addr)
+    }
+    if id.starts_with("mul.mem2.") || id.starts_with("madd.mem2.") || id.starts_with("msub.mem2.") {
+        let acc: i64 = acc_of(id)
+        let signed: bool = id.ends_with(".s")
+        let w16: bool = id.contains(".hw.") || id.contains(".hh.")
+        let reg_inc: bool = id.contains(".rh.")
+        return do_mem2(mut st, mut bus, dec, w16, signed, acc, reg_inc)
+    }
+
+    // DSP sum/sad4/add4 forms.
+    if id == "sad4.acc.prr" {
+        return do_sad4(mut st, dec)
+    }
+    if id == "add4.ppr" {
+        return do_add4_ppr(mut st, dec)
+    }
+    if id == "add4.prr" {
+        return do_add4_prr(mut st, dec)
+    }
+    if id == "add4.rrr.rnd.uavg"
+        || id == "sum.acc.usat.rrr"
+        || id == "sum.acc.ssat.rrr"
+        || id == "sum.acc.msat.rrr" {
+        return do_add4_avg(mut st, dec)
+    }
+    if id.starts_with("sum.") {
+        let acc: i64 = if id.starts_with("sum.acc.") {
+            1i64
+        } else if id.starts_with("sum.nacc.") {
+            -1i64
+        } else {
+            0i64
+        }
+        let signed: bool = id.contains(".s.")
+        return do_mul2(mut st, dec, true, false, acc, signed, false, 0i64)
+    }
+
+    // DSP two-lane multiplies.
+    if id.starts_with("mul2.") || id.starts_with("madd.mul2.") || id.starts_with("msub.mul2.") {
+        let acc: i64 = acc_of(id)
+        if id.contains(".prhrhi.") {
+            let signed: bool = id.ends_with(".ssat")
+            return do_mul2(mut st, dec, true, true, acc, signed, false, fval(dec, 'p'))
+        }
+        let pair: bool = id.contains(".prh")
+        let signed: bool = false
+        let x2: bool = false
+        if id.contains(".b12") {
+            signed = fraw(dec, 'i') == 1u32
+            x2 = true
+        } else {
+            signed = (fraw(dec, 'i') & 1u32) != 0u32
+            x2 = (fraw(dec, 'i') & 2u32) != 0u32
+        }
+        return do_mul2(mut st, dec, pair, false, acc, signed, x2, 0i64)
+    }
+
+    // DSP 16x16 halfword/word multiplies and accumulate.
+    if id == "mul.rhrhrhe" || id == "madd.rhrhrhe" || id == "msub.rhrhrhe" {
+        return do_mul_half(mut st, dec, acc_of(id))
+    }
+    if id == "mul.rrhrhe" || id == "madd.rrhrhe" || id == "msub.rrhrhe" {
+        return do_mul_word(mut st, dec, acc_of(id))
+    }
+    if id == "mul.rrhi.usat" || id == "madd.rrhi.usat" || id == "msub.rrhi.usat" {
+        return do_mul_imm(mut st, dec, false, acc_of(id))
+    }
+    if id == "mul.rrhi.ssat" || id == "madd.rrhi.ssat" || id == "msub.rrhi.ssat" {
+        return do_mul_imm(mut st, dec, true, acc_of(id))
+    }
+
+    cpu.Outcome.Gap { form: id }
 }

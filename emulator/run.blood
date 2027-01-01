@@ -1,0 +1,883 @@
+// Step-2 `fm1 run`: execute a .fwsc package or raw flat binary on the
+// compatibility profile, report a JSON result and a canonical machine hash.
+
+namespace emulator
+
+pub const RUN_USAGE: str = "usage: fm1 run <FILE> [options]\n  FILE                  .fwsc package, an ELF (reported unsupported at step 2), or a flat binary with --raw\n  --json                print only one JSON result\n  --steps N             stop after N guest instructions (default 1000000; overrides --ms)\n  --ms N                guest milliseconds at 240 MHz (N * 240000 steps)\n  --raw                 treat FILE as a flat binary loaded at --entry\n  --entry HEX           boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240  timing profile (only compat-240 at step 2)\n  --until fault|failure accepted for compatibility; step 2 already stops on fault/unknown/gap\n  --quiet               suppress the human summary (JSON is still printed with --json)\n  --help, -h            show this help\nExit codes: 0 reached goal/limit normally, 1 firmware failed (fault/unknown/truncated),\n            2 bad usage, 3 emulator gap (unimplemented instruction or unsupported file).\n"
+
+pub const PROFILE_COMPAT_240: str = "compat-240"
+pub const PROFILE_DEVICE: str = "device"
+pub const COMPAT_HZ: u64 = 240000000u64
+pub const CYCLES_PER_MS: u64 = 240000u64
+pub const DEFAULT_STEPS: u64 = 1000000u64
+pub const MAX_MS: u64 = 76861433640456u64
+pub const RAW_DEFAULT_ENTRY: u32 = 0x02000000u32
+pub const XIP_SPAN: u64 = 0x100000u64
+
+// Canonical snapshot header halt codes (cpu-spec §6): 0 means still running
+// (also used for a clean limit stop), nonzero identifies a stopped core.
+pub const HALT_RUNNING: u8 = 0u8
+pub const HALT_UNKNOWN: u8 = 1u8
+pub const HALT_GAP: u8 = 2u8
+pub const HALT_FAULT: u8 = 3u8
+pub const HALT_TRUNCATED: u8 = 4u8
+
+pub const STATE_VERSION: u8 = 1u8
+
+@derive(Copy, std.Json)
+pub struct SpeedInfo {
+    wall_ns: u64
+    steps_per_s: f64
+    realtime_ratio: f64
+}
+
+@derive(std.Json)
+pub struct UnknownSummary {
+    count: u64
+    @std.Json(omit_empty) first: str
+}
+
+@derive(std.Json)
+pub struct ExceptionInfo {
+    cause: u32
+    name: str
+    kind: u8
+    reason: str
+    culprit_pc: str
+    @std.Json(omit_empty) reported_pc: str
+    @std.Json(omit_empty) addr: str
+}
+
+@derive(std.Json)
+pub struct ErrorInfo {
+    kind: str
+    pc: str
+    @std.Json(omit_empty) raw: str
+    @std.Json(omit_empty) form: str
+    @std.Json(omit_empty) address: str
+    message: str
+}
+
+@derive(std.Json)
+pub struct RunResult {
+    stopped: str
+    summary: str
+    core: u64
+    pc: str
+    cycle: u64
+    ms: f64
+    state_hash: str
+    profile: str
+    steps: u64
+    gap: bool
+    speed: SpeedInfo
+    unknown_accesses: UnknownSummary
+    exceptions: Vec<ExceptionInfo>
+    errors: Vec<ErrorInfo>
+    next: Vec<str>
+}
+
+pub struct RunOptions {
+    file: str
+    json: bool
+    steps: u64
+    entry: u32
+    has_entry: bool
+    raw: bool
+    profile: str
+    quiet: bool
+}
+
+pub enum RunParse {
+    Help
+    Usage { message: str }
+    Run { options: RunOptions }
+}
+
+pub struct LoadedProgram {
+    pub bus: cpu.RamBus
+    pub flash: Vec<u8>
+    pub entry: u32
+}
+
+@derive(Copy, Eq)
+pub enum RawError {
+    EntryOutsideMemory { entry: u32 }
+    TooLarge { entry: u32, bytes: u64 }
+}
+
+pub fn RawError.message(e: RawError) -> str {
+    match e {
+        RawError.EntryOutsideMemory { entry } => {
+            "raw entry 0x${hex_digits(entry.to_u64(), 8u64)} is outside RAM and the XIP flash window"
+        }
+        RawError.TooLarge { entry, bytes } => {
+            "raw image of $bytes bytes does not fit at 0x${hex_digits(entry.to_u64(), 8u64)} (RAM is 512 KiB, XIP window is 1 MiB)"
+        }
+    }
+}
+
+impl std.Show for RawError {
+    fn show(e: RawError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Small formatting/parsing helpers.
+
+fn hex_digits(v: u64, width: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_hex(v, width, std.enc.Case.Lower)
+    b.finish()
+}
+
+pub fn hex32(v: u32) -> str {
+    "0x${hex_digits(v.to_u64(), 8u64)}"
+}
+
+fn hex32_short(v: u32) -> str {
+    "0x${hex_digits(v.to_u64(), 0u64)}"
+}
+
+fn hex64(v: u64) -> str {
+    "0x${hex_digits(v, 16u64)}"
+}
+
+pub fn parse_hex_u32(s: str) -> Option<u32> {
+    let t: str = s
+    if t.starts_with("0x") || t.starts_with("0X") {
+        t = t[2..t.len()]
+    }
+    if t.is_empty() {
+        return .None
+    }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        let d: u64 = if b >= 48u8 && b <= 57u8 {
+            (b - 48u8).to_u64()
+        } else if b >= 97u8 && b <= 102u8 {
+            (b - 87u8).to_u64()
+        } else if b >= 65u8 && b <= 70u8 {
+            (b - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        v = v * 16u64 + d
+        if v > 0xFFFFFFFFu64 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    .Some(v.to_u32())
+}
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i = i + 1u64
+    }
+    let parsed: u64 = try { std.text.parse_u64(s)? } catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(parsed)
+}
+
+pub fn parse_run_args(args: [str]) -> RunParse {
+    let file: str = ""
+    let have_file: bool = false
+    let json: bool = false
+    let raw: bool = false
+    let quiet: bool = false
+    let profile: str = PROFILE_COMPAT_240
+    let has_entry: bool = false
+    let entry: u32 = 0u32
+    let has_steps: bool = false
+    let steps_value: u64 = 0u64
+    let has_ms: bool = false
+    let ms_value: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return RunParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--raw" {
+            raw = true
+        } else if a == "--quiet" {
+            quiet = true
+        } else if a == "--steps" || a.starts_with("--steps=") {
+            let v: str = ""
+            if a == "--steps" {
+                if i + 1u64 >= n {
+                    return RunParse.Usage { message: "--steps needs a non-negative integer" }
+                }
+                i = i + 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_strict(v) {
+                .Some(x) => {
+                    steps_value = x
+                    has_steps = true
+                }
+                .None => {
+                    return RunParse.Usage { message: "invalid --steps '$v': expected a non-negative integer" }
+                }
+            }
+        } else if a == "--ms" || a.starts_with("--ms=") {
+            let v: str = ""
+            if a == "--ms" {
+                if i + 1u64 >= n {
+                    return RunParse.Usage { message: "--ms needs a non-negative integer" }
+                }
+                i = i + 1u64
+                v = args[i]
+            } else {
+                v = a[5..a.len()]
+            }
+            match parse_u64_strict(v) {
+                .Some(x) => {
+                    ms_value = x
+                    has_ms = true
+                }
+                .None => {
+                    return RunParse.Usage { message: "invalid --ms '$v': expected a non-negative integer" }
+                }
+            }
+        } else if a == "--entry" || a.starts_with("--entry=") {
+            let v: str = ""
+            if a == "--entry" {
+                if i + 1u64 >= n {
+                    return RunParse.Usage { message: "--entry needs a hex address such as 0x02000120" }
+                }
+                i = i + 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_hex_u32(v) {
+                .Some(x) => {
+                    entry = x
+                    has_entry = true
+                }
+                .None => {
+                    return RunParse.Usage { message: "invalid --entry '$v': expected a 32-bit hex address such as 0x02000120" }
+                }
+            }
+        } else if a == "--profile" || a.starts_with("--profile=") {
+            let v: str = ""
+            if a == "--profile" {
+                if i + 1u64 >= n {
+                    return RunParse.Usage { message: "--profile needs a profile name (step 2 supports compat-240)" }
+                }
+                i = i + 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            if v != PROFILE_COMPAT_240 {
+                return RunParse.Usage { message: "unsupported profile '$v'; step 2 supports only compat-240" }
+            }
+            profile = PROFILE_COMPAT_240
+        } else if a == "--until" || a.starts_with("--until=") {
+            let v: str = ""
+            if a == "--until" {
+                if i + 1u64 >= n {
+                    return RunParse.Usage { message: "--until needs fault or failure" }
+                }
+                i = i + 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            if v != "fault" && v != "failure" {
+                return RunParse.Usage { message: "unsupported --until '$v' at step 2; supported: fault, failure (events/screens come later)" }
+            }
+        } else if a.starts_with("-") {
+            return RunParse.Usage { message: "unknown option '$a'" }
+        } else if have_file {
+            return RunParse.Usage { message: "unexpected argument '$a' (only one FILE is allowed)" }
+        } else {
+            file = a.clone()
+            have_file = true
+        }
+        i = i + 1u64
+    }
+
+    if !have_file {
+        return RunParse.Usage { message: "missing <FILE>" }
+    }
+
+    let steps: u64 = DEFAULT_STEPS
+    if has_steps {
+        steps = steps_value
+    } else if has_ms {
+        if ms_value > MAX_MS {
+            return RunParse.Usage { message: "--ms $ms_value is too large (max $MAX_MS)" }
+        }
+        steps = ms_value * CYCLES_PER_MS
+    }
+    let raw_entry: u32 = if has_entry { entry } else { RAW_DEFAULT_ENTRY }
+    RunParse.Run {
+        options: RunOptions {
+            file: file,
+            json: json,
+            steps: steps,
+            entry: raw_entry,
+            has_entry: has_entry,
+            raw: raw,
+            profile: profile,
+            quiet: quiet,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical machine state v1 (cpu-spec §6).
+//
+// Header: magic "FM1SNAP\0" (8), version u8=1, profile u8 (0 compat-240,
+// 1 device), ram_base u32, xip_base u32, cycle u64, halt_code u8, halt_pc u32.
+// Memory: ram_len u32, ram, xip_len u32, xip, flash_len u32, flash.
+// Then core 0 from cpu.append_core and core1_present u8=0.
+//
+// Step 2 stores RAM + XIP (the loaded code window) + flash (the 1 MiB image
+// built from a .fwsc package; empty for raw binaries). Both xip and flash are
+// hashed because they contain code/data loaded into the machine.
+
+pub fn profile_id(profile: str) -> u8 {
+    if profile == PROFILE_DEVICE { 1u8 } else { 0u8 }
+}
+
+pub fn halt_code_for_stopped(stopped: str) -> u8 {
+    if stopped == "unknown_instruction" {
+        HALT_UNKNOWN
+    } else if stopped == "unimplemented" {
+        HALT_GAP
+    } else if stopped == "fault" {
+        HALT_FAULT
+    } else if stopped == "truncated" {
+        HALT_TRUNCATED
+    } else {
+        HALT_RUNNING
+    }
+}
+
+@overflow(wrap)
+pub fn append_state(
+    mut out: std.bytes.Bytes,
+    st: cpu.Cpu,
+    bus: cpu.RamBus,
+    flash: [u8],
+    profile: u8,
+    halt_code: u8,
+    halt_pc: u32,
+) {
+    out.push_bytes(b"FM1SNAP\x00")
+    out.push_byte(STATE_VERSION)
+    out.push_byte(profile)
+    out.push_u32_le(bus.ram_base)
+    out.push_u32_le(bus.xip_base)
+    out.push_u64_le(st.insn_count)
+    out.push_byte(halt_code)
+    out.push_u32_le(halt_pc)
+    out.push_u32_le(bus.ram.len().to_u32())
+    out.push_bytes(bus.ram.view_of())
+    out.push_u32_le(bus.xip.len().to_u32())
+    out.push_bytes(bus.xip.view_of())
+    out.push_u32_le(flash.len().to_u32())
+    out.push_bytes(flash)
+    cpu.append_core(st, mut out)
+    out.push_byte(0u8)
+}
+
+pub fn state_bytes(
+    st: cpu.Cpu,
+    bus: cpu.RamBus,
+    flash: [u8],
+    profile: u8,
+    halt_code: u8,
+    halt_pc: u32,
+) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    append_state(mut out, st, bus, flash, profile, halt_code, halt_pc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn state_hash(
+    st: cpu.Cpu,
+    bus: cpu.RamBus,
+    flash: [u8],
+    profile: u8,
+    halt_code: u8,
+    halt_pc: u32,
+) -> str {
+    let bytes: Vec<u8> = state_bytes(st, bus, flash, profile, halt_code, halt_pc)
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+// ---------------------------------------------------------------------------
+// Program loading.
+
+@overflow(wrap)
+pub fn program_from_raw(bytes: [u8], entry: u32) -> LoadedProgram fails { RawError } {
+    let ram_off: u64 = entry.wrapping_sub(cpu.RAM_BASE).to_u64()
+    let n: u64 = bytes.len()
+    let bus: cpu.RamBus = cpu.RamBus.new()
+    if ram_off < bus.ram.len() {
+        if n > bus.ram.len() - ram_off {
+            fail RawError.TooLarge { entry: entry, bytes: n }
+        }
+        bus.put_bytes(entry, bytes)
+        return LoadedProgram { bus: bus, flash: Vec.new<u8>(), entry: entry }
+    }
+    let xip_off: u64 = entry.wrapping_sub(cpu.XIP_BASE).to_u64()
+    if xip_off < XIP_SPAN {
+        if n > XIP_SPAN - xip_off {
+            fail RawError.TooLarge { entry: entry, bytes: n }
+        }
+        let xip_len: u64 = xip_off + n
+        let xip = Vec.filled<u8>(xip_len, 0u8)
+        let dst = xip.slice_mut(xip_off, xip_len)
+        let i: u64 = 0u64
+        while i < n {
+            dst[i] = bytes[i]
+            i = i + 1u64
+        }
+        let xip_bus: cpu.RamBus = cpu.RamBus.with_xip(xip)
+        return LoadedProgram { bus: xip_bus, flash: Vec.new<u8>(), entry: entry }
+    }
+    fail RawError.EntryOutsideMemory { entry: entry }
+}
+
+pub fn program_from_fwsc(bytes: [u8]) -> LoadedProgram fails { package.Error } {
+    let pkg: package.Package = package.parse_package(bytes)?
+    let flash: Vec<u8> = package.build_flash(pkg)?
+    let entry64: u64 = match package.app_entry(pkg) {
+        .Some(e) => e,
+        .None => {
+            fail package.Error.NoAppBin
+        }
+    }
+    let bus: cpu.RamBus = cpu.RamBus.with_xip(pkg.xip)
+    LoadedProgram { bus: bus, flash: flash, entry: entry64.to_u32() }
+}
+
+// ---------------------------------------------------------------------------
+// Exception/error descriptions.
+
+pub fn exception_name(kind: u8) -> str {
+    if kind == cpu.EXC_MISALIGNED_16 {
+        "misaligned-16"
+    } else if kind == cpu.EXC_MISALIGNED_32 {
+        "misaligned-32"
+    } else if kind == cpu.EXC_ILLEGAL {
+        "illegal-instruction"
+    } else if kind == cpu.EXC_DIV_ZERO {
+        "divide-by-zero"
+    } else if kind == cpu.EXC_FPU {
+        "fpu-trap"
+    } else {
+        "exception"
+    }
+}
+
+pub fn exception_reason(e: cpu.PendingException) -> str {
+    if e.kind == cpu.EXC_MISALIGNED_16 {
+        "misaligned 16-bit access at ${hex32(e.addr)} by pc ${hex32(e.pc)}"
+    } else if e.kind == cpu.EXC_MISALIGNED_32 {
+        "misaligned 32-bit access at ${hex32(e.addr)} by pc ${hex32(e.pc)}"
+    } else if e.kind == cpu.EXC_ILLEGAL {
+        "illegal instruction at pc ${hex32(e.pc)}"
+    } else if e.kind == cpu.EXC_DIV_ZERO {
+        "divide by zero at pc ${hex32(e.pc)}"
+    } else if e.kind == cpu.EXC_FPU {
+        "FPU trap at pc ${hex32(e.pc)}"
+    } else {
+        "exception kind ${e.kind} at pc ${hex32(e.pc)}"
+    }
+}
+
+pub fn exception_info(e: cpu.PendingException, reported_pc: u32) -> ExceptionInfo {
+    let addr: str = if e.kind == cpu.EXC_MISALIGNED_16 || e.kind == cpu.EXC_MISALIGNED_32 {
+        hex32(e.addr)
+    } else {
+        ""
+    }
+    ExceptionInfo {
+        cause: cpu.exception_emu_mask(e.kind),
+        name: exception_name(e.kind),
+        kind: e.kind,
+        reason: exception_reason(e),
+        culprit_pc: hex32(e.pc),
+        reported_pc: hex32(reported_pc),
+        addr: addr,
+    }
+}
+
+fn pending_exception_info(e: cpu.PendingException) -> ExceptionInfo {
+    let addr: str = if e.kind == cpu.EXC_MISALIGNED_16 || e.kind == cpu.EXC_MISALIGNED_32 {
+        hex32(e.addr)
+    } else {
+        ""
+    }
+    ExceptionInfo {
+        cause: cpu.exception_emu_mask(e.kind),
+        name: exception_name(e.kind),
+        kind: e.kind,
+        reason: "${exception_reason(e)} (pending, not yet delivered at stop)",
+        culprit_pc: hex32(e.pc),
+        reported_pc: "",
+        addr: addr,
+    }
+}
+
+pub fn unknown_first(bus: cpu.RamBus) -> str {
+    if bus.unknown.len() == 0u64 {
+        return ""
+    }
+    let u: cpu.UnknownAccess = bus.unknown[0]
+    if u.write {
+        "write 0x${hex_digits(u.addr.to_u64(), 8u64)} = ${hex32_short(u.value)} at 0x${hex_digits(u.pc.to_u64(), 8u64)}"
+    } else {
+        "read 0x${hex_digits(u.addr.to_u64(), 8u64)} at 0x${hex_digits(u.pc.to_u64(), 8u64)}"
+    }
+}
+
+fn form_at(mut bus: cpu.RamBus, pc: u32) -> str {
+    let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
+    let dec: isa.Decoded = try { isa.decode_window(parts.2)? } catch { isa.DecodeError { .. } => {
+        return "unknown"
+    } }
+    isa.form_id(dec.form)
+}
+
+fn next_suggestions(stopped: str, pc: str, form: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if stopped == "limit_guest" {
+        out.push("state")
+        out.push("disassemble --at ${pc}")
+        out.push("run --steps <larger limit>")
+    } else if stopped == "unknown_instruction" {
+        out.push("disassemble --at ${pc}")
+        out.push("report an unknown instruction at ${pc}")
+    } else if stopped == "unimplemented" {
+        out.push("disassemble --at ${pc}")
+        out.push("report an emulator gap for form '${form}'")
+    } else if stopped == "fault" {
+        out.push("explain")
+        out.push("state")
+    } else {
+        out.push("disassemble --at ${pc}")
+        out.push("report a truncated instruction fetch")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Run loop.
+
+@overflow(wrap)
+pub fn run_loaded(
+    mut core: cpu.Cpu,
+    mut bus: cpu.RamBus,
+    flash: [u8],
+    limit_steps: u64,
+    profile: str,
+) -> RunResult {
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let exceptions = Vec.new<ExceptionInfo>()
+    let errors = Vec.new<ErrorInfo>()
+    let started_ns: u64 = std.perf.now_ns()
+    let stopped: str = "limit_guest"
+    let stop_pc: u32 = core.pc
+    let stop_raw: u64 = 0u64
+    let stop_form: str = ""
+    let stop_fault_kind: u8 = 0u8
+    let stop_fault_addr: u32 = 0u32
+
+    while core.insn_count < limit_steps {
+        let sr: cpu.StepResult = cpu.step(mut core, mut bus, mut cache)
+        match sr.exception {
+            .Some(e) => {
+                exceptions.push(exception_info(e, sr.next_pc))
+            }
+            .None => {}
+        }
+        if sr.status == cpu.StepStatus.Ok {
+            // keep running
+        } else if sr.status == cpu.StepStatus.Gap {
+            stopped = "unimplemented"
+            stop_pc = sr.pc
+            stop_form = isa.form_id(sr.base)
+            break
+        } else if sr.status == cpu.StepStatus.UnknownInstruction {
+            stopped = "unknown_instruction"
+            stop_pc = sr.pc
+            stop_raw = sr.raw
+            break
+        } else if sr.status == cpu.StepStatus.Truncated {
+            stopped = "truncated"
+            stop_pc = sr.pc
+            stop_raw = sr.raw
+            break
+        } else {
+            stopped = "fault"
+            stop_pc = sr.pc
+            stop_fault_kind = sr.fault_kind
+            stop_fault_addr = sr.fault_addr
+            break
+        }
+    }
+    let end_ns: u64 = std.perf.now_ns()
+    let wall_ns: u64 = if end_ns >= started_ns { end_ns - started_ns } else { 0u64 }
+    // Remaining queued exceptions were scheduled in this run but are still
+    // waiting for their delay; list them too, marked pending.
+    let pending_i: u64 = 0u64
+    while pending_i < core.exceptions.len() {
+        exceptions.push(pending_exception_info(core.exceptions[pending_i]))
+        pending_i = pending_i + 1u64
+    }
+    let steps: u64 = core.insn_count
+    let cycle: u64 = core.insn_count
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let safe_wall: f64 = if wall_ns == 0u64 { 1.0 } else { wall_ns.to_f64() }
+    let steps_per_s: f64 = (steps.to_f64() * 1000000000.0) / safe_wall
+    let realtime_ratio: f64 = steps_per_s / 240000000.0
+    let pc_str: str = hex32(core.pc)
+    let stop_pc_str: str = hex32(stop_pc)
+    let next: Vec<str> = next_suggestions(stopped, pc_str, stop_form)
+
+    let summary: str = ""
+    if stopped == "limit_guest" {
+        let next_form: str = form_at(mut bus, core.pc)
+        summary = "Reached the guest limit of ${limit_steps} instructions at ${pc_str}; next instruction is '${next_form}'."
+    } else if stopped == "unknown_instruction" {
+        summary = "Unknown instruction at ${stop_pc_str} (raw ${hex64(stop_raw)}); stopped without changing state."
+        errors.push(ErrorInfo {
+            kind: "unknown_instruction",
+            pc: stop_pc_str,
+            raw: hex64(stop_raw),
+            form: "",
+            address: "",
+            message: "no instruction matches the 6-byte decode window at this address",
+        })
+    } else if stopped == "unimplemented" {
+        summary = "Instruction form '${stop_form}' at ${stop_pc_str} is not implemented yet (emulator gap); stopped without changing state."
+        errors.push(ErrorInfo {
+            kind: "unimplemented",
+            pc: stop_pc_str,
+            raw: "",
+            form: stop_form,
+            address: "",
+            message: "CPU Outcome.Gap: known form '${stop_form}' is not implemented in this step-2 build",
+        })
+    } else if stopped == "truncated" {
+        summary = "Truncated instruction at ${stop_pc_str} (raw ${hex64(stop_raw)}): the decode window ran past mapped memory."
+        errors.push(ErrorInfo {
+            kind: "truncated",
+            pc: stop_pc_str,
+            raw: hex64(stop_raw),
+            form: "",
+            address: "",
+            message: "instruction fetch ended at the edge of mapped memory",
+        })
+    } else {
+        summary = "Fault kind ${stop_fault_kind} at ${stop_pc_str} near address ${hex32(stop_fault_addr)}."
+        errors.push(ErrorInfo {
+            kind: "fault",
+            pc: stop_pc_str,
+            raw: "",
+            form: "",
+            address: hex32(stop_fault_addr),
+            message: "instruction-detected fault kind ${stop_fault_kind} at address ${hex32(stop_fault_addr)}",
+        })
+    }
+
+    let unknown_count: u64 = bus.unknown_count
+    let unknown_first_str: str = unknown_first(bus)
+    let profile_code: u8 = profile_id(profile)
+    let halt_code: u8 = halt_code_for_stopped(stopped)
+    let hash: str = state_hash(core, bus, flash, profile_code, halt_code, core.pc)
+    let gap: bool = stopped == "unimplemented"
+    RunResult {
+        stopped: stopped,
+        summary: summary,
+        core: 0u64,
+        pc: pc_str,
+        cycle: cycle,
+        ms: ms,
+        state_hash: hash,
+        profile: profile.clone(),
+        steps: steps,
+        gap: gap,
+        speed: SpeedInfo {
+            wall_ns: wall_ns,
+            steps_per_s: steps_per_s,
+            realtime_ratio: realtime_ratio,
+        },
+        unknown_accesses: UnknownSummary {
+            count: unknown_count,
+            first: unknown_first_str,
+        },
+        exceptions: exceptions,
+        errors: errors,
+        next: next,
+    }
+}
+
+pub fn exit_code_for_stopped(stopped: str) -> u8 {
+    if stopped == "unimplemented" {
+        3u8
+    } else if stopped == "fault" || stopped == "unknown_instruction" || stopped == "truncated" {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+fn human_text(result: RunResult) -> str {
+    let out = "stopped: ${result.stopped} (core ${result.core}) at ${result.pc}\n"
+    out.push("summary: ${result.summary}\n")
+    out.push("profile: ${result.profile}\n")
+    out.push("cycle: ${result.cycle} (${result.ms} ms at 240 MHz), steps: ${result.steps}\n")
+    out.push("speed: ${result.speed.wall_ns} ns wall, ${result.speed.steps_per_s} steps/s, ${result.speed.realtime_ratio}x real time\n")
+    out.push("state_hash: ${result.state_hash}\n")
+    out.push("exceptions: ${result.exceptions.len()}\n")
+    let i: u64 = 0u64
+    while i < result.exceptions.len() {
+        let ex = result.exceptions[i]
+        if ex.reported_pc.is_empty() {
+            out.push("  - ${ex.name}: ${ex.reason} (culprit ${ex.culprit_pc})\n")
+        } else {
+            out.push("  - ${ex.name}: ${ex.reason} (culprit ${ex.culprit_pc}, reported ${ex.reported_pc})\n")
+        }
+        i = i + 1u64
+    }
+    out.push("errors: ${result.errors.len()}\n")
+    let j: u64 = 0u64
+    while j < result.errors.len() {
+        let er = result.errors[j]
+        out.push("  - ${er.kind} at ${er.pc}: ${er.message}\n")
+        j = j + 1u64
+    }
+    out.push("unknown_accesses: ${result.unknown_accesses.count}")
+    if !result.unknown_accesses.first.is_empty() {
+        out.push(" (first: ${result.unknown_accesses.first})")
+    }
+    out.push("\n")
+    out.push("next:")
+    let k: u64 = 0u64
+    while k < result.next.len() {
+        out.push(" ${result.next[k]};")
+        k = k + 1u64
+    }
+    out.push("\n")
+    out
+}
+
+fn print_result(result: RunResult, options: RunOptions) -> bool needs { std.sys.Stdio } {
+    if options.json {
+        let ok_text: bool = say(std.json.encode<RunResult>(result))
+        let ok_nl: bool = say("\n")
+        ok_text && ok_nl
+    } else if !options.quiet {
+        say(human_text(result))
+    } else {
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI.
+
+fn looks_like_elf(file: str, bytes: [u8]) -> bool {
+    if file.ends_with(".elf") || file.ends_with(".elf32") {
+        return true
+    }
+    bytes.len() >= 4u64 && bytes[0] == 0x7Fu8 && bytes[1] == 69u8 && bytes[2] == 76u8 && bytes[3] == 70u8
+}
+
+fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(options.file)? } catch { e => {
+        std.sys.Stdio.eprintln("fm1 run: cannot read '${options.file}': $e")
+        return 2u8
+    } }
+
+    if options.raw {
+        match try { program_from_raw(bytes.view_of(), options.entry)? } {
+            .Ok(program) => execute_loaded(mut program, options),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fm1 run: ${e.message()}; use --entry with an address in RAM (0x01C00000..0x01C80000) or XIP (0x02000000..0x02100000)")
+                2u8
+            }
+        }
+    } else if looks_like_elf(options.file, bytes.view_of()) {
+        std.sys.Stdio.eprintln("fm1 run: ELF firmware loading is not supported yet (step 5 adds ELF32/DWARF); use a .fwsc package or --raw --entry HEX")
+        3u8
+    } else if options.file.ends_with(".fwsc") {
+        match try { program_from_fwsc(bytes.view_of())? } {
+            .Ok(program) => execute_loaded(mut program, options),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fm1 run: invalid .fwsc package '${options.file}': $e")
+                1u8
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("fm1 run: cannot tell the file kind of '${options.file}': expected a .fwsc package or .elf, or pass --raw --entry HEX")
+        2u8
+    }
+}
+
+fn execute_loaded(mut program: LoadedProgram, options: RunOptions) -> u8 needs { std.sys.Stdio } {
+    let entry: u32 = if options.raw {
+        program.entry
+    } else if options.has_entry {
+        options.entry
+    } else {
+        program.entry
+    }
+    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
+    let result: RunResult = run_loaded(
+        mut core,
+        mut program.bus,
+        program.flash.view_of(),
+        options.steps,
+        options.profile,
+    )
+    let code: u8 = exit_code_for_stopped(result.stopped)
+    let written: bool = print_result(result, options)
+    if !written {
+        // Output failure still leaves the exit code from the run outcome.
+    }
+    code
+}
+
+pub fn run_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_run_args(args) {
+        RunParse.Help => {
+            say(RUN_USAGE)
+            0u8
+        }
+        RunParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 run: $message")
+            std.sys.Stdio.eprintln(RUN_USAGE)
+            2u8
+        }
+        RunParse.Run { options } => execute_cli(options),
+    }
+}

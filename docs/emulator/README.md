@@ -8,6 +8,7 @@ from research only: no emulator code exists yet.
 | This file | Goal, decisions, architecture, build order |
 | [agent-api.md](agent-api.md) | How agents drive and debug it, and the A/B test of CLI plus skill against MCP |
 | [hardware.md](hardware.md) | What the chip and board do, and where each fact comes from |
+| [ui-plan.md](ui-plan.md) | The FM-1 window: look, input, Blood `ui` member, debug overlays |
 
 ## Goal
 
@@ -184,7 +185,8 @@ difference is explained.
 **7. The long tail.** FFT and vector engine, EQ, resampler, `copex`, then whatever the failure list says.
 *Check:* the whole catalogue gate, run on a schedule in shards.
 
-**8. Live use and real timing.** Window, sound, MIDI devices, then the `device` timing profile.
+**8. Live use and real timing.** Window, sound, MIDI devices, then the `device` timing profile. The window is drawn
+with Blood's `ui` package in its own member, laid out like an FM-1 with original art; see [ui-plan.md](ui-plan.md).
 *Check:* real-time play on the Mac without dropouts. Instruction costs within 10% of the published measurements.
 
 Agents debug and test without a window, so it comes last. If live play matters sooner, it can follow step 4.

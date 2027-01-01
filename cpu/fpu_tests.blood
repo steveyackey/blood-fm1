@@ -1,0 +1,305 @@
+namespace cpu
+
+// Softfloat edge-case tests (vectors generated from pi32v2-isa s.py) and a
+// copex hardware-fixture check.  The copex odd word of modes 22..26 is an
+// undocumented internal residual (verify.py leaves it undefined), so only the
+// defined even component is checked for those modes.
+
+test "softfloat add, sub, mul, div vectors" {
+    assert cpu.softfloat.add(0x00000000u32, 0x00000000u32) == 0x00000000u32
+    assert cpu.softfloat.add(0x80000000u32, 0x80000000u32) == 0x80000000u32
+    assert cpu.softfloat.add(0x80000000u32, 0x00000000u32) == 0x00000000u32
+    assert cpu.softfloat.add(0x3F800000u32, 0x3F800000u32) == 0x40000000u32
+    assert cpu.softfloat.add(0x3F800000u32, 0xBF800000u32) == 0x00000000u32
+    assert cpu.softfloat.add(0x7F800000u32, 0xFF800000u32) == 0x7F800001u32
+    assert cpu.softfloat.add(0x7F800000u32, 0x7F800000u32) == 0x7F800000u32
+    assert cpu.softfloat.add(0x7FC12345u32, 0x3F800000u32) == 0x7F800001u32
+    assert cpu.softfloat.add(0x00000001u32, 0x00000001u32) == 0x00000002u32
+    assert cpu.softfloat.add(0x7F7FFFFFu32, 0x7F7FFFFFu32) == 0x7F800000u32
+    assert cpu.softfloat.add(0x3F800000u32, 0x33800000u32) == 0x3F800000u32
+    assert cpu.softfloat.add(0x3F800001u32, 0x33800000u32) == 0x3F800002u32
+    assert cpu.softfloat.add(0x3F800000u32, 0x33800001u32) == 0x3F800001u32
+    assert cpu.softfloat.add(0x00000001u32, 0x3F000000u32) == 0x3F000000u32
+    assert cpu.softfloat.add(0x00000003u32, 0x80000000u32) == 0x00000003u32
+    assert cpu.softfloat.sub(0x3F800000u32, 0x3F800000u32) == 0x00000000u32
+    assert cpu.softfloat.sub(0x80000000u32, 0x00000000u32) == 0x80000000u32
+    assert cpu.softfloat.sub(0x00000000u32, 0x80000000u32) == 0x00000000u32
+    assert cpu.softfloat.sub(0x3F800000u32, 0x40000000u32) == 0xBF800000u32
+    assert cpu.softfloat.sub(0x7F800000u32, 0x7F800000u32) == 0x7F800001u32
+    assert cpu.softfloat.sub(0x3F800000u32, 0xBF800000u32) == 0x40000000u32
+    assert cpu.softfloat.mul(0x3F800000u32, 0x40000000u32) == 0x40000000u32
+    assert cpu.softfloat.mul(0x80000000u32, 0x3F800000u32) == 0x80000000u32
+    assert cpu.softfloat.mul(0x80000000u32, 0xBF800000u32) == 0x00000000u32
+    assert cpu.softfloat.mul(0x7F800000u32, 0x00000000u32) == 0x7F800001u32
+    assert cpu.softfloat.mul(0xFF800000u32, 0x40000000u32) == 0xFF800000u32
+    assert cpu.softfloat.mul(0x3F800001u32, 0x3F800001u32) == 0x3F800002u32
+    assert cpu.softfloat.mul(0x7F7FFFFFu32, 0x40000000u32) == 0x7F800000u32
+    assert cpu.softfloat.mul(0x00000001u32, 0x3F000000u32) == 0x00000000u32
+    assert cpu.softfloat.mul(0x00000003u32, 0x3F000000u32) == 0x00000002u32
+    assert cpu.softfloat.mul(0xBF800000u32, 0xBF800000u32) == 0x3F800000u32
+    assert cpu.softfloat.div(0x3F800000u32, 0x40400000u32) == 0x3EAAAAABu32
+    assert cpu.softfloat.div(0x3F800000u32, 0x00000000u32) == 0x7F800000u32
+    assert cpu.softfloat.div(0xBF800000u32, 0x00000000u32) == 0xFF800000u32
+    assert cpu.softfloat.div(0x00000000u32, 0x00000000u32) == 0x7F800001u32
+    assert cpu.softfloat.div(0x7F800000u32, 0x7F800000u32) == 0x7F800001u32
+    assert cpu.softfloat.div(0x3F800000u32, 0x7F800000u32) == 0x00000000u32
+    assert cpu.softfloat.div(0xBF800000u32, 0x7F800000u32) == 0x80000000u32
+    assert cpu.softfloat.div(0x00000000u32, 0x3F800000u32) == 0x00000000u32
+    assert cpu.softfloat.div(0x80000000u32, 0x3F800000u32) == 0x80000000u32
+    assert cpu.softfloat.div(0x3F800000u32, 0x40000000u32) == 0x3F000000u32
+    assert cpu.softfloat.div(0x00000001u32, 0x40400000u32) == 0x00000000u32
+    assert cpu.softfloat.madd(0x3F800000u32, 0x40000000u32, 0x40400000u32) == 0x40E00000u32
+    assert cpu.softfloat.msub(0x40E00000u32, 0x40000000u32, 0x40400000u32) == 0x3F800000u32
+    assert cpu.softfloat.madd(0x00000000u32, 0x3F800001u32, 0x3F7FFFFEu32) == 0x3F800000u32
+    assert cpu.softfloat.madd(0x7FC12345u32, 0x00000000u32, 0x7F800000u32) == 0x7F800001u32
+    assert cpu.softfloat.msub(0x3F800000u32, 0x00000000u32, 0x7F800000u32) == 0x7F800001u32
+    assert cpu.softfloat.msub(0x7F800000u32, 0x40000000u32, 0x40000000u32) == 0x7F800000u32
+}
+
+test "softfloat conversions vectors" {
+    assert cpu.softfloat.ftoi(0x3FC00000u32, 0u32) == 0x00000002u32
+    assert cpu.softfloat.ftoi(0x3FC00000u32, 1u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0x3FC00000u32, 2u32) == 0x00000002u32
+    assert cpu.softfloat.ftoi(0x3FC00000u32, 3u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0xBFC00000u32, 0u32) == 0xFFFFFFFEu32
+    assert cpu.softfloat.ftoi(0xBFC00000u32, 1u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftoi(0xBFC00000u32, 2u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftoi(0xBFC00000u32, 3u32) == 0xFFFFFFFEu32
+    assert cpu.softfloat.ftoi(0x3E800000u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x3E800000u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x3E800000u32, 2u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0x3E800000u32, 3u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0xBE800000u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0xBE800000u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0xBE800000u32, 2u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0xBE800000u32, 3u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftoi(0x7F800000u32, 0u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x7F800000u32, 1u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x7F800000u32, 2u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x7F800000u32, 3u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0xFF800000u32, 0u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xFF800000u32, 1u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xFF800000u32, 2u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xFF800000u32, 3u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0x7FC12345u32, 0u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x7FC12345u32, 1u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x7FC12345u32, 2u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x7FC12345u32, 3u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0xFFC12345u32, 0u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xFFC12345u32, 1u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xFFC12345u32, 2u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xFFC12345u32, 3u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0x4F000000u32, 0u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F000000u32, 1u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F000000u32, 2u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F000000u32, 3u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0xCF000000u32, 0u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xCF000000u32, 1u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xCF000000u32, 2u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0xCF000000u32, 3u32) == 0x80000000u32
+    assert cpu.softfloat.ftoi(0x4F7FFFFFu32, 0u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F7FFFFFu32, 1u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F7FFFFFu32, 2u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F7FFFFFu32, 3u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F800000u32, 0u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F800000u32, 1u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F800000u32, 2u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x4F800000u32, 3u32) == 0x7FFFFFFFu32
+    assert cpu.softfloat.ftoi(0x00000001u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x00000001u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x00000001u32, 2u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0x00000001u32, 3u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x80000001u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x80000001u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x80000001u32, 2u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x80000001u32, 3u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftoi(0x3F800000u32, 0u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0x3F800000u32, 1u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0x3F800000u32, 2u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0x3F800000u32, 3u32) == 0x00000001u32
+    assert cpu.softfloat.ftoi(0x80000000u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x80000000u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x80000000u32, 2u32) == 0x00000000u32
+    assert cpu.softfloat.ftoi(0x80000000u32, 3u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0x3FC00000u32, 0u32) == 0x00000002u32
+    assert cpu.softfloat.ftou(0x3FC00000u32, 1u32) == 0x00000001u32
+    assert cpu.softfloat.ftou(0x3FC00000u32, 2u32) == 0x00000002u32
+    assert cpu.softfloat.ftou(0x3FC00000u32, 3u32) == 0x00000001u32
+    assert cpu.softfloat.ftou(0xBFC00000u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0xBFC00000u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0xBFC00000u32, 2u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0xBFC00000u32, 3u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0x4F000000u32, 0u32) == 0x80000000u32
+    assert cpu.softfloat.ftou(0x4F000000u32, 1u32) == 0x80000000u32
+    assert cpu.softfloat.ftou(0x4F000000u32, 2u32) == 0x80000000u32
+    assert cpu.softfloat.ftou(0x4F000000u32, 3u32) == 0x80000000u32
+    assert cpu.softfloat.ftou(0x4F7FFFFFu32, 0u32) == 0xFFFFFF00u32
+    assert cpu.softfloat.ftou(0x4F7FFFFFu32, 1u32) == 0xFFFFFF00u32
+    assert cpu.softfloat.ftou(0x4F7FFFFFu32, 2u32) == 0xFFFFFF00u32
+    assert cpu.softfloat.ftou(0x4F7FFFFFu32, 3u32) == 0xFFFFFF00u32
+    assert cpu.softfloat.ftou(0x4F800000u32, 0u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x4F800000u32, 1u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x4F800000u32, 2u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x4F800000u32, 3u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x7F800000u32, 0u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x7F800000u32, 1u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x7F800000u32, 2u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x7F800000u32, 3u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0xFF800000u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0xFF800000u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0xFF800000u32, 2u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0xFF800000u32, 3u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0x7FC12345u32, 0u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x7FC12345u32, 1u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x7FC12345u32, 2u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x7FC12345u32, 3u32) == 0xFFFFFFFFu32
+    assert cpu.softfloat.ftou(0x80000000u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0x80000000u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0x80000000u32, 2u32) == 0x00000000u32
+    assert cpu.softfloat.ftou(0x80000000u32, 3u32) == 0x00000000u32
+    assert cpu.softfloat.ftof(0x3FC00000u32, 0u32) == 0x40000000u32
+    assert cpu.softfloat.ftof(0x3FC00000u32, 1u32) == 0x3F800000u32
+    assert cpu.softfloat.ftof(0x3FC00000u32, 2u32) == 0x40000000u32
+    assert cpu.softfloat.ftof(0x3FC00000u32, 3u32) == 0x3F800000u32
+    assert cpu.softfloat.ftof(0xBFC00000u32, 0u32) == 0xC0000000u32
+    assert cpu.softfloat.ftof(0xBFC00000u32, 1u32) == 0xBF800000u32
+    assert cpu.softfloat.ftof(0xBFC00000u32, 2u32) == 0xBF800000u32
+    assert cpu.softfloat.ftof(0xBFC00000u32, 3u32) == 0xC0000000u32
+    assert cpu.softfloat.ftof(0x3E800000u32, 0u32) == 0x00000000u32
+    assert cpu.softfloat.ftof(0x3E800000u32, 1u32) == 0x00000000u32
+    assert cpu.softfloat.ftof(0x3E800000u32, 2u32) == 0x3F800000u32
+    assert cpu.softfloat.ftof(0x3E800000u32, 3u32) == 0x00000000u32
+    assert cpu.softfloat.ftof(0xBE800000u32, 0u32) == 0x80000000u32
+    assert cpu.softfloat.ftof(0xBE800000u32, 1u32) == 0x80000000u32
+    assert cpu.softfloat.ftof(0xBE800000u32, 2u32) == 0x80000000u32
+    assert cpu.softfloat.ftof(0xBE800000u32, 3u32) == 0xBF800000u32
+    assert cpu.softfloat.ftof(0x7FC12345u32, 0u32) == 0x7FC00000u32
+    assert cpu.softfloat.ftof(0x7FC12345u32, 1u32) == 0x7FC00000u32
+    assert cpu.softfloat.ftof(0x7FC12345u32, 2u32) == 0x7FC00000u32
+    assert cpu.softfloat.ftof(0x7FC12345u32, 3u32) == 0x7FC00000u32
+    assert cpu.softfloat.ftof(0xFFC12345u32, 0u32) == 0xFFC00000u32
+    assert cpu.softfloat.ftof(0xFFC12345u32, 1u32) == 0xFFC00000u32
+    assert cpu.softfloat.ftof(0xFFC12345u32, 2u32) == 0xFFC00000u32
+    assert cpu.softfloat.ftof(0xFFC12345u32, 3u32) == 0xFFC00000u32
+    assert cpu.softfloat.ftof(0x7F800000u32, 0u32) == 0x7F800000u32
+    assert cpu.softfloat.ftof(0x7F800000u32, 1u32) == 0x7F800000u32
+    assert cpu.softfloat.ftof(0x7F800000u32, 2u32) == 0x7F800000u32
+    assert cpu.softfloat.ftof(0x7F800000u32, 3u32) == 0x7F800000u32
+    assert cpu.softfloat.ftof(0x4B000001u32, 0u32) == 0x4B000001u32
+    assert cpu.softfloat.ftof(0x4B000001u32, 1u32) == 0x4B000001u32
+    assert cpu.softfloat.ftof(0x4B000001u32, 2u32) == 0x4B000001u32
+    assert cpu.softfloat.ftof(0x4B000001u32, 3u32) == 0x4B000001u32
+    assert cpu.softfloat.ftof(0x80000000u32, 0u32) == 0x80000000u32
+    assert cpu.softfloat.ftof(0x80000000u32, 1u32) == 0x80000000u32
+    assert cpu.softfloat.ftof(0x80000000u32, 2u32) == 0x80000000u32
+    assert cpu.softfloat.ftof(0x80000000u32, 3u32) == 0x80000000u32
+    assert cpu.softfloat.itof(0x00000000u32) == 0x00000000u32
+    assert cpu.softfloat.itof(0x00000001u32) == 0x3F800000u32
+    assert cpu.softfloat.itof(0xFFFFFFFFu32) == 0xBF800000u32
+    assert cpu.softfloat.itof(0x80000000u32) == 0xCF000000u32
+    assert cpu.softfloat.itof(0x7FFFFFFFu32) == 0x4F000000u32
+    assert cpu.softfloat.itof(0x01000001u32) == 0x4B800000u32
+    assert cpu.softfloat.itof(0x01000003u32) == 0x4B800002u32
+    assert cpu.softfloat.itof(0x7FFFFF00u32) == 0x4EFFFFFEu32
+    assert cpu.softfloat.utof(0x00000000u32) == 0x00000000u32
+    assert cpu.softfloat.utof(0x00000001u32) == 0x3F800000u32
+    assert cpu.softfloat.utof(0xFFFFFFFFu32) == 0x4F800000u32
+    assert cpu.softfloat.utof(0x80000000u32) == 0x4F000000u32
+    assert cpu.softfloat.utof(0x7FFFFFFFu32) == 0x4F000000u32
+    assert cpu.softfloat.utof(0x01000001u32) == 0x4B800000u32
+    assert cpu.softfloat.utof(0x01000003u32) == 0x4B800002u32
+    assert cpu.softfloat.to_half_low(0x3F800000u32) == 0x3C00u32
+    assert cpu.softfloat.to_half_low(0xC0000000u32) == 0xC000u32
+    assert cpu.softfloat.to_half_low(0x477FE000u32) == 0x7BFFu32
+    assert cpu.softfloat.to_half_low(0x477FF000u32) == 0x7C00u32
+    assert cpu.softfloat.to_half_low(0x38800000u32) == 0x0400u32
+    assert cpu.softfloat.to_half_low(0x00000000u32) == 0x0000u32
+    assert cpu.softfloat.to_half_low(0x80000000u32) == 0x8000u32
+    assert cpu.softfloat.to_half_low(0x7FC00000u32) == 0x7E00u32
+    assert cpu.softfloat.to_half_low(0x7F800001u32) == 0x7C01u32
+    assert cpu.softfloat.to_half_low(0xFFC00000u32) == 0xFE00u32
+    assert cpu.softfloat.to_half_low(0xFF800001u32) == 0xFC01u32
+    assert cpu.softfloat.to_half_low(0x7F800000u32) == 0x7C00u32
+    assert cpu.softfloat.to_half_low(0xFF800000u32) == 0xFC00u32
+    assert cpu.softfloat.to_half_low(0x33000000u32) == 0x0000u32
+    assert cpu.softfloat.to_half_low(0x33800000u32) == 0x0001u32
+    assert cpu.softfloat.to_half_low(0xBF800000u32) == 0xBC00u32
+    assert cpu.softfloat.from_half(0x0000u32) == 0x00000000u32
+    assert cpu.softfloat.from_half(0x8000u32) == 0x80000000u32
+    assert cpu.softfloat.from_half(0x3C00u32) == 0x3F800000u32
+    assert cpu.softfloat.from_half(0xBC00u32) == 0xBF800000u32
+    assert cpu.softfloat.from_half(0x7BFFu32) == 0x477FE000u32
+    assert cpu.softfloat.from_half(0x7C00u32) == 0x7F800000u32
+    assert cpu.softfloat.from_half(0xFC00u32) == 0xFF800000u32
+    assert cpu.softfloat.from_half(0x7E00u32) == 0x7FC00000u32
+    assert cpu.softfloat.from_half(0x7C01u32) == 0x7F800001u32
+    assert cpu.softfloat.from_half(0xFE00u32) == 0xFFC00000u32
+    assert cpu.softfloat.from_half(0xFC01u32) == 0xFF800001u32
+    assert cpu.softfloat.from_half(0x0001u32) == 0x33800000u32
+    assert cpu.softfloat.from_half(0x3BFFu32) == 0x3F7FE000u32
+    assert cpu.softfloat.from_half(0x0400u32) == 0x38800000u32
+}
+
+test "softfloat compare and minmax vectors" {
+    assert cpu.softfloat.compare(0x3F800000u32, 0x40000000u32) == 8u8
+    assert cpu.softfloat.compare(0x40000000u32, 0x3F800000u32) == 2u8
+    assert cpu.softfloat.compare(0x3F800000u32, 0x3F800000u32) == 6u8
+    assert cpu.softfloat.compare(0x00000000u32, 0x80000000u32) == 6u8
+    assert cpu.softfloat.compare(0x7FC12345u32, 0x3F800000u32) == 3u8
+    assert cpu.softfloat.compare(0xFF800000u32, 0x7F800000u32) == 8u8
+    assert cpu.softfloat.fmin(0x7FC12345u32, 0x3F800000u32) == 0x3F800000u32
+    assert cpu.softfloat.fmax(0x7FC12345u32, 0x3F800000u32) == 0x3F800000u32
+    assert cpu.softfloat.fmin(0x3F800000u32, 0xFFC00001u32) == 0x3F800000u32
+    assert cpu.softfloat.fmax(0x3F800000u32, 0xFFC00001u32) == 0x3F800000u32
+    assert cpu.softfloat.fmin(0x7FC12345u32, 0xFFC00001u32) == 0xFFC00001u32
+    assert cpu.softfloat.fmax(0x7FC12345u32, 0xFFC00001u32) == 0xFFC00001u32
+    assert cpu.softfloat.fmin(0x00000000u32, 0x80000000u32) == 0x80000000u32
+    assert cpu.softfloat.fmax(0x00000000u32, 0x80000000u32) == 0x00000000u32
+    assert cpu.softfloat.fmin(0x80000000u32, 0x00000000u32) == 0x80000000u32
+    assert cpu.softfloat.fmax(0x80000000u32, 0x00000000u32) == 0x00000000u32
+    assert cpu.softfloat.fmin(0x7F800000u32, 0x3F800000u32) == 0x3F800000u32
+    assert cpu.softfloat.fmax(0x7F800000u32, 0x3F800000u32) == 0x7F800000u32
+    assert cpu.softfloat.fmin(0x3F800000u32, 0x3F800000u32) == 0x3F800000u32
+    assert cpu.softfloat.fmax(0x3F800000u32, 0x3F800000u32) == 0x3F800000u32
+}
+
+@overflow(wrap)
+fn copex_diag() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, FixtureError } {
+    let bytes = std.sys.Fs.read("cpu/fixtures/hw_replay.bin")?
+    let fx = parse_replay_fixture(bytes.view_of())?
+    let mism: u64 = 0u64
+    let i: u64 = 0u64
+    while i < fx.case_count() {
+        let c = fx.case(i)
+        if c.is_copex_tolerance() {
+            let mode: u32 = fx.code_byte(c, 2u64).to_u32() & 31u32
+            let lo_b: u32 = fx.code_byte(c, 2u64).to_u32()
+            let hi_b: u32 = fx.code_byte(c, 3u64).to_u32()
+            let w: u32 = lo_b | (hi_b << 8u32)
+            let rp: u64 = ((w >> 13u32) & 7u32).to_u64()
+            let sp: u64 = ((w >> 9u32) & 7u32).to_u64()
+            let x: u32 = fx.reg_in(c, 2u64 * sp)
+            let y: u32 = fx.reg_in(c, 2u64 * sp + 1u64)
+            let got = groups.fpu.copex_pair(mode, x, y)
+            let want_lo: u32 = fx.out_reg(c, 2u64 * rp)
+            let want_hi: u32 = fx.out_reg(c, 2u64 * rp + 1u64)
+            let ok_lo: bool = copex_word_close(mode.to_u8(), false, want_lo, want_hi, got.0, got.1)
+            let ok_hi: bool = if mode >= 22u32 && mode <= 26u32 {
+                true
+            } else {
+                copex_word_close(mode.to_u8(), true, want_lo, want_hi, got.0, got.1)
+            }
+            if !ok_lo || !ok_hi {
+                mism = mism + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    mism
+}
+
+test "copex fixture defined components" {
+    provide { std.sys.Host } {
+        assert copex_diag()? == 0u64
+    }
+}

@@ -13,7 +13,7 @@ v1 (`STATE_VERSION = 1`; the Machine snapshot header adds magic/version/memory).
 | `state.blood` | `Cpu`, `BootState`, flags, SR/pair helpers, canonical `append_core` / `state_bytes` / `state_hash` |
 | `exec.blood` | `Bus` trait, `DecodeCache`, fetch/decode, `step` (atomic pairs), group dispatch, exception retirement |
 | `control.blood` | `groups.control`: framework block scanning/finish (`scan_block_end`, `finish_step`) + foundation control forms |
-| `alu.blood` | `groups.alu`: foundation ALU/constant forms (later agents fill remaining forms) |
+| `alu.blood` | `groups.alu`: arithmetic (non-mul/div), bitops, constants, logic, moves, shifts |
 | `mem.blood` | `RamBus` (step-2 flat 512 KiB RAM + optional XIP + unknown log), alignment helpers, `groups.mem` foundation loads/stores |
 | `mul.blood`, `dsp.blood`, `fpu.blood` | Group stubs (`groups.mul`, `groups.dsp`, `groups.fpu`) |
 | `softfloat.blood` | Bit-exact float stub (`cpu.softfloat`; integer only, never host f32) |
@@ -152,18 +152,30 @@ Cpu fields (sp, sreg, rep_*, pred_skips) directly through methods.
   state**; caller reports the form id and stops.
 - `Outcome.Fault { kind, addr }` — instruction-detected fault.
 
-### Foundation forms implemented now (replace/extend as agents fill files)
+### Implemented forms (step 2)
 
-- `groups.alu`: `li.u8`, `li.s16`, `li.half` (handles `.p` via base id),
-  `mov.rr`, `add.rrr`, `sub.rrr` (including `.p` heads).
-- `groups.control`: framework helpers `scan_block_end`, `finish_step`,
-  `push_pred_skip`; forms `nop`, `csync`, `trigger`, `idle`, `beqz`, `bnez`,
-  `goto.s/l/r`, `call.s/l/r`, `rts`, `rti`, `rtx`, `rte`, `rep`, `rep.i`,
-  `if.eq.rr`, `if.ne.rr`, `if.lt.rr`, `if.ge.rr` (if-block openers push a
-  pred_skip when taken with an else part; not taken branches to `then_end`).
-- `groups.mem`: `ld.w`, `st.w`, `ld.hu`, `st.h`, `ld.bu`, `st.b` (base +
-  offset forms); `RamBus`, alignment-aware load/store helpers.
-- `groups.mul`, `groups.dsp`, `groups.fpu`: all forms return `Gap`.
+- `groups.alu`: arithmetic (except `mul*`/`div*`/`madd*`/`msub*`), bitops,
+  constants, logic, moves, shifts — every table form in these groups.
+- `groups.control`: branches, jumps, returns, control, cache; framework helpers
+  `scan_block_end`, `finish_step`, `push_pred_skip` (if/rep blocks).
+- `groups.mem`: memory and stack groups (loads/stores, RMW, `ld.d`/`st.d`,
+  `ld.w.npc*`, `push`/`pop`/`ldm`/`stm`, `testset.b`); `RamBus` and alignment
+  helpers.
+- `groups.mul`: multiply group, arithmetic `mul.*`/`div.*`/`madd*`/`msub*`, and
+  DSP ids starting `mul`/`madd`/`msub`/`sum`/`sad4`/`add4`. The six reset-chip
+  `mul.mem2.hh.i.{u,s}` encodings return `Gap` (no model); `execute_form` routes
+  by form id so these cross-group forms reach `groups.mul` and `copex.*`
+  reaches `groups.fpu`.
+- `groups.dsp`: remaining DSP forms (saturate, pack/unpack, vector lanes,
+  `addsub`/`addadd`, compare masks). The unnamed `unknown4to7` / `unknown14to15`
+  compare encodings return `Outcome.Fault` (illegal).
+- `groups.fpu` + `cpu.softfloat`: all FPU forms and `copex.*`; binary32/16
+  operations are bit-exact integers (never host f32).
+
+Hardware replay: `cpu/replay.blood`, tests `cpu/replay_tests.blood`, results
+and residual risks in `cpu/replay_report.md` (13,596 / 13,769 cases pass; 173
+known skips: 46 copex history, 48 undecoded, 79 missing-environment; 0 gaps,
+0 mismatches).
 
 ### Helpers for branch/control agents
 

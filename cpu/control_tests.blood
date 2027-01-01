@@ -1,0 +1,523 @@
+// Directed tests for groups.control: branches, blocks, jumps, returns,
+// control and cache forms beyond the hardware replay fixture (which has no
+// cases for `if` blocks, table branches, cli/sti or most trap/event ops).
+
+namespace cpu
+
+priv const CTL_PC: u32 = 0x01C30000u32
+
+priv fn ctl_bus() -> RamBus {
+    RamBus.with_ram_size(0x40000u64)
+}
+
+@overflow(wrap)
+priv fn ctl_put2(mut bus: RamBus, addr: u32, w: u32) {
+    bus.put_bytes(addr, [
+        (w & 0xFFu32).to_u8(),
+        ((w >> 8u32) & 0xFFu32).to_u8(),
+    ])
+}
+
+@overflow(wrap)
+priv fn ctl_put4(mut bus: RamBus, addr: u32, w: u32) {
+    bus.put_bytes(addr, [
+        (w & 0xFFu32).to_u8(),
+        ((w >> 8u32) & 0xFFu32).to_u8(),
+        ((w >> 16u32) & 0xFFu32).to_u8(),
+        ((w >> 24u32) & 0xFFu32).to_u8(),
+    ])
+}
+
+// li.u8 {r} = n: 001iiiii01jjjrrr.
+@overflow(wrap)
+priv fn ctl_li_u8(r: u32, n: u32) -> [u8; 2] {
+    let i: u32 = n & 0x1Fu32
+    let j: u32 = (n >> 5u32) & 7u32
+    let h: u32 = 0x2000u32 | (i << 8u32) | 0x40u32 | (j << 3u32) | (r & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+// add.rrr.p / ld.w partner pair head helpers (same encodings as state_tests).
+@overflow(wrap)
+priv fn ctl_add_p(d: u32, a: u32, b: u32) -> [u8; 2] {
+    let h: u32 = 0xDC00u32 | (((b >> 1u32) & 3u32) << 7u32)
+        | ((a & 7u32) << 4u32) | ((b & 1u32) << 3u32) | (d & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn ctl_ldw(d: u32, b: u32) -> [u8; 2] {
+    let h: u32 = 0x6000u32 | ((b & 7u32) << 4u32) | (d & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+priv fn ctl_enc4(h1: u32, h2: u32) -> [u8; 4] {
+    [
+        (h1 & 0xFFu32).to_u8(),
+        ((h1 >> 8u32) & 0xFFu32).to_u8(),
+        (h2 & 0xFFu32).to_u8(),
+        ((h2 >> 8u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+// Execute an rr block with 1 then unit and 1 else unit: r2=1 in then,
+// r2=2 in else, tail r3=7.
+priv fn ctl_block_rr(
+    first: u32,
+    r: u32,
+    s: u32,
+    mode: u32,
+    av: u32,
+    bv: u32,
+    expect_taken: bool,
+) {
+    let bus: RamBus = ctl_bus()
+    let pc: u32 = CTL_PC
+    let h1: u32 = first | (r & 15u32)
+    let h2: u32 = (1u32 << 12u32) | ((s & 15u32) << 8u32) | (mode & 0xFFu32)
+    bus.put_bytes(pc, ctl_enc4(h1, h2))
+    bus.put_bytes(pc + 4u32, ctl_li_u8(2u32, 1u32))
+    bus.put_bytes(pc + 6u32, ctl_li_u8(2u32, 2u32))
+    bus.put_bytes(pc + 8u32, ctl_li_u8(3u32, 7u32))
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    cpu.flags = 5u8
+    cpu.set_r(r.to_u64(), av)
+    cpu.set_r(s.to_u64(), bv)
+    let cache: DecodeCache = DecodeCache.new()
+    let s1: StepResult = step(mut cpu, mut bus, mut cache)
+    assert s1.status == StepStatus.Ok
+    assert cpu.flags == 5u8
+    if expect_taken {
+        assert cpu.pc == pc + 4u32
+        assert cpu.pred_skips.len() == 1u64
+        let s2: StepResult = step(mut cpu, mut bus, mut cache)
+        assert s2.status == StepStatus.Ok
+        assert cpu.get_r(2u64) == 1u32
+        assert cpu.pc == pc + 8u32
+        assert cpu.pred_skips.len() == 0u64
+    } else {
+        assert cpu.pc == pc + 6u32
+        assert cpu.pred_skips.len() == 0u64
+        let s2: StepResult = step(mut cpu, mut bus, mut cache)
+        assert s2.status == StepStatus.Ok
+        assert cpu.get_r(2u64) == 2u32
+        assert cpu.pc == pc + 8u32
+    }
+    let s3: StepResult = step(mut cpu, mut bus, mut cache)
+    assert s3.status == StepStatus.Ok
+    assert cpu.get_r(3u64) == 7u32
+    assert cpu.flags == 5u8
+}
+
+// Execute an imm/modimm block with field n in the second word.
+priv fn ctl_block_imm(
+    first: u32,
+    r: u32,
+    imm: u32,
+    av: u32,
+    expect_taken: bool,
+) {
+    let bus: RamBus = ctl_bus()
+    let pc: u32 = CTL_PC
+    let h1: u32 = first | (r & 15u32)
+    let h2: u32 = (1u32 << 12u32) | (imm & 0xFFFu32)
+    bus.put_bytes(pc, ctl_enc4(h1, h2))
+    bus.put_bytes(pc + 4u32, ctl_li_u8(2u32, 1u32))
+    bus.put_bytes(pc + 6u32, ctl_li_u8(2u32, 2u32))
+    bus.put_bytes(pc + 8u32, ctl_li_u8(3u32, 7u32))
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    cpu.flags = 5u8
+    cpu.set_r(r.to_u64(), av)
+    let cache: DecodeCache = DecodeCache.new()
+    let s1: StepResult = step(mut cpu, mut bus, mut cache)
+    assert s1.status == StepStatus.Ok
+    assert cpu.flags == 5u8
+    if expect_taken {
+        assert cpu.pc == pc + 4u32
+        let s2: StepResult = step(mut cpu, mut bus, mut cache)
+        assert s2.status == StepStatus.Ok
+        assert cpu.get_r(2u64) == 1u32
+        assert cpu.pc == pc + 8u32
+    } else {
+        assert cpu.pc == pc + 6u32
+        let s2: StepResult = step(mut cpu, mut bus, mut cache)
+        assert s2.status == StepStatus.Ok
+        assert cpu.get_r(2u64) == 2u32
+        assert cpu.pc == pc + 8u32
+    }
+    let s3: StepResult = step(mut cpu, mut bus, mut cache)
+    assert s3.status == StepStatus.Ok
+    assert cpu.get_r(3u64) == 7u32
+}
+
+test "control block conditions unsigned signed and immediates" {
+    // if.ge.rr unsigned: 0xffffffff >= 1 true
+    ctl_block_rr(0xE910u32, 1u32, 2u32, 0u32, 0xFFFFFFFFu32, 1u32, true)
+    // ifs.ge.rr signed: -1 >= 1 false
+    ctl_block_rr(0xED10u32, 1u32, 2u32, 0u32, 0xFFFFFFFFu32, 1u32, false)
+    // ifs.lt.rr signed: -1 < 1 true
+    ctl_block_rr(0xED90u32, 1u32, 2u32, 0u32, 0xFFFFFFFFu32, 1u32, true)
+    // if.lt.rr unsigned: 1 < 0xffffffff true
+    ctl_block_rr(0xE990u32, 1u32, 2u32, 0u32, 1u32, 0xFFFFFFFFu32, true)
+    // if.eq.and.rr: (2 & 1) == 0 true
+    ctl_block_rr(0xEA10u32, 1u32, 2u32, 0u32, 2u32, 1u32, true)
+    // if.ne.and.rr: (3 & 1) != 0 true; (2 & 1) == 0 false
+    ctl_block_rr(0xEA10u32, 1u32, 2u32, 0x80u32, 3u32, 1u32, true)
+    ctl_block_rr(0xEA10u32, 1u32, 2u32, 0x80u32, 2u32, 1u32, false)
+    // if.unknown.rr.1 matches AND-zero on hardware (run 4)
+    ctl_block_rr(0xEA10u32, 1u32, 2u32, 0x40u32, 2u32, 1u32, true)
+    ctl_block_rr(0xEA10u32, 1u32, 2u32, 0x40u32, 3u32, 1u32, false)
+    // iff.ne.rr.1..6 match AND-nonzero on hardware (run 5)
+    ctl_block_rr(0xEA10u32, 1u32, 2u32, 0xA0u32, 3u32, 1u32, true)
+    ctl_block_rr(0xEA10u32, 1u32, 2u32, 0xA0u32, 2u32, 1u32, false)
+    // if.lt.ri.s12 unsigned immediate 5: 3 < 5 true, 0xfffffffe < 5 false
+    ctl_block_imm(0xE9B0u32, 1u32, 5u32, 3u32, true)
+    ctl_block_imm(0xE9B0u32, 1u32, 5u32, 0xFFFFFFFEu32, false)
+    // if.ge.ri.s12 zero-extends the 12-bit immediate: 0x7ff >= 0x800 false
+    ctl_block_imm(0xE930u32, 1u32, 0x800u32, 0x7FFu32, false)
+    // ifs.lt.ri.s12 sign-extends: -3 < -2 true, -1 < -2 false
+    ctl_block_imm(0xEDB0u32, 1u32, 0xFFEu32, 0xFFFFFFFDu32, true)
+    ctl_block_imm(0xEDB0u32, 1u32, 0xFFEu32, 0xFFFFFFFFu32, false)
+    // if.eq.ri.modimm: raw 5 is value 5
+    ctl_block_imm(0xE820u32, 1u32, 5u32, 5u32, true)
+    ctl_block_imm(0xE820u32, 1u32, 5u32, 6u32, false)
+}
+
+test "control floating blocks and if unknown" {
+    // iff.lt.rr: 1.0 < 2.0 true; NaN ordered false
+    ctl_block_rr(0xE990u32, 1u32, 2u32, 0x80u32, 0x3F800000u32, 0x40000000u32, true)
+    ctl_block_rr(0xE990u32, 1u32, 2u32, 0x80u32, 0x7FC00000u32, 0x40000000u32, false)
+    // iff.uge.rr: NaN u>= anything true; 1.0 u>= 2.0 false
+    ctl_block_rr(0xE910u32, 1u32, 2u32, 0x80u32, 0x7FC00000u32, 0x40000000u32, true)
+    ctl_block_rr(0xE910u32, 1u32, 2u32, 0x80u32, 0x3F800000u32, 0x40000000u32, false)
+    // iff.eq.rr: +0 == -0 true; NaN false
+    ctl_block_rr(0xE810u32, 1u32, 2u32, 0x80u32, 0u32, 0x80000000u32, true)
+    ctl_block_rr(0xE810u32, 1u32, 2u32, 0x80u32, 0x7FC00000u32, 0x7FC00000u32, false)
+}
+
+test "control block without else and pair unit scan" {
+    // if.ge.rr with t=1, e=0; not taken skips the one then unit.
+    let bus: RamBus = ctl_bus()
+    let pc: u32 = CTL_PC
+    bus.put_bytes(pc, ctl_enc4(0xE911u32, 2u32 << 8u32)) // if (r1 >= r2), r=1, s=2, e=0
+    bus.put_bytes(pc + 4u32, ctl_li_u8(2u32, 1u32))
+    bus.put_bytes(pc + 6u32, ctl_li_u8(3u32, 7u32))
+    let c0: Cpu = Cpu.new(0u8)
+    c0.pc = pc
+    c0.set_r(1u64, 1u32)
+    c0.set_r(2u64, 2u32)
+    let cache: DecodeCache = DecodeCache.new()
+    let s1: StepResult = step(mut c0, mut bus, mut cache)
+    assert s1.status == StepStatus.Ok && c0.pc == pc + 6u32
+    let s2: StepResult = step(mut c0, mut bus, mut cache)
+    assert s2.status == StepStatus.Ok && c0.get_r(3u64) == 7u32
+
+    // A pair is one unit: then part is a 4-byte pair (add.rrr.p + ld.w),
+    // then_end is after both halves.
+    let bus2: RamBus = ctl_bus()
+    let pc2: u32 = CTL_PC + 0x100u32
+    bus2.put_bytes(pc2, ctl_enc4(0xE911u32, 5u32 << 8u32)) // if r1 >= r5, t=1 e=0
+    bus2.put_bytes(pc2 + 4u32, ctl_add_p(0u32, 7u32, 0u32))
+    bus2.put_bytes(pc2 + 6u32, ctl_ldw(0u32, 4u32))
+    bus2.put_bytes(pc2 + 8u32, ctl_li_u8(3u32, 9u32))
+    let c1: Cpu = Cpu.new(0u8)
+    c1.pc = pc2
+    c1.set_r(0u64, 1u32)
+    c1.set_r(4u64, RAM_BASE + 0x2000u32)
+    c1.set_r(5u64, 0u32)
+    c1.set_r(7u64, 5u32)
+    c1.set_r(1u64, 1u32)
+    let cache2: DecodeCache = DecodeCache.new()
+    let s3: StepResult = step(mut c1, mut bus2, mut cache2)
+    assert s3.status == StepStatus.Ok && c1.pc == pc2 + 4u32
+    assert c1.pred_skips.len() == 0u64
+    let s4: StepResult = step(mut c1, mut bus2, mut cache2)
+    assert s4.status == StepStatus.Ok && s4.pair && c1.pc == pc2 + 8u32
+    let s5: StepResult = step(mut c1, mut bus2, mut cache2)
+    assert s5.status == StepStatus.Ok && c1.get_r(3u64) == 9u32
+}
+
+test "control table branches tbb and tbh" {
+    let bus: RamBus = ctl_bus()
+    let pc: u32 = CTL_PC
+    // tbb [r1]: word 000000010000xxxx = 0x0100 | 1; table follows at pc+2.
+    ctl_put2(mut bus, pc, 0x0101u32)
+    bus.put_bytes(pc + 2u32, b"\x05\x00\x00\x00")
+    let c: Cpu = Cpu.new(0u8)
+    c.pc = pc
+    c.set_r(1u64, 0u32)
+    let cache: DecodeCache = DecodeCache.new()
+    let s: StepResult = step(mut c, mut bus, mut cache)
+    assert s.status == StepStatus.Ok
+    assert c.pc == pc + 2u32 + 10u32
+
+    // tbh [r1]: word 000000010001xxxx = 0x0110 | 1; r1 is a byte offset (2).
+    let pc2: u32 = CTL_PC + 0x40u32
+    ctl_put2(mut bus, pc2, 0x0111u32)
+    ctl_put2(mut bus, pc2 + 2u32, 0u32)
+    ctl_put2(mut bus, pc2 + 4u32, 7u32)
+    let c2: Cpu = Cpu.new(0u8)
+    c2.pc = pc2
+    c2.set_r(1u64, 2u32)
+    let cache2: DecodeCache = DecodeCache.new()
+    let s2: StepResult = step(mut c2, mut bus, mut cache2)
+    assert s2.status == StepStatus.Ok
+    assert c2.pc == pc2 + 2u32 + 14u32
+}
+
+test "control call.goto.r long branches callns returns and xl" {
+    // goto.r picks the register; call.r saves masked next pc.
+    let bus: RamBus = ctl_bus()
+    let pc: u32 = CTL_PC
+    // goto.r x=r3: 000000001101xxxx = 0x00D3
+    ctl_put2(mut bus, pc, 0x00D3u32)
+    let c: Cpu = Cpu.new(0u8)
+    c.pc = pc
+    c.set_r(3u64, 0x1234u32)
+    let cache: DecodeCache = DecodeCache.new()
+    let s: StepResult = step(mut c, mut bus, mut cache)
+    assert s.status == StepStatus.Ok && c.pc == 0x1234u32
+
+    // call.r x=r3: 000000001100xxxx = 0x00C3
+    ctl_put2(mut bus, pc + 2u32, 0x00C3u32)
+    let c2: Cpu = Cpu.new(0u8)
+    c2.pc = pc + 2u32
+    c2.set_r(3u64, 0x2000u32)
+    let s2: StepResult = step(mut c2, mut bus, mut cache)
+    assert s2.status == StepStatus.Ok && c2.pc == 0x2000u32
+    assert c2.rets == (pc + 4u32) & RETS_MASK
+
+    // Long compare-branch beq.ri.l r1 == 5 goto -6 (back to its own pc).
+    let pc3: u32 = CTL_PC + 0x100u32
+    // first 0xff00, second r=1 << 12 | i=5, third offset raw -3 (byte -6)
+    bus.put_bytes(pc3, b"\x00\xff\x05\x10\xfd\xff")
+    let c3: Cpu = Cpu.new(0u8)
+    c3.pc = pc3
+    c3.set_r(1u64, 5u32)
+    let s3: StepResult = step(mut c3, mut bus, mut cache)
+    assert s3.status == StepStatus.Ok && c3.pc == pc3
+
+    // call.xl relative target pc+6+4 and rets = pc+6.
+    let pc4: u32 = CTL_PC + 0x200u32
+    bus.put_bytes(pc4, b"\x80\xff\x04\x00\x00\x00")
+    let c4: Cpu = Cpu.new(0u8)
+    c4.pc = pc4
+    let s4: StepResult = step(mut c4, mut bus, mut cache)
+    assert s4.status == StepStatus.Ok
+    assert c4.rets == (pc4 + 6u32) & RETS_MASK
+    assert c4.pc == pc4 + 10u32
+
+    // gotoss.xl same offset and rets save.
+    let pc5: u32 = CTL_PC + 0x240u32
+    bus.put_bytes(pc5, b"\x80\xff\x05\x00\x00\x00")
+    let c5: Cpu = Cpu.new(0u8)
+    c5.pc = pc5
+    let s5: StepResult = step(mut c5, mut bus, mut cache)
+    assert s5.status == StepStatus.Ok
+    assert c5.rets == (pc5 + 6u32) & RETS_MASK
+    assert c5.pc == pc5 + 10u32
+
+    // callns.r selects rets/reti/retx/rete by encoded x & 3.
+    let pc6: u32 = CTL_PC + 0x280u32
+    let i: u32 = 0u32
+    while i < 4u32 {
+        ctl_put2(mut bus, pc6 + 2u32 * i, 0x0090u32 | i)
+        i = i + 1u32
+    }
+    let t0: Cpu = Cpu.new(0u8)
+    t0.pc = pc6
+    t0.rets = 0x100u32
+    t0.set_sr(SR_RETI, 0x200u32)
+    t0.set_sr(SR_RETX, 0x300u32)
+    t0.set_sr(SR_RETE, 0x400u32)
+    let r0: StepResult = step(mut t0, mut bus, mut cache)
+    assert r0.status == StepStatus.Ok && t0.pc == 0x100u32
+    let t1: Cpu = Cpu.new(0u8)
+    t1.pc = pc6 + 2u32
+    t1.rets = 0x100u32
+    t1.set_sr(SR_RETI, 0x200u32)
+    t1.set_sr(SR_RETX, 0x300u32)
+    t1.set_sr(SR_RETE, 0x400u32)
+    let r1: StepResult = step(mut t1, mut bus, mut cache)
+    assert r1.status == StepStatus.Ok && t1.pc == 0x200u32
+    let t2: Cpu = Cpu.new(0u8)
+    t2.pc = pc6 + 4u32
+    t2.set_sr(SR_RETI, 0x200u32)
+    t2.set_sr(SR_RETX, 0x340u32)
+    t2.set_sr(SR_RETE, 0x400u32)
+    let r2r: StepResult = step(mut t2, mut bus, mut cache)
+    assert r2r.status == StepStatus.Ok && t2.pc == 0x340u32
+    let t3: Cpu = Cpu.new(0u8)
+    t3.pc = pc6 + 6u32
+    t3.set_sr(SR_RETI, 0x200u32)
+    t3.set_sr(SR_RETX, 0x340u32)
+    t3.set_sr(SR_RETE, 0x400u32)
+    let r3r: StepResult = step(mut t3, mut bus, mut cache)
+    assert r3r.status == StepStatus.Ok && t3.pc == 0x400u32
+
+    // rtss/rtns/rthw select rets/reti/retx; flags/sp unchanged.
+    let pc7: u32 = CTL_PC + 0x300u32
+    ctl_put2(mut bus, pc7, 0x0084u32)
+    ctl_put2(mut bus, pc7 + 2u32, 0x0085u32)
+    ctl_put2(mut bus, pc7 + 4u32, 0x0086u32)
+    let v: Cpu = Cpu.new(0u8)
+    v.pc = pc7
+    v.rets = 0x110u32
+    v.set_sr(SR_RETI, 0x220u32)
+    v.set_sr(SR_RETX, 0x330u32)
+    v.flags = 0xFu8
+    v.sp = 0x444u32
+    let v0: StepResult = step(mut v, mut bus, mut cache)
+    assert v0.status == StepStatus.Ok && v.pc == 0x110u32
+    assert v.flags == 0xFu8 && v.sp == 0x444u32
+    v.pc = pc7 + 2u32
+    let v1: StepResult = step(mut v, mut bus, mut cache)
+    assert v1.status == StepStatus.Ok && v.pc == 0x220u32
+    v.pc = pc7 + 4u32
+    let v2: StepResult = step(mut v, mut bus, mut cache)
+    assert v2.status == StepStatus.Ok && v.pc == 0x330u32
+}
+
+test "control cli sti interrupt gates" {
+    let bus: RamBus = ctl_bus()
+    let pc: u32 = CTL_PC
+    ctl_put2(mut bus, pc, 0x0060u32) // cli
+    ctl_put2(mut bus, pc + 2u32, 0x0061u32) // sti
+    ctl_put2(mut bus, pc + 4u32, 0x00E1u32) // cli r1
+    ctl_put2(mut bus, pc + 6u32, 0x00F2u32) // sti r2
+    let c: Cpu = Cpu.new(0u8)
+    c.pc = pc
+    c.set_icfg(0x01090700u32)
+    c.flags = 5u8
+    assert c.get_sr(SR_ICFG) == 0x01090700u32 && c.ie
+    let cache: DecodeCache = DecodeCache.new()
+    let s1: StepResult = step(mut c, mut bus, mut cache)
+    assert s1.status == StepStatus.Ok
+    assert !c.ie && c.get_sr(SR_ICFG) == 0x01090500u32
+    assert c.flags == 5u8
+    let s2: StepResult = step(mut c, mut bus, mut cache)
+    assert s2.status == StepStatus.Ok
+    assert c.ie && c.get_sr(SR_ICFG) == 0x01090700u32
+    // cli r1 returns old icfg in r1 and clears bit 9.
+    c.pc = pc + 4u32
+    c.set_r(1u64, 0x1234u32)
+    let s3: StepResult = step(mut c, mut bus, mut cache)
+    assert s3.status == StepStatus.Ok
+    assert c.get_r(1u64) == 0x01090700u32
+    assert c.get_sr(SR_ICFG) == 0x01090500u32 && !c.ie
+    assert c.flags == 5u8
+    // sti r2 takes bit 9 from r2; r2 unchanged.
+    c.pc = pc + 6u32
+    c.set_r(2u64, 0x200u32)
+    let s4: StepResult = step(mut c, mut bus, mut cache)
+    assert s4.status == StepStatus.Ok
+    assert c.ie && c.get_sr(SR_ICFG) == 0x01090700u32
+    assert c.get_r(2u64) == 0x200u32
+    c.pc = pc + 6u32
+    c.set_icfg(0x01090700u32)
+    c.set_r(2u64, 0x1FFu32)
+    let s5: StepResult = step(mut c, mut bus, mut cache)
+    assert s5.status == StepStatus.Ok
+    assert !c.ie && c.get_sr(SR_ICFG) == 0x01090500u32
+}
+
+test "control noops cache events locks swi bkpt traps" {
+    let bus: RamBus = ctl_bus()
+    // no-op control/cache forms preserve registers, flags, pc advance only.
+    let pc: u32 = CTL_PC
+    let words: [u32; 12] = [
+        0x0000u32, // nop
+        0x0020u32, // csync
+        0x0022u32, // ssync
+        0x0040u32, // lockclr
+        0x0041u32, // lockset
+        0x0042u32, // sevl
+        0x0043u32, // sevg
+        0x0044u32, // wfe
+        0x00A0u32, // swi 0
+        0x0201u32, // pfetch [r1]
+        0x0211u32, // iflush [r1]
+        0x0221u32, // flush [r1]
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        ctl_put2(mut bus, pc + 2u32 * i.to_u32(), words[i])
+        i = i + 1u64
+    }
+    // trigger 4-byte
+    bus.put_bytes(pc + 24u32, b"\x70\xe8\x00\x00")
+    let j: u64 = 0u64
+    while j < 13u64 {
+        let c: Cpu = Cpu.new(0u8)
+        let at: u32 = if j == 12u64 { pc + 24u32 } else { pc + 2u32 * j.to_u32() }
+        c.pc = at
+        c.flags = 5u8
+        c.set_r(1u64, 0x55555555u32)
+        let cache: DecodeCache = DecodeCache.new()
+        let s: StepResult = step(mut c, mut bus, mut cache)
+        assert s.status == StepStatus.Ok
+        assert c.pc == at + if j == 12u64 { 4u32 } else { 2u32 }
+        assert c.flags == 5u8 && c.get_r(1u64) == 0x55555555u32
+        j = j + 1u64
+    }
+
+    // flushinv has the cache group base 0x0230 | x.
+    ctl_put2(mut bus, pc + 40u32, 0x0231u32)
+    let cf: Cpu = Cpu.new(0u8)
+    cf.pc = pc + 40u32
+    let cachef: DecodeCache = DecodeCache.new()
+    let sf: StepResult = step(mut cf, mut bus, mut cachef)
+    assert sf.status == StepStatus.Ok && cf.pc == pc + 42u32
+
+    // bkpt pops the continuation from [sp] and advances sp by 4.
+    let pc2: u32 = CTL_PC + 0x100u32
+    let sp0: u32 = RAM_BASE + 0x8000u32
+    bus.put32(sp0, 0xCAFEu32)
+    ctl_put2(mut bus, pc2, 0x0002u32)
+    let cb: Cpu = Cpu.new(0u8)
+    cb.pc = pc2
+    cb.sp = sp0
+    let cacheb: DecodeCache = DecodeCache.new()
+    let sb: StepResult = step(mut cb, mut bus, mut cacheb)
+    assert sb.status == StepStatus.Ok && cb.pc == 0xCAFEu32
+    assert cb.sp == sp0 + 4u32
+
+    // btbclr raises the illegal-instruction exception (EMU_MSG bit 1).
+    let pc3: u32 = CTL_PC + 0x140u32
+    ctl_put2(mut bus, pc3, 0x0023u32)
+    let ct: Cpu = Cpu.new(0u8)
+    ct.pc = pc3
+    let cachet: DecodeCache = DecodeCache.new()
+    let st: StepResult = step(mut ct, mut bus, mut cachet)
+    assert st.status == StepStatus.Ok
+    assert (ct.emu_msg & 2u32) != 0u32
+    assert bus.raised.len() == 1u64
+    assert bus.raised[0u64].cause == 2u32
+    assert bus.raised[0u64].culprit_pc == pc3
+    assert ct.pc == pc3 + 2u32
+
+    // hbkpt and syscall are documented unresolved Gaps with no state change.
+    let pc4: u32 = CTL_PC + 0x180u32
+    ctl_put2(mut bus, pc4, 0x0003u32) // hbkpt
+    let ch: Cpu = Cpu.new(0u8)
+    ch.pc = pc4
+    let cacheh: DecodeCache = DecodeCache.new()
+    let sh: StepResult = step(mut ch, mut bus, mut cacheh)
+    assert sh.status == StepStatus.Gap && ch.pc == pc4
+    ctl_put2(mut bus, pc4 + 2u32, 0x0021u32) // syscall
+    ch.pc = pc4 + 2u32
+    let ss: StepResult = step(mut ch, mut bus, mut cacheh)
+    assert ss.status == StepStatus.Gap && ch.pc == pc4 + 2u32
+
+    // Unnamed branch conditions are unresolved Gaps with no state change.
+    let pc5: u32 = CTL_PC + 0x1C0u32
+    bus.put_bytes(pc5, b"\x4e\xff\x80\x12\x00\x00") // bfunknown.rr.l
+    let cu: Cpu = Cpu.new(0u8)
+    cu.pc = pc5
+    let cacheu: DecodeCache = DecodeCache.new()
+    let su: StepResult = step(mut cu, mut bus, mut cacheu)
+    assert su.status == StepStatus.Gap && cu.pc == pc5
+}

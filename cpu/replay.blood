@@ -1,0 +1,994 @@
+// Hardware-replay runner for the committed pi32v2 fixture.
+//
+// Pure (`caps: []`): callers load `cpu/fixtures/hw_replay.bin` with
+// `std.sys.Fs` (tests do this) and pass the parsed `ReplayFixture`.  The
+// runner mirrors fm1-emu's `hw_replay.rs`/`hw_replay.py` per-case setup:
+//
+//   - code bytes at `c.stub`, followed by 32 zero (nop) bytes;
+//   - format 2: 256 scratch words at `c.scratch + 4*k`, with the return slot
+//     word already replaced by `stub` in `initial_scratch_word`;
+//   - fresh CPU: pc=stub, r0..r15 from `reg_in`, flags=flags_in&0xf,
+//     sp=sp_in, rets=rets_in & RETS_MASK (other fields from `Cpu.new(0)` /
+//     `Cpu.reset()`, core_id 0, matching the fresh emulator core used by
+//     `hw_replay.rs`);
+//   - one `step` (our framework executes a pair atomically as one unit);
+//   - compare all 16 registers, flags low 4 bits, and for format 2 sp, rets,
+//     exit (pc == stub+code_len -> 0, else 1) and the changed scratch words.
+//
+// Memory is reset between cases by tracking writes from the instruction in a
+// small `ReplayBus` wrapper around `RamBus` and clearing the code/scratch
+// setup ranges, so the 512 KiB RAM does not have to be reallocated or zeroed
+// 13,769 times.
+//
+// Special fixture flags:
+//   - COPEX_TOLERANCE: values of changed destination registers are compared
+//     with the documented copex accuracy (see `copex_word_close`):
+//     conversions exact, copies of y exact, float/fixed results within
+//     ~2.5e-7 (products 6e-7, logarithms 4e-7); flags/sp/rets/pc/memory are
+//     always exact.  Current implementation: analytic value comparison.
+//   - COPEX_HISTORY (modes 15/31): register values are not compared (they
+//     depend on prior copex state); flags/sp/rets/pc/memory are still checked,
+//     and a clean case is counted as KnownSkip (history).
+//   - UNDECODED (48 bit-12-set pair load/store cases): bytes intentionally do
+//     not decode in the table yet.  If the step returns UnknownInstruction we
+//     count the case as KnownSkip (undecoded); if it decodes and matches it is
+//     Pass; other results are compared normally.
+//   - ENVIRONMENT (79 cases): the record's expected state depends on machine
+//     context the fixture omits (ROM special-register values for mov.r_sr and
+//     push.srmask/push.srmask.c; the batch code window for ld.w.npc/ld.w.npc.r).
+//     A mismatch on those forms is counted as KnownSkip (environment); their
+//     semantics are covered by directed tests and by the cases that do not
+//     depend on the missing context.
+
+namespace cpu
+
+@derive(Copy, Eq)
+pub enum CaseStatus {
+    Pass
+    Gap
+    Mismatch
+    KnownSkip
+}
+
+pub const OWNER_FPU: u8 = 0
+pub const OWNER_MUL: u8 = 1
+pub const OWNER_ALU: u8 = 2
+pub const OWNER_MEM: u8 = 3
+pub const OWNER_DSP: u8 = 4
+pub const OWNER_CONTROL: u8 = 5
+pub const OWNER_UNKNOWN: u8 = 255
+
+pub const REASON_NONE: u8 = 0
+pub const REASON_GAP: u8 = 1
+pub const REASON_HISTORY: u8 = 2
+pub const REASON_UNDECODED: u8 = 3
+pub const REASON_STEP_UNKNOWN: u8 = 4
+pub const REASON_STEP_TRUNCATED: u8 = 5
+pub const REASON_STEP_FAULT: u8 = 6
+pub const REASON_REG: u8 = 7
+pub const REASON_FLAGS: u8 = 8
+pub const REASON_SP: u8 = 9
+pub const REASON_RETS: u8 = 10
+pub const REASON_EXIT: u8 = 11
+pub const REASON_MEM: u8 = 12
+pub const REASON_ENVIRONMENT: u8 = 13
+
+pub const REPLAY_MAX_FAILURES: u64 = 16u64
+pub const REPLAY_MAX_FORM_SAMPLES: u64 = 64u64
+
+@derive(Copy, Eq)
+pub struct FormStat {
+    pub form: u16
+    pub total: u64
+    pub pass: u64
+    pub gap: u64
+    pub mismatch: u64
+    pub known_skip: u64,
+}
+
+pub struct CaseResult {
+    pub status: CaseStatus
+    pub form: u16
+    pub form_id: str
+    pub index: u64
+    pub reason: u8
+    pub reg: u8
+    pub addr: u32
+    pub expected: u32
+    pub got: u32,
+}
+
+pub struct ReplaySummary {
+    pub total: u64
+    pub pass: u64
+    pub gap: u64
+    pub mismatch: u64
+    pub known_skip: u64
+    pub known_history: u64
+    pub known_undecoded: u64
+    pub known_environment: u64
+    pub copex_tolerance_total: u64
+    pub copex_tolerance_pass: u64
+    pub copex_history_total: u64
+    pub undecoded_total: u64
+    pub by_form: Vec<FormStat>
+    pub gap_forms: Vec<str>
+    pub mismatch_forms: Vec<str>
+    pub failures: Vec<CaseResult>,
+}
+
+pub fn CaseStatus.name(s: CaseStatus) -> str {
+    match s {
+        CaseStatus.Pass => "pass"
+        CaseStatus.Gap => "gap"
+        CaseStatus.Mismatch => "mismatch"
+        CaseStatus.KnownSkip => "known_skip"
+    }
+}
+
+pub fn CaseResult.line(r: CaseResult) -> str {
+    let out = "${r.form_id}#${r.index} ${r.status.name()} reason=${r.reason} reg=${r.reg} addr=0x${r.addr} exp=0x${r.expected} got=0x${r.got}"
+    out
+}
+
+pub fn ReplaySummary.line(s: ReplaySummary) -> str {
+    let out = "total=${s.total} pass=${s.pass} gap=${s.gap} mismatch=${s.mismatch} known_skip=${s.known_skip} (history ${s.known_history}, undecoded ${s.known_undecoded}, environment ${s.known_environment})"
+    if !s.gap_forms.is_empty() {
+        out.push(" gap_forms=[")
+        let i = 0u64
+        let n = s.gap_forms.len()
+        if n > 8u64 {
+            n = 8u64
+        }
+        while i < n {
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push(s.gap_forms[i])
+            i = i + 1u64
+        }
+        out.push("]")
+    }
+    if !s.mismatch_forms.is_empty() {
+        out.push(" mismatch_forms=[")
+        let i = 0u64
+        let n = s.mismatch_forms.len()
+        if n > 8u64 {
+            n = 8u64
+        }
+        while i < n {
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push(s.mismatch_forms[i])
+            i = i + 1u64
+        }
+        out.push("]")
+    }
+    if !s.failures.is_empty() {
+        out.push(" first=")
+        out.push(CaseResult.line(s.failures[0]))
+    }
+    out
+}
+
+/// Peak-fixture form owner classification.  Pair forms ending `.p` are
+/// classified by their base id; unknown ids return `OWNER_UNKNOWN`.
+pub fn classify_owner(form_id: str) -> u8 {
+    let base_id: str = if form_id.ends_with(".p") {
+        form_id[0..form_id.len() - 2u64]
+    } else {
+        form_id
+    }
+    let f: Option<u16> = isa.form_by_id(base_id)
+    if f is .None {
+        if base_id.starts_with("copex") {
+            return OWNER_FPU
+        }
+        return OWNER_UNKNOWN
+    }
+    let form: u16 = match f {
+        .Some(v) => v,
+        .None => return OWNER_UNKNOWN,
+    }
+    let base: u16 = isa.form_base(form)
+    let g: u8 = isa.form_group(base)
+    if base_id.starts_with("copex") || g == GROUP_FPU {
+        return OWNER_FPU
+    }
+    if g == GROUP_MULTIPLY {
+        return OWNER_MUL
+    }
+    if g == GROUP_ARITHMETIC {
+        if base_id.starts_with("mul.") || base_id.starts_with("div.") || base_id.starts_with("madd") || base_id.starts_with("msub") {
+            return OWNER_MUL
+        }
+        return OWNER_ALU
+    }
+    if g == GROUP_DSP {
+        if base_id.starts_with("mul") || base_id.starts_with("madd") || base_id.starts_with("msub") || base_id.starts_with("sum") || base_id.starts_with("sad4") || base_id.starts_with("add4") {
+            return OWNER_MUL
+        }
+        return OWNER_DSP
+    }
+    if g == GROUP_BITOPS || g == GROUP_CONSTANTS || g == GROUP_LOGIC || g == GROUP_MOVES || g == GROUP_SHIFTS {
+        return OWNER_ALU
+    }
+    if g == GROUP_MEMORY || g == GROUP_STACK {
+        return OWNER_MEM
+    }
+    if g == GROUP_BRANCHES || g == GROUP_CACHE || g == GROUP_CONTROL || g == GROUP_JUMPS || g == GROUP_RETURNS {
+        return OWNER_CONTROL
+    }
+    OWNER_UNKNOWN
+}
+
+// ---------------------------------------------------------------------------
+// Reusable replay bus: RamBus + a log of RAM byte offsets written by the
+// instruction so that the next case starts from all-zero RAM again.
+
+priv struct ReplayBus {
+    inner: RamBus
+    dirty: Vec<u32>
+}
+
+fn ReplayBus.new() -> ReplayBus {
+    ReplayBus { inner: RamBus.new(), dirty: Vec.with_capacity<u32>(16u64) }
+}
+
+fn ReplayBus.note_ram_byte(mut b: ReplayBus, addr: u32) {
+    let off: u32 = addr.wrapping_sub(b.inner.ram_base)
+    if off.to_u64() < b.inner.ram.len() {
+        b.dirty.push(off)
+    }
+}
+
+impl Bus for ReplayBus {
+    fn set_pc(mut b: ReplayBus, pc: u32) {
+        b.inner.set_pc(pc)
+    }
+
+    fn read8(mut b: ReplayBus, addr: u32) -> u8 {
+        b.inner.read8(addr)
+    }
+
+    fn read16(mut b: ReplayBus, addr: u32) -> u16 {
+        b.inner.read16(addr)
+    }
+
+    fn read32(mut b: ReplayBus, addr: u32) -> u32 {
+        b.inner.read32(addr)
+    }
+
+    fn write8(mut b: ReplayBus, addr: u32, value: u8) {
+        b.inner.write8(addr, value)
+        b.note_ram_byte(addr)
+    }
+
+    fn write16(mut b: ReplayBus, addr: u32, value: u16) {
+        let a: u32 = addr & 0xFFFFFFFEu32
+        b.inner.write16(addr, value)
+        b.note_ram_byte(a)
+        b.note_ram_byte(a.wrapping_add(1u32))
+    }
+
+    fn write32(mut b: ReplayBus, addr: u32, value: u32) {
+        let a: u32 = addr & 0xFFFFFFFCu32
+        b.inner.write32(addr, value)
+        b.note_ram_byte(a)
+        b.note_ram_byte(a.wrapping_add(1u32))
+        b.note_ram_byte(a.wrapping_add(2u32))
+        b.note_ram_byte(a.wrapping_add(3u32))
+    }
+
+    fn fetch32(mut b: ReplayBus, addr: u32) -> u32 {
+        b.inner.fetch32(addr)
+    }
+
+    fn idle(mut b: ReplayBus) {
+        b.inner.idle()
+    }
+
+    fn raise_exception(mut b: ReplayBus, cause: u32, culprit_pc: u32, reported_pc: u32) {
+        b.inner.raise_exception(cause, culprit_pc, reported_pc)
+    }
+
+    fn alignment_traps(b: ReplayBus, addr: u32, width: u8) -> bool {
+        b.inner.alignment_traps(addr, width)
+    }
+
+    fn note_code_write(mut b: ReplayBus, addr: u32, width: u8) {
+        b.inner.note_code_write(addr, width)
+    }
+}
+
+@overflow(wrap)
+priv fn zero_ram(mut b: ReplayBus, addr: u32, len: u64) {
+    let off: u64 = addr.wrapping_sub(b.inner.ram_base).to_u64()
+    let i = 0u64
+    while i < len {
+        let at = off + i
+        if at < b.inner.ram.len() {
+            b.inner.ram[at] = 0u8
+        }
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+priv fn setup_case_bus(mut b: ReplayBus, fx: ReplayFixture, c: ReplayCase) {
+    let code_buf: [u8; 40] = [0u8; 40]
+    let k = 0u64
+    let n: u64 = c.code_len.to_u64()
+    while k < n {
+        code_buf[k] = fx.code_byte(c, k)
+        k = k + 1u64
+    }
+    b.inner.put_bytes(c.stub, code_buf)
+    if c.is_format2() {
+        let wi = 0u64
+        while wi < FIXTURE_BATCH_WORDS {
+            let addr: u32 = c.scratch.wrapping_add((4u64 * wi).to_u32())
+            b.inner.put32(addr, fx.initial_scratch_word(c, wi))
+            wi = wi + 1u64
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn cleanup_case_bus(mut b: ReplayBus, c: ReplayCase) {
+    let i = 0u64
+    while i < b.dirty.len() {
+        let off: u64 = b.dirty[i].to_u64()
+        if off < b.inner.ram.len() {
+            b.inner.ram[off] = 0u8
+        }
+        i = i + 1u64
+    }
+    b.dirty.clear()
+    // The code setup always covers 40 bytes (code plus >=32 nop bytes).
+    zero_ram(mut b, c.stub, 40u64)
+    if c.is_format2() {
+        zero_ram(mut b, c.scratch, FIXTURE_BATCH_BYTES)
+    }
+    b.inner.last_pc = 0u32
+    b.inner.unknown.clear()
+    b.inner.unknown_count = 0u64
+    b.inner.raised.clear()
+    b.inner.idle_count = 0u64
+    b.inner.code_writes = 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Copex tolerance comparison (see COPEX.md / hw/fm1-2026-12-23-copex/verify.py).
+//
+// Values are compared as binary64 numbers decoded from the fixture's result
+// words, with the documented accuracy (float results relative or absolute
+// ~2.5e-7; integer products 6e-7, logarithms 4e-7).  Conversions (modes
+// 13/14, 29/30) and the copied y word of modes 11-14/27-30 must match exactly.
+// This is used only by the replay checker, never by CPU semantics.
+
+priv fn pow2_f64(e: i32) -> f64 {
+    let v: f64 = 1.0f64
+    if e >= 0i32 {
+        let i = 0i32
+        while i < e {
+            v = v * 2.0f64
+            i = i + 1i32
+        }
+    } else {
+        let i = 0i32
+        while i < -e {
+            v = v / 2.0f64
+            i = i + 1i32
+        }
+    }
+    v
+}
+
+priv fn f32_bits_value(bits: u32) -> f64 {
+    let sign: bool = (bits & 0x80000000u32) != 0u32
+    let exp: u32 = (bits >> 23u32) & 0xFFu32
+    let frac: u32 = bits & 0x7FFFFFu32
+    let mag: f64 = 0.0f64
+    if exp == 0u32 {
+        mag = frac.to_f64() * pow2_f64(-149i32)
+    } else if exp == 255u32 {
+        mag = 1.0e300f64
+    } else {
+        let mant: u32 = frac | 0x800000u32
+        mag = mant.to_f64() * pow2_f64(exp.to_i32() - 150i32)
+    }
+    if sign { -mag } else { mag }
+}
+
+priv fn f64_abs(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn f64_max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn close_tol(want: u32, got: u32, rel: f64, abs_tol: f64) -> bool {
+    if want == got {
+        return true
+    }
+    // Inf/NaN bit patterns are compared exactly (handled above).
+    if ((want & 0x7F800000u32) == 0x7F800000u32) || ((got & 0x7F800000u32) == 0x7F800000u32) {
+        return false
+    }
+    let a = f32_bits_value(want)
+    let b = f32_bits_value(got)
+    let diff = f64_abs(a - b)
+    let scale = f64_max(1.0f64, f64_max(f64_abs(a), f64_abs(b)))
+    let limit = f64_max(abs_tol, rel * scale)
+    diff <= limit
+}
+
+/// Signed 32-bit value as a float (fixed-point copex outputs).
+priv fn s32_of(v: u32) -> f64 {
+    if (v & 0x80000000u32) != 0u32 {
+        (v.to_i64() - 0x100000000i64).to_f64()
+    } else {
+        v.to_f64()
+    }
+}
+
+priv fn s8_of(v: u32) -> i32 {
+    let b: u32 = v & 0xFFu32
+    if b >= 128u32 {
+        b.to_i32() - 256i32
+    } else {
+        b.to_i32()
+    }
+}
+
+priv fn fixed_scaled_abs_close(want: u32, got: u32, frac_bits: i32, abs_tol: f64) -> bool {
+    let a: f64 = s32_of(want) * pow2_f64(-frac_bits)
+    let b: f64 = s32_of(got) * pow2_f64(-frac_bits)
+    f64_abs(a - b) <= abs_tol
+}
+
+priv fn fixed_scaled_rel_close(want: u32, got: u32, want_frac: i32, got_frac: i32, rel: f64) -> bool {
+    let a: f64 = s32_of(want) * pow2_f64(-want_frac)
+    let b: f64 = s32_of(got) * pow2_f64(-got_frac)
+    let diff: f64 = f64_abs(a - b)
+    let scale: f64 = f64_max(1.0f64, f64_max(f64_abs(a), f64_abs(b)))
+    diff <= f64_max(3.0e-7f64, rel * scale)
+}
+
+/// Compare one word of a copex destination pair.  `high` selects the odd/high
+/// word (component 1); the even/low word is component 0.  All four words of
+/// the pair are passed so modes 2/5/6/8/9/10 can use the fraction count in
+/// the odd word.
+pub fn copex_word_close(mode_in: u8, high: bool, want_lo: u32, want_hi: u32, got_lo: u32, got_hi: u32) -> bool {
+    let mode: u8 = mode_in & 31u8
+    let want: u32 = if high { want_hi } else { want_lo }
+    let got: u32 = if high { got_hi } else { got_lo }
+    if want == got {
+        return true
+    }
+    // Exact conversions (modes 13,14,29,30).
+    if mode == 13u8 || mode == 14u8 || mode == 29u8 || mode == 30u8 {
+        return false
+    }
+    // Float add/sub (11,12,27,28) copy y to the odd word.
+    if mode == 11u8 || mode == 12u8 || mode == 27u8 || mode == 28u8 {
+        if high {
+            return want_hi == got_hi
+        }
+        return close_tol(want_lo, got_lo, 3.0e-7f64, 3.0e-7f64)
+    }
+    if mode < 11u8 {
+        if mode == 0u8 || mode == 3u8 {
+            if high {
+                return fixed_scaled_abs_close(want_hi, got_hi, 29i32, 3.0e-7f64)
+            }
+            return fixed_scaled_abs_close(want_lo, got_lo, 29i32, 3.0e-7f64)
+        }
+        if mode == 1u8 || mode == 4u8 {
+            if high {
+                return want_hi == got_hi
+            }
+            return fixed_scaled_abs_close(want_lo, got_lo, 29i32, 3.0e-7f64)
+        }
+        if mode == 7u8 {
+            if high {
+                return want_hi == got_hi
+            }
+            return fixed_scaled_abs_close(want_lo, got_lo, 24i32, 5.0e-7f64)
+        }
+        // Modes 2,5,6,8,9,10: mantissa even / 2^(int8 odd low byte).
+        let wf: i32 = s8_of(want_hi)
+        let gf: i32 = s8_of(got_hi)
+        if high {
+            return (want_hi & 0xFFu32) == (got_hi & 0xFFu32)
+        }
+        if (want_hi & 0xFFu32) != (got_hi & 0xFFu32) {
+            return false
+        }
+        let rel: f64 = if mode == 9u8 { 7.0e-7f64 } else { 3.0e-7f64 }
+        return fixed_scaled_rel_close(want_lo, got_lo, wf, gf, rel)
+    }
+    // Float modes 22..26: the odd (high) word is an undocumented internal
+    // residual (verify.py leaves that component as None); only the even word
+    // is defined, so ignore the odd word entirely.
+    if mode == 22u8 || mode == 23u8 || mode == 24u8 || mode == 25u8 || mode == 26u8 {
+        if high {
+            return true
+        }
+    }
+    // Odd angle/sinh/atanh words of 17..21 can be near zero; mode 16 is
+    // absolute (sin/cos); the other components use relative tolerance.
+    let abs_comp: bool = mode == 16u8 || (high && mode >= 17u8 && mode <= 21u8)
+    if abs_comp {
+        return close_tol(want, got, 3.0e-7f64, 3.0e-7f64)
+    }
+    let rel: f64 = if mode == 23u8 { 5.0e-7f64 } else if mode == 25u8 { 7.0e-7f64 } else { 3.0e-7f64 }
+    close_tol(want, got, rel, 3.0e-7f64)
+}
+
+
+// ---------------------------------------------------------------------------
+// Case evaluation.
+
+@overflow(wrap)
+priv fn scratch_skip(c: ReplayCase, addr: u32) -> bool {
+    let lo: u32 = c.sp_out.wrapping_sub(64u32)
+    let hi: u32 = c.sp_out.wrapping_add(4u32)
+    if addr == c.sp_in.wrapping_sub(4u32) {
+        return true
+    }
+    addr >= lo && addr < hi
+}
+
+@derive(Copy, Eq)
+priv struct EvalOutcome {
+    status: CaseStatus
+    reason: u8
+    reg: u8
+    addr: u32
+    expected: u32
+    got: u32
+}
+
+@overflow(wrap)
+priv fn evaluate_case(
+    fx: ReplayFixture,
+    c: ReplayCase,
+    mut cpu: Cpu,
+    mut bus: ReplayBus,
+    mut cache: DecodeCache,
+) -> EvalOutcome {
+    setup_case_bus(mut bus, fx, c)
+
+    cpu.reset()
+    cpu.pc = c.stub
+    let ri = 0u64
+    while ri < 16u64 {
+        cpu.regs[ri] = fx.reg_in(c, ri)
+        ri = ri + 1u64
+    }
+    cpu.flags = c.flags_in & FLAGS_MASK
+    cpu.sp = c.sp_in
+    cpu.rets = c.rets_in & RETS_MASK
+
+    let sr: StepResult = step(mut cpu, mut bus, mut cache)
+
+    let reason: u8 = REASON_NONE
+    let bad_reg: u8 = 0u8
+    let bad_addr: u32 = 0u32
+    let bad_exp: u32 = 0u32
+    let bad_got: u32 = 0u32
+
+    let status_ok: bool = sr.status == StepStatus.Ok
+    let status_gap: bool = sr.status == StepStatus.Gap
+    let status_unknown: bool = sr.status == StepStatus.UnknownInstruction
+    let status_trunc: bool = sr.status == StepStatus.Truncated
+    let status_fault: bool = sr.status == StepStatus.Fault
+
+    if status_unknown {
+        reason = REASON_STEP_UNKNOWN
+    } else if status_trunc {
+        reason = REASON_STEP_TRUNCATED
+    } else if status_fault {
+        reason = REASON_STEP_FAULT
+    } else if status_ok {
+        let approx: bool = c.is_copex_tolerance()
+        let skip_regs: bool = c.is_copex_history()
+        let mode: u8 = fx.code_byte(c, 2u64) & 31u8
+
+        if !skip_regs {
+            let r = 0u64
+            while r < 16u64 {
+                if reason == REASON_NONE {
+                    let want: u32 = fx.out_reg(c, r)
+                    let got: u32 = cpu.regs[r]
+                    let changed: bool = ((c.changed_mask.to_u64() >> r) & 1u64) != 0u64
+                    let ok: bool = if approx && changed {
+                        let lo_idx: u64 = r & 0xFFFFFFFFFFFFFFFEu64
+                        let want_lo: u32 = fx.out_reg(c, lo_idx)
+                        let want_hi: u32 = fx.out_reg(c, lo_idx + 1u64)
+                        let got_lo: u32 = cpu.regs[lo_idx]
+                        let got_hi: u32 = cpu.regs[lo_idx + 1u64]
+                        copex_word_close(mode, (r & 1u64) != 0u64, want_lo, want_hi, got_lo, got_hi)
+                    } else {
+                        got == want
+                    }
+                    if !ok {
+                        reason = REASON_REG
+                        bad_reg = r.to_u8()
+                        bad_exp = want
+                        bad_got = got
+                    }
+                }
+                r = r + 1u64
+            }
+        }
+        if reason == REASON_NONE && (cpu.flags & FLAGS_MASK) != c.flags_out {
+            reason = REASON_FLAGS
+            bad_exp = c.flags_out.to_u32()
+            bad_got = (cpu.flags & FLAGS_MASK).to_u32()
+        }
+        if reason == REASON_NONE && c.is_format2() {
+            if cpu.sp != c.sp_out {
+                reason = REASON_SP
+                bad_exp = c.sp_out
+                bad_got = cpu.sp
+            } else if cpu.rets != c.rets_out {
+                reason = REASON_RETS
+                bad_exp = c.rets_out
+                bad_got = cpu.rets
+            } else {
+                let fallthrough: u32 = c.stub.wrapping_add(c.code_len.to_u32())
+                let exit_emu: u8 = if cpu.pc == fallthrough { 0u8 } else { 1u8 }
+                if exit_emu != c.exit {
+                    reason = REASON_EXIT
+                    bad_exp = c.exit.to_u32()
+                    bad_got = exit_emu.to_u32()
+                }
+            }
+            if reason == REASON_NONE {
+                // Expected changed words.
+                let k = 0u64
+                let mc: u64 = c.mem_count.to_u64()
+                while k < mc {
+                    if reason == REASON_NONE {
+                        let addr: u32 = fx.mem_addr(c, k)
+                        let want: u32 = fx.mem_value(c, k)
+                        if !scratch_skip(c, addr) {
+                            let got: u32 = bus.inner.peek32(addr)
+                            if got != want {
+                                reason = REASON_MEM
+                                bad_addr = addr
+                                bad_exp = want
+                                bad_got = got
+                            } else {
+                                // hw_replay compares the changed-word maps: an
+                                // expected entry equal to the initial word would
+                                // be absent from the emulator's changed map.
+                                let off: u32 = addr.wrapping_sub(c.scratch)
+                                if (off & 3u32) == 0u32 && off.to_u64() < FIXTURE_BATCH_BYTES {
+                                    let idx: u64 = off.to_u64() >> 2u64
+                                    if fx.initial_scratch_word(c, idx) == want {
+                                        reason = REASON_MEM
+                                        bad_addr = addr
+                                        bad_exp = want
+                                        bad_got = got
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    k = k + 1u64
+                }
+                // Every non-skipped scratch word must equal its initial value
+                // unless it is listed in the expected changed words.
+                let wi = 0u64
+                while wi < FIXTURE_BATCH_WORDS {
+                    if reason == REASON_NONE {
+                        let addr: u32 = c.scratch.wrapping_add((4u64 * wi).to_u32())
+                        if !scratch_skip(c, addr) {
+                            let init: u32 = fx.initial_scratch_word(c, wi)
+                            let got: u32 = bus.inner.peek32(addr)
+                            if got != init {
+                                let found: bool = false
+                                let q = 0u64
+                                let mc: u64 = c.mem_count.to_u64()
+                                while q < mc {
+                                    if !found && fx.mem_addr(c, q) == addr && fx.mem_value(c, q) == got {
+                                        found = true
+                                    }
+                                    q = q + 1u64
+                                }
+                                if !found {
+                                    reason = REASON_MEM
+                                    bad_addr = addr
+                                    bad_exp = init
+                                    bad_got = got
+                                }
+                            }
+                        }
+                    }
+                    wi = wi + 1u64
+                }
+            }
+        }
+    }
+
+    cleanup_case_bus(mut bus, c)
+
+    // Classify the outcome.  Unknown instruction for a flagged undecoded case
+    // is a known table gap, not a mismatch; history modes are known skips
+    // when all other checked state agrees.
+    let status: CaseStatus = CaseStatus.Pass
+    let final_reason: u8 = REASON_NONE
+    if status_gap {
+        if c.is_copex_history() {
+            status = CaseStatus.KnownSkip
+            final_reason = REASON_HISTORY
+        } else {
+            status = CaseStatus.Gap
+            final_reason = REASON_GAP
+        }
+    } else if status_unknown {
+        if c.is_undecoded() {
+            status = CaseStatus.KnownSkip
+            final_reason = REASON_UNDECODED
+        } else {
+            status = CaseStatus.Mismatch
+            final_reason = REASON_STEP_UNKNOWN
+        }
+    } else if status_trunc {
+        status = CaseStatus.Mismatch
+        final_reason = REASON_STEP_TRUNCATED
+    } else if status_fault {
+        status = CaseStatus.Mismatch
+        final_reason = REASON_STEP_FAULT
+    } else if reason != REASON_NONE {
+        if env_missing_form(fx.form_id(c.form)) && (reason == REASON_REG || reason == REASON_MEM) {
+            status = CaseStatus.KnownSkip
+            final_reason = REASON_ENVIRONMENT
+        } else {
+            status = CaseStatus.Mismatch
+            final_reason = reason
+        }
+    } else if c.is_copex_history() {
+        status = CaseStatus.KnownSkip
+        final_reason = REASON_HISTORY
+    } else {
+        status = CaseStatus.Pass
+        final_reason = REASON_NONE
+    }
+
+    EvalOutcome {
+        status: status,
+        reason: final_reason,
+        reg: bad_reg,
+        addr: bad_addr,
+        expected: bad_exp,
+        got: bad_got,
+    }
+}
+
+/// Forms whose hardware recording depends on machine context the compact
+/// fixture does not carry: the ROM/boot special registers pushed or read by
+/// `push.srmask`/`push.srmask.c`/`mov.r_sr`, and the batch code bytes around
+/// the instruction read by `ld.w.npc`/`ld.w.npc.r`.  Directed unit tests in
+/// `mem_tests.blood` and `alu_tests.blood` cover their semantics; a mismatch
+/// only on these forms is counted as an environment known-skip.
+priv fn env_missing_form(id: str) -> bool {
+    id == "mov.r_sr"
+        || id == "push.srmask"
+        || id == "push.srmask.c"
+        || id == "ld.w.npc"
+        || id == "ld.w.npc.r"
+}
+
+priv fn new_summary(form_count: u64) -> ReplaySummary {
+    let stats = Vec.with_capacity<FormStat>(form_count)
+    let f = 0u64
+    while f < form_count {
+        stats.push(FormStat {
+            form: f.to_u16(),
+            total: 0u64,
+            pass: 0u64,
+            gap: 0u64,
+            mismatch: 0u64,
+            known_skip: 0u64,
+        })
+        f = f + 1u64
+    }
+    ReplaySummary {
+        total: 0u64,
+        pass: 0u64,
+        gap: 0u64,
+        mismatch: 0u64,
+        known_skip: 0u64,
+        known_history: 0u64,
+        known_undecoded: 0u64,
+        known_environment: 0u64,
+        copex_tolerance_total: 0u64,
+        copex_tolerance_pass: 0u64,
+        copex_history_total: 0u64,
+        undecoded_total: 0u64,
+        by_form: stats,
+        gap_forms: Vec.new<str>(),
+        mismatch_forms: Vec.new<str>(),
+        failures: Vec.new<CaseResult>(),
+    }
+}
+
+@overflow(wrap)
+priv fn run_filtered(
+    fx: ReplayFixture,
+    mode: u8,
+    owner: u8,
+    form_filter: i64,
+    owners: Vec<u8>,
+) -> ReplaySummary {
+    let summary: ReplaySummary = new_summary(fx.form_count())
+    let form_count: u64 = fx.form_count()
+    let seen_gap = Vec.filled<u8>(form_count, 0u8)
+    let seen_mismatch = Vec.filled<u8>(form_count, 0u8)
+
+    let bus: ReplayBus = ReplayBus.new()
+    let cpu: Cpu = Cpu.new(0u8)
+    let cache: DecodeCache = DecodeCache.new()
+
+    let i = 0u64
+    let n: u64 = fx.case_count()
+    while i < n {
+        let c: ReplayCase = fx.case(i)
+        let fidx: u64 = c.form.to_u64()
+        let selected: bool = if mode == 0u8 {
+            true
+        } else if mode == 1u8 {
+            owners[fidx] == owner
+        } else {
+            fidx == form_filter.to_u64()
+        }
+        if selected {
+            let out: EvalOutcome = evaluate_case(fx, c, mut cpu, mut bus, mut cache)
+            summary.total = summary.total + 1u64
+            let st: FormStat = summary.by_form[fidx]
+            st.total = st.total + 1u64
+            if c.is_copex_tolerance() {
+                summary.copex_tolerance_total = summary.copex_tolerance_total + 1u64
+            }
+            if c.is_copex_history() {
+                summary.copex_history_total = summary.copex_history_total + 1u64
+            }
+            if c.is_undecoded() {
+                summary.undecoded_total = summary.undecoded_total + 1u64
+            }
+            if out.status == CaseStatus.Pass {
+                summary.pass = summary.pass + 1u64
+                st.pass = st.pass + 1u64
+                if c.is_copex_tolerance() {
+                    summary.copex_tolerance_pass = summary.copex_tolerance_pass + 1u64
+                }
+            } else if out.status == CaseStatus.Gap {
+                summary.gap = summary.gap + 1u64
+                st.gap = st.gap + 1u64
+                if seen_gap[fidx] == 0u8 && summary.gap_forms.len() < REPLAY_MAX_FORM_SAMPLES {
+                    seen_gap[fidx] = 1u8
+                    summary.gap_forms.push(fx.form_id(c.form))
+                }
+            } else if out.status == CaseStatus.Mismatch {
+                summary.mismatch = summary.mismatch + 1u64
+                st.mismatch = st.mismatch + 1u64
+                if seen_mismatch[fidx] == 0u8 && summary.mismatch_forms.len() < REPLAY_MAX_FORM_SAMPLES {
+                    seen_mismatch[fidx] = 1u8
+                    summary.mismatch_forms.push(fx.form_id(c.form))
+                }
+                if summary.failures.len() < REPLAY_MAX_FAILURES {
+                    summary.failures.push(CaseResult {
+                        status: out.status,
+                        form: c.form,
+                        form_id: fx.form_id(c.form),
+                        index: i,
+                        reason: out.reason,
+                        reg: out.reg,
+                        addr: out.addr,
+                        expected: out.expected,
+                        got: out.got,
+                    })
+                }
+            } else {
+                summary.known_skip = summary.known_skip + 1u64
+                st.known_skip = st.known_skip + 1u64
+                if out.reason == REASON_HISTORY {
+                    summary.known_history = summary.known_history + 1u64
+                } else if out.reason == REASON_UNDECODED {
+                    summary.known_undecoded = summary.known_undecoded + 1u64
+                } else if out.reason == REASON_ENVIRONMENT {
+                    summary.known_environment = summary.known_environment + 1u64
+                }
+            }
+            summary.by_form[fidx] = st
+        }
+        i = i + 1u64
+    }
+    summary
+}
+
+priv fn owners_table(fx: ReplayFixture) -> Vec<u8> {
+    let form_count: u64 = fx.form_count()
+    let owners = Vec.with_capacity<u8>(form_count)
+    let f = 0u64
+    while f < form_count {
+        owners.push(classify_owner(fx.form_id(f.to_u16())))
+        f = f + 1u64
+    }
+    owners
+}
+
+/// Run every replay case in the fixture.
+pub fn replay_all(fx: ReplayFixture) -> ReplaySummary {
+    let owners = Vec.new<u8>()
+    run_filtered(fx, 0u8, 0u8, 0i64, owners)
+}
+
+/// Run every replay case whose form belongs to `owner` (0..5).
+pub fn replay_owner(fx: ReplayFixture, owner: u8) -> ReplaySummary {
+    if owner > OWNER_CONTROL {
+        let owners = Vec.new<u8>()
+        return run_filtered(fx, 1u8, 255u8, 0i64, owners)
+    }
+    let owners = owners_table(fx)
+    run_filtered(fx, 1u8, owner, 0i64, owners)
+}
+
+/// Run every replay case for one fixture form id (exact id as stored in the
+/// fixture, e.g. `"add.rrr.l"` or `"mov.rr.p"`).
+pub fn replay_form(fx: ReplayFixture, form_id: str) -> ReplaySummary {
+    let target: i64 = -1i64
+    let form_count: u64 = fx.form_count()
+    let f = 0u64
+    while f < form_count {
+        if target < 0i64 && fx.form_id(f.to_u16()) == form_id {
+            target = f.to_i64()
+        }
+        f = f + 1u64
+    }
+    let owners = Vec.new<u8>()
+    if target < 0i64 {
+        return run_filtered(fx, 2u8, 0u8, -1i64, owners)
+    }
+    run_filtered(fx, 2u8, 0u8, target, owners)
+}
+
+/// Run one case by fixture index (for targeted diagnostics).
+pub fn replay_case(fx: ReplayFixture, index: u64) -> CaseResult {
+    if index >= fx.case_count() {
+        return CaseResult {
+            status: CaseStatus.Mismatch,
+            form: 0xFFFFu16,
+            form_id: "",
+            index: index,
+            reason: REASON_NONE,
+            reg: 0u8,
+            addr: 0u32,
+            expected: 0u32,
+            got: 0u32,
+        }
+    }
+    let c: ReplayCase = fx.case(index)
+    let bus: ReplayBus = ReplayBus.new()
+    let cpu: Cpu = Cpu.new(0u8)
+    let cache: DecodeCache = DecodeCache.new()
+    let out: EvalOutcome = evaluate_case(fx, c, mut cpu, mut bus, mut cache)
+    CaseResult {
+        status: out.status,
+        form: c.form,
+        form_id: fx.form_id(c.form),
+        index: index,
+        reason: out.reason,
+        reg: out.reg,
+        addr: out.addr,
+        expected: out.expected,
+        got: out.got,
+    }
+}

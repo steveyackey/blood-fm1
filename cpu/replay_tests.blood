@@ -1,0 +1,157 @@
+namespace cpu
+
+// Hardware-replay runner tests.  They read the committed fixture from the
+// workspace root (same path as fixture_tests.blood; `blood test` runs there).
+// Tests do not require gap == 0 while group implementations are in progress;
+// they require no mismatches.  Foundation forms that have fixture cases must
+// pass (not gap) as a regression check.
+
+fn replay_load_fixture() -> ReplayFixture needs { std.sys.Fs } fails { std.sys.IoError, FixtureError } {
+    let bytes = std.sys.Fs.read("cpu/fixtures/hw_replay.bin")?
+    parse_replay_fixture(bytes.view_of())?
+}
+
+fn replay_check_foundation(fx: ReplayFixture, s: ReplaySummary, ids: [str]) {
+    let fi = 0u64
+    while fi < ids.len() {
+        let id: str = ids[fi]
+        let f = 0u64
+        while f < fx.form_count() {
+            if fx.form_id(f.to_u16()) == id {
+                let st: FormStat = s.by_form[f]
+                if st.total > 0u64 {
+                    assert st.gap == 0u64
+                    assert st.mismatch == 0u64
+                }
+            }
+            f = f + 1u64
+        }
+        fi = fi + 1u64
+    }
+}
+
+fn replay_check_owner(owner: u8, label: str, foundation: [str]) needs { std.sys.Fs } fails { std.sys.IoError, FixtureError } {
+    let fx = replay_load_fixture()?
+    let s = replay_owner(fx, owner)
+    let line = s.line()
+    let _ = dbg("$label: $line")
+    assert s.total > 0u64
+    replay_check_foundation(fx, s, foundation)
+    assert s.mismatch == 0u64
+}
+
+test "hw replay fixture loads" {
+    provide { std.sys.Host } {
+        let fx = replay_load_fixture()?
+        assert fx.case_count() == 13769u64
+        assert fx.form_count() == 975u64
+        assert fx.run_count() == 6u64
+        assert fx.batch_count() == 121u64
+        // All fixture forms classify into one of the six owner buckets.
+        let f = 0u64
+        while f < fx.form_count() {
+            let o = classify_owner(fx.form_id(f.to_u16()))
+            assert o <= OWNER_CONTROL
+            f = f + 1u64
+        }
+        // Spot checks for pair/base-id classification and group routing.
+        assert classify_owner("add.rrr.l") == OWNER_ALU
+        assert classify_owner("add.rrr.l.p") == OWNER_ALU
+        assert classify_owner("div.s.rrr") == OWNER_MUL
+        assert classify_owner("copex.ppi") == OWNER_FPU
+        assert classify_owner("copex.ppi.p") == OWNER_FPU
+        assert classify_owner("ld.w") == OWNER_MEM
+        assert classify_owner("rts") == OWNER_CONTROL
+        assert classify_owner("no.such.form") == OWNER_UNKNOWN
+        let _ = dbg("hw replay fixture: cases=${fx.case_count()} forms=${fx.form_count()} runs=${fx.run_count()}")
+    }
+}
+
+test "hw replay alu" {
+    provide { std.sys.Host } {
+        replay_check_owner(OWNER_ALU, "hw replay alu", [
+            "li.u8", "li.s16", "li.half", "li.half.p",
+            "mov.rr", "mov.rr.p", "add.rrr", "add.rrr.p", "sub.rrr", "sub.rrr.p",
+        ])?
+    }
+}
+
+test "hw replay control" {
+    provide { std.sys.Host } {
+        replay_check_owner(OWNER_CONTROL, "hw replay control", [
+            "beqz", "bnez", "goto.s", "goto.l", "goto.r",
+            "call.s", "call.l", "call.r", "rts",
+        ])?
+    }
+}
+
+test "hw replay mem" {
+    provide { std.sys.Host } {
+        replay_check_owner(OWNER_MEM, "hw replay mem", [
+            "ld.w", "st.w", "ld.hu", "st.h", "ld.bu", "st.b",
+        ])?
+    }
+}
+
+test "hw replay mul" {
+    provide { std.sys.Host } {
+        replay_check_owner(OWNER_MUL, "hw replay mul", [""])?
+    }
+}
+
+test "hw replay dsp" {
+    provide { std.sys.Host } {
+        replay_check_owner(OWNER_DSP, "hw replay dsp", [""])?
+    }
+}
+
+test "hw replay fpu" {
+    provide { std.sys.Host } {
+        replay_check_owner(OWNER_FPU, "hw replay fpu", [""])?
+    }
+}
+
+test "hw replay known skips" {
+    provide { std.sys.Host } {
+        let fx = replay_load_fixture()?
+        let tol = 0u64
+        let hist = 0u64
+        let undec = 0u64
+        let i = 0u64
+        while i < fx.case_count() {
+            let c = fx.case(i)
+            if c.is_copex_tolerance() {
+                tol = tol + 1u64
+            }
+            if c.is_copex_history() {
+                hist = hist + 1u64
+            }
+            if c.is_undecoded() {
+                undec = undec + 1u64
+            }
+            i = i + 1u64
+        }
+        assert tol == 318u64
+        assert hist == 46u64
+        assert undec == 48u64
+        let f = replay_owner(fx, OWNER_FPU)
+        assert f.copex_tolerance_total == 318u64
+        assert f.copex_history_total == 46u64
+        assert f.known_history == 46u64
+        let line = f.line()
+        let _ = dbg("hw replay fpu skips: $line")
+        let m = replay_owner(fx, OWNER_MEM)
+        assert m.undecoded_total == 48u64
+        assert m.known_environment == 48u64
+        let mline = m.line()
+        let _ = dbg("hw replay mem undecoded: $mline")
+        let a = replay_owner(fx, OWNER_ALU)
+        assert a.known_environment == 31u64
+        let aline = a.line()
+        let _ = dbg("hw replay alu environment: $aline")
+        assert f.known_environment == 0u64
+        assert m.mismatch == 0u64
+        assert f.mismatch == 0u64
+        assert a.mismatch == 0u64
+    }
+}

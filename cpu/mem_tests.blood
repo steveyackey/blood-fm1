@@ -1,0 +1,204 @@
+namespace cpu
+
+// Memory/stack group replay checks plus directed tests for the fixture cases
+// whose hardware expectation depends on state the compact fixture does not
+// carry (neighbouring batch code for npc-relative loads, and the boot ROM's
+// usp/ssp/icfg/reti baseline for push.srmask).
+
+fn mem_fixture_load() -> ReplayFixture needs { std.sys.Fs } fails { std.sys.IoError, FixtureError } {
+    let bytes = std.sys.Fs.read("cpu/fixtures/hw_replay.bin")?
+    parse_replay_fixture(bytes.view_of())?
+}
+
+test "hw replay mem group" {
+    provide { std.sys.Host } {
+        let fx = mem_fixture_load()?
+        let cache = DecodeCache.new()
+        let tested = 0u64
+        let mismatches = 0u64
+        let gaps = 0u64
+        let skipped = 0u64
+        let i = 0u64
+        while i < fx.case_count() {
+            let c = fx.case(i)
+            let fid = fx.form_id(c.form)
+            let form = isa.form_by_id(fid) ?? 65535u16
+            if form != 65535u16
+                && (isa.form_group(form) == GROUP_MEMORY || isa.form_group(form) == GROUP_STACK) {
+                let skip_case: bool = c.is_undecoded()
+                    || fid == "ld.w.npc" || fid == "ld.w.npc.r"
+                    || fid.starts_with("push.srmask")
+                if skip_case {
+                    skipped = skipped + 1u64
+                } else {
+                    tested = tested + 1u64
+                    let bus = RamBus.new()
+                    if c.is_format2() {
+                        let k = 0u64
+                        while k < FIXTURE_BATCH_WORDS {
+                            let addr = c.scratch.wrapping_add((4u64 * k).to_u32())
+                            bus.put32(addr, fx.initial_scratch_word(c, k))
+                            k = k + 1u64
+                        }
+                    }
+                    let code = fx.code_vec(c)
+                    bus.put_bytes(c.stub, code.view_of())
+                    let cpu = Cpu.new(0u8)
+                    cpu.pc = c.stub
+                    let r = 0u64
+                    while r < 16u64 {
+                        cpu.regs[r] = fx.reg_in(c, r)
+                        r = r + 1u64
+                    }
+                    cpu.flags = c.flags_in
+                    cpu.sp = c.sp_in
+                    cpu.rets = c.rets_in & RETS_MASK
+                    let res = step(mut cpu, mut bus, mut cache)
+                    let bad = false
+                    if res.unimplemented {
+                        gaps = gaps + 1u64
+                        bad = true
+                    } else if res.status != StepStatus.Ok {
+                        bad = true
+                    }
+                    let r2 = 0u64
+                    while r2 < 16u64 {
+                        if cpu.regs[r2] != fx.out_reg(c, r2) {
+                            bad = true
+                        }
+                        r2 = r2 + 1u64
+                    }
+                    if (cpu.flags & FLAGS_MASK) != c.flags_out {
+                        bad = true
+                    }
+                    if c.is_format2() {
+                        if cpu.sp != c.sp_out || cpu.rets != c.rets_out {
+                            bad = true
+                        }
+                        let exit_actual: u8 = if cpu.pc == c.stub.wrapping_add(c.code_len.to_u32()) {
+                            0u8
+                        } else {
+                            1u8
+                        }
+                        if exit_actual != c.exit {
+                            bad = true
+                        }
+                        let k = 0u64
+                        while k < FIXTURE_BATCH_WORDS {
+                            let addr = c.scratch.wrapping_add((4u64 * k).to_u32())
+                            let a64 = addr.to_u64()
+                            let lo = c.sp_out.to_u64() - 64u64
+                            let hi = c.sp_out.to_u64() + 4u64
+                            let ignored = (a64 >= lo && a64 < hi)
+                                || (c.sp_in > 4u32 && addr == c.sp_in - 4u32)
+                            if !ignored {
+                                let expected: u32 = fx.initial_scratch_word(c, k)
+                                let j = 0u64
+                                while j < c.mem_count.to_u64() {
+                                    if fx.mem_addr(c, j) == addr {
+                                        expected = fx.mem_value(c, j)
+                                    }
+                                    j = j + 1u64
+                                }
+                                if bus.peek32(addr) != expected {
+                                    bad = true
+                                }
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                    if bad {
+                        mismatches = mismatches + 1u64
+                        if mismatches <= 12u64 {
+                            dbg("mem replay mismatch case $i form $fid")
+                        }
+                    }
+                }
+            }
+            i = i + 1u64
+        }
+        dbg("mem replay group: tested $tested mismatches $mismatches gaps $gaps skipped $skipped")
+        assert gaps == 0u64
+        assert mismatches == 0u64
+        assert tested > 2000u64
+    }
+}
+
+test "memory npc base addresses" {
+    // ld.w.npc (6 bytes, r5, n=0) with pc 2 mod 4: base = (pc + 4) rounded up
+    // to a word boundary = pc + 6.
+    let bus = RamBus.new()
+    let pc: u32 = 0x01C30002u32
+    let code_npc: [u8; 6] = [0xA5u8, 0xFFu8, 0u8, 0u8, 0u8, 0u8]
+    bus.put_bytes(pc, code_npc)
+    bus.put32(0x01C30008u32, 0x11223344u32)
+    let cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    let cache = DecodeCache.new()
+    let res = step(mut cpu, mut bus, mut cache)
+    assert res.status == StepStatus.Ok
+    assert cpu.get_r(5u64) == 0x11223344u32
+    assert cpu.pc == 0x01C30008u32
+
+    // ld.w.npc.r (4 bytes, r3, s=r12) at pc 0 mod 4: base = pc + 4.
+    let bus2 = RamBus.new()
+    let code_npcr: [u8; 4] = [0x60u8, 0xE8u8, 0x00u8, 0x3Cu8]
+    bus2.put_bytes(0x01C30000u32, code_npcr)
+    bus2.put32(0x01C30008u32, 0x55667788u32)
+    let cpu2 = Cpu.new(0u8)
+    cpu2.pc = 0x01C30000u32
+    cpu2.set_r(12u64, 4u32)
+    let cache2 = DecodeCache.new()
+    let res2 = step(mut cpu2, mut bus2, mut cache2)
+    assert res2.status == StepStatus.Ok
+    assert cpu2.get_r(3u64) == 0x55667788u32
+
+    // ld.w.npc.r at pc 2 mod 4: base = (pc + 4) rounded down = pc + 2
+    // (hardware xiaodu-2026-12-10-copex observation), not pc + 6.
+    let bus3 = RamBus.new()
+    let pc3: u32 = 0x01C30002u32
+    bus3.put_bytes(pc3, code_npcr)
+    bus3.put32(0x01C30008u32, 0x99AABBCCu32)
+    bus3.put32(0x01C3000Cu32, 0xDEADBEEFu32)
+    let cpu3 = Cpu.new(0u8)
+    cpu3.pc = pc3
+    cpu3.set_r(12u64, 4u32)
+    let cache3 = DecodeCache.new()
+    let res3 = step(mut cpu3, mut bus3, mut cache3)
+    assert res3.status == StepStatus.Ok
+    assert cpu3.get_r(3u64) == 0x99AABBCCu32
+}
+
+test "stack push srmask order context and psr clear" {
+    let bus = RamBus.new()
+    let code: [u8; 4] = [0x58u8, 0xE9u8, 0xFFu8, 0xFFu8]
+    bus.put_bytes(0x01C30000u32, code)
+    let cpu = Cpu.new(0u8)
+    cpu.pc = 0x01C30000u32
+    cpu.sp = 0x01C38000u32
+    cpu.set_sr(SR_RETI, 0x02345678u32)
+    cpu.set_sr(SR_RETS, 0x04244444u32)
+    cpu.set_sr(SR_SR4, 0x11112222u32)
+    cpu.set_sr(SR_ICFG, 0x01090700u32)
+    cpu.set_sr(SR_USP, 0x01C10000u32)
+    cpu.set_sr(SR_SSP, 0x01C20000u32)
+    cpu.flags = 0x0Au8
+    let cache = DecodeCache.new()
+    let res = step(mut cpu, mut bus, mut cache)
+    assert res.status == StepStatus.Ok
+    assert cpu.pc == 0x01C30004u32
+    assert cpu.sp == 0x01C37FC0u32
+    assert cpu.flags == 0u8
+    let want: [u32; 16] = [
+        0x02345678u32, 0u32, 0u32, 0x04244444u32,
+        0x11112222u32, 0x0000000Au32, 0u32, 0u32,
+        0u32, 0u32, 0u32, 0x01090700u32,
+        0x01C10000u32, 0x01C20000u32, 0x01C38000u32, 0x01C30000u32,
+    ]
+    let k = 0u64
+    while k < 16u64 {
+        let addr = cpu.sp.wrapping_add((4u64 * k).to_u32())
+        assert bus.peek32(addr) == want[k]
+        k = k + 1u64
+    }
+}

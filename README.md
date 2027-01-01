@@ -23,6 +23,8 @@ nix develop               # Blood compiler, Clang, WASM tools and the agent skil
 blood check && blood test # every package
 blood run emulator.main
 blood run emulator.main -- fetch 386dx a22  # fetch + verify packages into the cache (--cache, FM1_CACHE, ~/.cache/fm1/packages)
+blood run emulator.main -- run app.fwsc --steps 100 --json  # step-2 CPU run, JSON result and canonical state hash
+blood run emulator.main -- run prog.bin --raw --entry 0x01C30000 --steps 10 --json
 nix build                 # ./result/bin/fm1
 nix run
 nix flake check -L        # tests in the Nix sandbox
