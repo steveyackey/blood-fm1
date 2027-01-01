@@ -114,10 +114,12 @@ fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     .Some(bytes)
 }
 
-fn remove_if_exists(path: str) needs { std.sys.Fs } {
+fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } {
     let exists = std.sys.Fs.exists(path) ?? false
     if exists {
-        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
     }
 }
 
@@ -159,8 +161,7 @@ pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { s
     // Reuse a cached package only when its bytes match the pinned prefix.
     let cached = read_file(final_path)
     if cached is .Some(bytes) {
-        let actual = sha256_prefix(bytes)
-        if actual == entry.package {
+        if hash_matches(bytes, entry.package) {
             let n = bytes.len()
             return make_result(entry, "kept", final_path, n, "", "")
         }
@@ -233,7 +234,7 @@ pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { s
     if downloaded is .Some(bytes) {
         let actual = sha256_prefix(bytes)
         let n = bytes.len()
-        if actual != entry.package {
+        if !hash_matches(bytes, entry.package) {
             remove_if_exists(temp_path)
             let reason = "hash mismatch: expected ${entry.package}, got $actual"
             return make_result(entry, "failed", final_path, 0u64, actual, reason)
@@ -266,16 +267,16 @@ fn resolve_cache_dir(flag: Option<str>) -> Option<str> needs { std.sys.Env } {
     .None
 }
 
-pub fn say(s: str) needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+pub fn say(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
 }
 
-fn fetch_with_cache(ids: [str], all: bool, json: bool, cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let cat_result = try load_catalogue()
     match cat_result {
         .Ok(entries) => {
             let results = Vec.new<FetchResult>()
-            if all {
+            if plan.all {
                 let i = 0u64
                 let n = entries.len()
                 while i < n {
@@ -285,9 +286,9 @@ fn fetch_with_cache(ids: [str], all: bool, json: bool, cache_dir: str) -> u8 nee
                 }
             } else {
                 let i = 0u64
-                let n = ids.len()
+                let n = plan.ids.len()
                 while i < n {
-                    let id = ids[i]
+                    let id = plan.ids[i]
                     match find_entry_index(entries, id) {
                         .Some(idx) => {
                             let res = fetch_one(entries[idx], cache_dir)
@@ -331,7 +332,7 @@ fn fetch_with_cache(ids: [str], all: bool, json: bool, cache_dir: str) -> u8 nee
                 k = k + 1u64
             }
 
-            if json {
+            if plan.json {
                 let text = std.json.encode<Vec<FetchResult>>(results)
                 say(text)
                 say("\n")
@@ -368,6 +369,12 @@ fn fetch_with_cache(ids: [str], all: bool, json: bool, cache_dir: str) -> u8 nee
     }
 }
 
+pub struct FetchPlan {
+    ids: Vec<str>
+    all: bool
+    json: bool
+}
+
 pub fn fetch_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let parsed = parse_fetch_args(args)
     match parsed {
@@ -386,8 +393,9 @@ pub fn fetch_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Pro
                 return 2u8
             }
             let cache_opt = resolve_cache_dir(cache)
+            let plan = FetchPlan { ids: ids, all: all, json: json }
             match cache_opt {
-                .Some(cache_dir) => fetch_with_cache(ids, all, json, cache_dir),
+                .Some(cache_dir) => fetch_with_cache(plan, cache_dir),
                 .None => {
                     std.sys.Stdio.eprintln("fm1 fetch: cannot determine cache directory; use --cache DIR or set FM1_CACHE, XDG_CACHE_HOME or HOME")
                     1u8
