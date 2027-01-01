@@ -1,0 +1,45 @@
+namespace firmware.ab.no_bug
+
+// Correct reference program: seed four unsigned samples, sum them into the
+// result word, set the status word, then spin.
+
+@inline(never)
+fn seed_samples() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x01C59000u32, 5u32)
+    firmware.mmio.poke32(0x01C59004u32, 10u32)
+    firmware.mmio.poke32(0x01C59008u32, 15u32)
+    firmware.mmio.poke32(0x01C5900Cu32, 20u32)
+    firmware.mmio.poke32(0x01C59018u32, 4u32)
+    firmware.mmio.poke32(0x01C59010u32, 0u32)
+    firmware.mmio.poke32(0x01C59014u32, 0u32)
+}
+
+@inline(never)
+@overflow(wrap)
+fn sum_samples() needs { firmware.mmio.Mmio } {
+    let count: u32 = firmware.mmio.peek32(0x01C59018u32)
+    let sum: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        sum = sum + firmware.mmio.peek32(0x01C59000u32 + i * 4u32)
+        i = i + 1u32
+    }
+    firmware.mmio.poke32(0x01C59010u32, sum)
+}
+
+@inline(never)
+fn mark_done() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x01C59014u32, 1u32)
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        seed_samples()
+        sum_samples()
+        mark_done()
+    }
+    while true {
+    }
+    0u8
+}

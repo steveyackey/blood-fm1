@@ -1,0 +1,40 @@
+namespace firmware.ab.practice_wrong_offset
+
+// Practice task: sum four samples and store the total.  The summation loop
+// starts one word too far into the sample array, so it misses the first
+// sample and adds the zero after the array instead.
+
+@inline(never)
+fn seed_samples() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x01C5A000u32, 10u32)
+    firmware.mmio.poke32(0x01C5A004u32, 20u32)
+    firmware.mmio.poke32(0x01C5A008u32, 30u32)
+    firmware.mmio.poke32(0x01C5A00Cu32, 40u32)
+    firmware.mmio.poke32(0x01C5A010u32, 0u32)
+    firmware.mmio.poke32(0x01C5A018u32, 4u32)
+    firmware.mmio.poke32(0x01C5A020u32, 0u32)
+}
+
+@inline(never)
+@overflow(wrap)
+fn sum_samples() needs { firmware.mmio.Mmio } {
+    let count: u32 = firmware.mmio.peek32(0x01C5A018u32)
+    let sum: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        sum = sum + firmware.mmio.peek32(0x01C5A004u32 + i * 4u32)
+        i = i + 1u32
+    }
+    firmware.mmio.poke32(0x01C5A020u32, sum)
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        seed_samples()
+        sum_samples()
+    }
+    while true {
+    }
+    0u8
+}

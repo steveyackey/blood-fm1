@@ -1,0 +1,49 @@
+namespace firmware.ab.wrong_branch
+
+// Find the largest of four signed samples stored at 0x01C58000, but compare
+// the raw words with an unsigned comparison.  Negative samples therefore look
+// larger than positive ones, so the stored result is wrong.
+
+@inline(never)
+fn seed_samples() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x01C58000u32, 0xFFFFFFFBu32) // -5
+    firmware.mmio.poke32(0x01C58004u32, 3u32)
+    firmware.mmio.poke32(0x01C58008u32, 0xFFFFFFFEu32) // -2
+    firmware.mmio.poke32(0x01C5800Cu32, 9u32)
+    firmware.mmio.poke32(0x01C58010u32, 0u32)
+    firmware.mmio.poke32(0x01C58018u32, 4u32)
+    firmware.mmio.poke32(0x01C58014u32, 0u32)
+}
+
+@inline(never)
+@overflow(wrap)
+fn track_best() needs { firmware.mmio.Mmio } {
+    let count: u32 = firmware.mmio.peek32(0x01C58018u32)
+    let i: u32 = 0u32
+    while i < count {
+        let candidate: u32 = firmware.mmio.peek32(0x01C58000u32 + i * 4u32)
+        let best: u32 = firmware.mmio.peek32(0x01C58010u32)
+        if candidate > best {
+            firmware.mmio.poke32(0x01C58010u32, candidate)
+        }
+        i = i + 1u32
+    }
+}
+
+@inline(never)
+fn store_result() needs { firmware.mmio.Mmio } {
+    let best: u32 = firmware.mmio.peek32(0x01C58010u32)
+    firmware.mmio.poke32(0x01C58014u32, best)
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        seed_samples()
+        track_best()
+        store_result()
+    }
+    while true {
+    }
+    0u8
+}

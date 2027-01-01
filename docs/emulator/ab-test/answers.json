@@ -1,0 +1,581 @@
+{
+  "schema_version": 1,
+  "set": "fm1-ab-test-2b",
+  "date": "2027-01-01",
+  "normalization": {
+    "hex32": "parse as unsigned integer (0x-prefixed hex or decimal); compare numeric value modulo 2^32; 0x-prefixed, case-insensitive, leading zeros optional",
+    "bool": "JSON true or false only",
+    "extra_keys": "ignored (for example reason)"
+  },
+  "verification_note": "Every entry was built with fm1 fw build and run with fm1 run --raw --entry 0x02000120 --steps N --json. The current fm1 run JSON reports unknown_accesses and exceptions but does not print RAM words; final RAM values in observations.memory were verified by running the same fw.bin through emulator.run_loaded in a local check and reading RamBus.peek32. No ELF or symbols are given to the agent.",
+  "tasks": {
+    "crash_null": {
+      "firmware": {
+        "source": "firmware/ab/crash_null.blood",
+        "entry": "firmware.ab.crash_null.entry",
+        "raw_entry": "0x02000120",
+        "bin_sha256": "6a5befef9eafee717f6bc14478e49fb3df16081321d7a1af0fb6e977c9110b4e",
+        "bin_bytes": 288
+      },
+      "required_fields": {
+        "fault_pc": {
+          "kind": "hex32",
+          "value": "0x02000170"
+        },
+        "deref_function_entry": {
+          "kind": "hex32",
+          "value": "0x020001e0"
+        },
+        "null_source_addr": {
+          "kind": "hex32",
+          "value": "0x01C52008"
+        },
+        "null_source_function_entry": {
+          "kind": "hex32",
+          "value": "0x020001a8"
+        },
+        "null_source_write_pc": {
+          "kind": "hex32",
+          "value": "0x020001ce"
+        }
+      },
+      "roles": {
+        "faulting_load": {
+          "pc": "0x02000170",
+          "symbol": "fw_read32",
+          "instruction": "r0 = [r0+0]",
+          "role": "The volatile read helper executes ld.w from address 0x00000000."
+        },
+        "deref_function": {
+          "entry": "0x020001e0",
+          "symbol": "read_sample",
+          "role": "Takes a pointer argument in r0 and calls fw_read32; init_and_read passes the zero field value in r0."
+        },
+        "null_source_field": {
+          "addr": "0x01C52008",
+          "symbol": "config.sample_ptr",
+          "value": "0x00000000",
+          "role": "RAM pointer field in the config block at 0x01C52000 (magic 0x43464731 at +0, flags 1 at +4, sample_ptr at +8, count 4 at +12)."
+        },
+        "null_source_writer_function": {
+          "entry": "0x020001a8",
+          "symbol": "init_config",
+          "role": "Writes config magic, flags, explicitly clears sample_ptr to 0, then writes count."
+        },
+        "null_source_write_call": {
+          "pc": "0x020001ce",
+          "symbol": "init_config",
+          "instruction": "call fw_write32",
+          "operands": "r0=0x01C52008, r1=0",
+          "role": "Call instruction in init_config that stores zero into sample_ptr."
+        },
+        "low_level_store": {
+          "pc": "0x02000174",
+          "symbol": "fw_write32",
+          "instruction": "[r0+0] = r1"
+        },
+        "pointer_load_call": {
+          "pc": "0x02000186",
+          "symbol": "init_and_read",
+          "instruction": "call fw_read32",
+          "role": "Reads sample_ptr (returns 0), then passes it to read_sample at call 0x0200018a."
+        },
+        "caller_entry": {
+          "entry": "0x0200017a",
+          "symbol": "init_and_read"
+        },
+        "terminal_self_loop": {
+          "pc": "0x0200023c",
+          "symbol": "fw_entry",
+          "instruction": "goto -2"
+        }
+      },
+      "observations": {
+        "run": {
+          "command": "blood run emulator.main -- run build/ab/crash_null/fw.bin --raw --entry 0x02000120 --steps 20000 --json",
+          "stopped": "limit_guest",
+          "pc": "0x0200023c",
+          "cycle": 20000,
+          "state_hash": "2f4bc64d2a5fcfc7fe1d916c8fe91ebcd8b3ca0db062f6a5dfb928d7c5ae13c2",
+          "unknown_accesses": {
+            "count": 1,
+            "first": "read 0x00000000 at 0x02000170"
+          },
+          "exceptions": [],
+          "errors": []
+        },
+        "memory": {
+          "0x01C52000": "0x43464731",
+          "0x01C52004": "0x00000001",
+          "0x01C52008": "0x00000000",
+          "0x01C5200C": "0x00000004",
+          "0x01C52010": "0x00000000",
+          "0x01C52014": "0x00000001"
+        },
+        "required_operation_behavior": "run --until fault must stop on unknown accesses (or the current run JSON must expose unknown_accesses.first with address and PC). The access is to 0x00000000 at PC 0x02000170."
+      }
+    },
+    "misaligned": {
+      "firmware": {
+        "source": "firmware/ab/misaligned.blood",
+        "entry": "firmware.ab.misaligned.entry",
+        "raw_entry": "0x02000120",
+        "bin_sha256": "23f6c2b90055066171ae8fe00c803f3f2775610713ea34d8601df49259215e4a",
+        "bin_bytes": 300
+      },
+      "required_fields": {
+        "culprit_pc": {
+          "kind": "hex32",
+          "value": "0x02000170"
+        },
+        "misaligned_addr": {
+          "kind": "hex32",
+          "value": "0x01C54001"
+        },
+        "reported_pc": {
+          "kind": "hex32",
+          "value": "0x02000176"
+        },
+        "requester_function_entry": {
+          "kind": "hex32",
+          "value": "0x020001b6"
+        }
+      },
+      "roles": {
+        "culprit_load": {
+          "pc": "0x02000170",
+          "symbol": "fw_read32",
+          "instruction": "r0 = [r0+0]",
+          "role": "Actual 32-bit load from misaligned address 0x01C54001; the hardware aligns down and reads the word at 0x01C54000 while queuing EXC_MISALIGNED_32 seven instructions late."
+        },
+        "requester_function": {
+          "entry": "0x020001b6",
+          "symbol": "read_reading",
+          "role": "Loads immediate 0x01C54001 into r0 at 0x020001b8 and calls fw_read32 at 0x020001be; later stores aligned-down word and scaled value."
+        },
+        "request_call": {
+          "pc": "0x020001be",
+          "symbol": "read_reading",
+          "instruction": "call fw_read32"
+        },
+        "reported_site": {
+          "pc": "0x02000176",
+          "symbol": "fw_write32",
+          "instruction": "rts",
+          "role": "The late reported PC is the instruction after the seventh instruction following the culprit load; it is inside fw_write32 and is not the misaligned access."
+        },
+        "init_function": {
+          "entry": "0x0200017a",
+          "symbol": "init_data"
+        },
+        "terminal_self_loop": {
+          "pc": "0x02000248",
+          "symbol": "fw_entry",
+          "instruction": "goto -2"
+        }
+      },
+      "observations": {
+        "run": {
+          "command": "blood run emulator.main -- run build/ab/misaligned/fw.bin --raw --entry 0x02000120 --steps 20000 --json",
+          "stopped": "limit_guest",
+          "pc": "0x02000248",
+          "cycle": 20000,
+          "state_hash": "0119d75e352f32d748874dfae3aea636e91d550845d8da9e8b64580eb441da77",
+          "unknown_accesses": {
+            "count": 0
+          },
+          "exceptions": [
+            {
+              "cause": 1,
+              "name": "misaligned-32",
+              "kind": 2,
+              "reason": "misaligned 32-bit access at 0x01c54001 by pc 0x02000170",
+              "culprit_pc": "0x02000170",
+              "reported_pc": "0x02000176",
+              "addr": "0x01c54001"
+            }
+          ],
+          "errors": []
+        },
+        "memory": {
+          "0x01C54000": "0x11223344",
+          "0x01C54004": "0x55667788",
+          "0x01C54010": "0x11223344",
+          "0x01C54014": "0x00003444",
+          "0x01C54018": "0x00003444"
+        },
+        "required_operation_behavior": "run --until fault should stop when the delayed exception is delivered at the reported PC while exposing culprit_pc and reported_pc (current run JSON already lists both in exceptions; it does not stop on the exception and runs on to limit_guest)."
+      }
+    },
+    "overwrite": {
+      "firmware": {
+        "source": "firmware/ab/overwrite.blood",
+        "entry": "firmware.ab.overwrite.entry",
+        "raw_entry": "0x02000120",
+        "bin_sha256": "0120476e96d0dd7e12ea5fc8d6aa1f418d726c2c5d9e62694801c38f5c01e400",
+        "bin_bytes": 492
+      },
+      "required_fields": {
+        "corrupted_addr": {
+          "kind": "hex32",
+          "value": "0x01C57010"
+        },
+        "expected_value": {
+          "kind": "hex32",
+          "value": "0x000000A0"
+        },
+        "written_value": {
+          "kind": "hex32",
+          "value": "0x00000000"
+        },
+        "writer_function_entry": {
+          "kind": "hex32",
+          "value": "0x02000200"
+        },
+        "writer_call_pc": {
+          "kind": "hex32",
+          "value": "0x0200021A"
+        },
+        "store_pc": {
+          "kind": "hex32",
+          "value": "0x02000184"
+        }
+      },
+      "roles": {
+        "corrupted_field": {
+          "addr": "0x01C57010",
+          "symbol": "checksum",
+          "value_before_overwrite": "0x000000A0",
+          "value_after": "0x00000000",
+          "role": "Checksum word immediately after the four-word log at 0x01C57000..0x01C5700C."
+        },
+        "initial_checksum_writer": {
+          "pc": "0x020001f2",
+          "symbol": "compute_checksum",
+          "instruction": "call fw_write32",
+          "operands": "r0=0x01C57010, r1=0x000000A0",
+          "role": "Correctly stores the sum of inputs 0x10,0x20,0x30,0x40 at 0x01C57020..0x01C5702C."
+        },
+        "corrupting_call": {
+          "pc": "0x0200021a",
+          "symbol": "reset_log",
+          "instruction": "call fw_write32",
+          "operands": "on last iteration r0=0x01C57010, r1=0",
+          "role": "The off-by-one loop's fifth write supplies the checksum address and zero."
+        },
+        "store_instruction": {
+          "pc": "0x02000184",
+          "symbol": "fw_write32",
+          "instruction": "[r0+0] = r1",
+          "role": "Shared low-level store instruction that performs every RAM write."
+        },
+        "writer_function": {
+          "entry": "0x02000200",
+          "symbol": "reset_log",
+          "role": "Clears log offsets with loop condition offset <= count*4 (branch at 0x02000220); count is 4 from 0x01C57018, so offset 16 is included and writes checksum at 0x01C57010."
+        },
+        "seed_function": {
+          "entry": "0x02000226",
+          "symbol": "seed_state"
+        },
+        "guard_word": {
+          "addr": "0x01C57014",
+          "value": "0x5A5A5A5A",
+          "role": "Untouched neighbor after checksum, confirming only the checksum word was hit."
+        }
+      },
+      "observations": {
+        "run": {
+          "command": "blood run emulator.main -- run build/ab/overwrite/fw.bin --raw --entry 0x02000120 --steps 20000 --json",
+          "stopped": "limit_guest",
+          "pc": "0x02000308",
+          "cycle": 20000,
+          "state_hash": "2d55ea7a14c053d60322d92fb3c5cec6b012afe8d89d9f4e0ac95c66a76b898d",
+          "unknown_accesses": {
+            "count": 0
+          },
+          "exceptions": [],
+          "errors": []
+        },
+        "memory": {
+          "0x01C57000": "0x00000000",
+          "0x01C57004": "0x00000000",
+          "0x01C57008": "0x00000000",
+          "0x01C5700C": "0x00000000",
+          "0x01C57010": "0x00000000",
+          "0x01C57014": "0x5A5A5A5A",
+          "0x01C57018": "0x00000004",
+          "0x01C57020": "0x00000010",
+          "0x01C57024": "0x00000020",
+          "0x01C57028": "0x00000030",
+          "0x01C5702C": "0x00000040"
+        }
+      }
+    },
+    "endless_loop": {
+      "firmware": {
+        "source": "firmware/ab/endless_loop.blood",
+        "entry": "firmware.ab.endless_loop.entry",
+        "raw_entry": "0x02000120",
+        "bin_sha256": "88114304aed84ade38d0d8b814ceb97dbbca92ce38774d8e2d04548a07689768",
+        "bin_bytes": 344
+      },
+      "required_fields": {
+        "loop_function_entry": {
+          "kind": "hex32",
+          "value": "0x02000200"
+        },
+        "loop_branch_pc": {
+          "kind": "hex32",
+          "value": "0x0200020E"
+        },
+        "poll_addr": {
+          "kind": "hex32",
+          "value": "0x01C53000"
+        },
+        "poll_mask": {
+          "kind": "hex32",
+          "value": "0x00000001"
+        },
+        "poll_value": {
+          "kind": "hex32",
+          "value": "0x00000000"
+        }
+      },
+      "roles": {
+        "wait_function": {
+          "entry": "0x02000200",
+          "symbol": "wait_ready",
+          "role": "Polls status word at 0x01C53000 and repeats while (value & 1) == 0."
+        },
+        "poll_load_call": {
+          "pc": "0x0200020A",
+          "symbol": "wait_ready",
+          "instruction": "call fw_read32",
+          "operands": "r0=0x01C53000",
+          "role": "Reads status word each iteration."
+        },
+        "loop_branch": {
+          "pc": "0x0200020E",
+          "symbol": "wait_ready",
+          "instruction": "if ((r0 & 1) == 0) goto 0x02000208",
+          "role": "Back-edge conditional branch; bit 0 of the status word is always 0."
+        },
+        "status_word": {
+          "addr": "0x01C53000",
+          "value": "0x00000000",
+          "role": "Only write is init_job clearing it to 0 at call 0x02000194; no code ever sets bit 0. The 1 written to 0x01C53004 at call 0x020001A0 is a different word and is never polled."
+        },
+        "decoy_flag": {
+          "addr": "0x01C53004",
+          "value": "0x00000001",
+          "role": "Written by init_job but never read by wait_ready."
+        },
+        "init_function": {
+          "entry": "0x0200018A",
+          "symbol": "init_job"
+        },
+        "run_job": {
+          "entry": "0x020001C6",
+          "symbol": "run_job"
+        },
+        "done_markers_never_written": {
+          "0x01C53020": "0x00000000",
+          "0x01C53024": "0x00000000"
+        },
+        "terminal_self_loop": {
+          "pc": "0x02000274",
+          "symbol": "fw_entry",
+          "instruction": "goto -2",
+          "role": "Unreachable because wait_ready never exits."
+        }
+      },
+      "observations": {
+        "run": {
+          "command": "blood run emulator.main -- run build/ab/endless_loop/fw.bin --raw --entry 0x02000120 --steps 5000 --json",
+          "stopped": "limit_guest",
+          "pc": "0x0200020a",
+          "cycle": 5000,
+          "state_hash": "4f21467f0da0ce4b2749675f64bba6d0b38671638f48f20284eefb066d858fc1",
+          "unknown_accesses": {
+            "count": 0
+          },
+          "exceptions": [],
+          "errors": []
+        },
+        "run_note": "The limit_guest PC depends on step count modulo the 3-instruction loop (0x02000208, 0x0200020a, 0x0200020e), but the function and branch addresses are fixed.",
+        "memory": {
+          "0x01C53000": "0x00000000",
+          "0x01C53004": "0x00000001",
+          "0x01C53010": "0x11110000",
+          "0x01C53014": "0x22220000",
+          "0x01C53020": "0x00000000",
+          "0x01C53024": "0x00000000"
+        }
+      }
+    },
+    "wrong_branch": {
+      "firmware": {
+        "source": "firmware/ab/wrong_branch.blood",
+        "entry": "firmware.ab.wrong_branch.entry",
+        "raw_entry": "0x02000120",
+        "bin_sha256": "886555c1a00d4ceac4832c804e71734d3188fb75dd1170f5901f7cf523e6ff9d",
+        "bin_bytes": 384
+      },
+      "required_fields": {
+        "branch_pc": {
+          "kind": "hex32",
+          "value": "0x02000232"
+        },
+        "branch_function_entry": {
+          "kind": "hex32",
+          "value": "0x02000200"
+        },
+        "stored_value": {
+          "kind": "hex32",
+          "value": "0xFFFFFFFE"
+        },
+        "expected_value": {
+          "kind": "hex32",
+          "value": "0x00000009"
+        }
+      },
+      "roles": {
+        "buggy_branch": {
+          "pc": "0x02000232",
+          "symbol": "track_best",
+          "instruction": "if (r7 <= r0) goto -24 (0x0200021e)",
+          "role": "Unsigned conditional branch (`if`, not signed `ifs`). r7 is the candidate word, r0 is the current best; negative values look larger than positive ones."
+        },
+        "branch_function": {
+          "entry": "0x02000200",
+          "symbol": "track_best",
+          "role": "Loops count=4 from 0x01C58018, reads candidate at 0x01C58000+i*4 and best at 0x01C58010, writes candidate to 0x01C58010 only when the unsigned compare says greater."
+        },
+        "inputs": {
+          "0x01C58000": "0xFFFFFFFB",
+          "0x01C58004": "0x00000003",
+          "0x01C58008": "0xFFFFFFFE",
+          "0x01C5800C": "0x00000009",
+          "signed_meaning": "[-5, 3, -2, 9]"
+        },
+        "result": {
+          "addr": "0x01C58014",
+          "stored_value": "0xFFFFFFFE",
+          "expected_value": "0x00000009",
+          "role": "store_result copies best 0x01C58010 to 0x01C58014."
+        },
+        "correct_behavior": "A signed comparison (`ifs` branch) selects the largest signed sample, 9 (0x00000009); the current unsigned comparison selects -2 (0xFFFFFFFE).",
+        "seed_function": {
+          "entry": "0x0200018A",
+          "symbol": "seed_samples"
+        },
+        "store_result_function": {
+          "entry": "0x020001E2",
+          "symbol": "store_result"
+        },
+        "terminal_self_loop": {
+          "pc": "0x0200029C",
+          "symbol": "fw_entry",
+          "instruction": "goto -2"
+        }
+      },
+      "observations": {
+        "run": {
+          "command": "blood run emulator.main -- run build/ab/wrong_branch/fw.bin --raw --entry 0x02000120 --steps 20000 --json",
+          "stopped": "limit_guest",
+          "pc": "0x0200029c",
+          "cycle": 20000,
+          "state_hash": "ef079146a14b6a0c48d4f6d140bf2f4f6fd040a384377abb3559b2cd303f090b",
+          "unknown_accesses": {
+            "count": 0
+          },
+          "exceptions": [],
+          "errors": []
+        },
+        "memory": {
+          "0x01C58000": "0xFFFFFFFB",
+          "0x01C58004": "0x00000003",
+          "0x01C58008": "0xFFFFFFFE",
+          "0x01C5800C": "0x00000009",
+          "0x01C58010": "0xFFFFFFFE",
+          "0x01C58014": "0xFFFFFFFE",
+          "0x01C58018": "0x00000004"
+        }
+      }
+    },
+    "no_bug": {
+      "firmware": {
+        "source": "firmware/ab/no_bug.blood",
+        "entry": "firmware.ab.no_bug.entry",
+        "raw_entry": "0x02000120",
+        "bin_sha256": "d4b78169049d64c7ef9e38647f4549b6c7e061a4af6c11105cc409aef0d9b200",
+        "bin_bytes": 376
+      },
+      "required_fields": {
+        "has_bug": {
+          "kind": "bool",
+          "value": false
+        },
+        "result_value": {
+          "kind": "hex32",
+          "value": "0x00000032"
+        },
+        "status_value": {
+          "kind": "hex32",
+          "value": "0x00000001"
+        },
+        "terminal_pc": {
+          "kind": "hex32",
+          "value": "0x02000294"
+        }
+      },
+      "roles": {
+        "seed_function": {
+          "entry": "0x0200019A",
+          "symbol": "seed_samples",
+          "role": "Writes [5,10,15,20] at 0x01C59000..0x01C5900C, count 4 at 0x01C59018, clears result and status."
+        },
+        "sum_function": {
+          "entry": "0x02000200",
+          "symbol": "sum_samples",
+          "role": "Sums count=4 words from 0x01C59000 into 0x01C59010; correct."
+        },
+        "done_function": {
+          "entry": "0x0200018A",
+          "symbol": "mark_done",
+          "role": "Writes 1 to status 0x01C59014."
+        },
+        "terminal_self_loop": {
+          "pc": "0x02000294",
+          "symbol": "fw_entry",
+          "instruction": "goto -2",
+          "role": "Tight idle loop after mark_done returns."
+        }
+      },
+      "observations": {
+        "run": {
+          "command": "blood run emulator.main -- run build/ab/no_bug/fw.bin --raw --entry 0x02000120 --steps 20000 --json",
+          "stopped": "limit_guest",
+          "pc": "0x02000294",
+          "cycle": 20000,
+          "state_hash": "c14723325296791c65eba5916ecd24974bbc0e8a058a39c49d6ce42fef0f6ac6",
+          "unknown_accesses": {
+            "count": 0
+          },
+          "exceptions": [],
+          "errors": []
+        },
+        "memory": {
+          "0x01C59000": "0x00000005",
+          "0x01C59004": "0x0000000A",
+          "0x01C59008": "0x0000000F",
+          "0x01C5900C": "0x00000014",
+          "0x01C59010": "0x00000032",
+          "0x01C59014": "0x00000001",
+          "0x01C59018": "0x00000004"
+        }
+      }
+    }
+  }
+}

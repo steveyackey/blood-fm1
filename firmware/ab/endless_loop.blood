@@ -1,0 +1,39 @@
+namespace firmware.ab.endless_loop
+
+// Start a job and wait for its completion bit.  Nothing ever sets bit 0 of
+// the status word at 0x01C53000; init_job only clears it, and the loop polls
+// it forever.
+
+@inline(never)
+fn init_job() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x01C53000u32, 0u32)
+    firmware.mmio.poke32(0x01C53004u32, 1u32)
+    firmware.mmio.poke32(0x01C53010u32, 0x11110000u32)
+    firmware.mmio.poke32(0x01C53014u32, 0x22220000u32)
+}
+
+@inline(never)
+fn wait_ready() needs { firmware.mmio.Mmio } {
+    let done: u32 = 0u32
+    while done == 0u32 {
+        done = firmware.mmio.peek32(0x01C53000u32) & 1u32
+    }
+    firmware.mmio.poke32(0x01C53020u32, 1u32)
+}
+
+@inline(never)
+fn run_job() needs { firmware.mmio.Mmio } {
+    init_job()
+    wait_ready()
+    firmware.mmio.poke32(0x01C53024u32, 0x600D600Du32)
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        run_job()
+    }
+    while true {
+    }
+    0u8
+}

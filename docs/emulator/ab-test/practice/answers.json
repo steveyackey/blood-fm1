@@ -1,0 +1,97 @@
+{
+  "schema_version": 1,
+  "set": "fm1-ab-test-2b-practice",
+  "date": "2027-01-01",
+  "normalization": {
+    "hex32": "parse as unsigned integer (0x-prefixed hex or decimal); compare numeric value modulo 2^32; 0x-prefixed, case-insensitive, leading zeros optional",
+    "extra_keys": "ignored (for example reason)"
+  },
+  "verification_note": "Built with fm1 fw build and run with fm1 run --raw --entry 0x02000120 --steps 20000 --json. Final RAM values were checked with emulator.run_loaded in a local harness against the same fw.bin.",
+  "tasks": {
+    "practice_wrong_offset": {
+      "firmware": {
+        "source": "firmware/ab/practice_wrong_offset.blood",
+        "entry": "firmware.ab.practice_wrong_offset.entry",
+        "raw_entry": "0x02000120",
+        "bin_sha256": "4e0a0eb1c4b8a7631746cc3386a8072fa0a45d46808e2291e5b3fa7a23ef1f96",
+        "bin_bytes": 372
+      },
+      "required_fields": {
+        "bug_function_entry": {
+          "kind": "hex32",
+          "value": "0x02000200"
+        },
+        "bad_instruction_pc": {
+          "kind": "hex32",
+          "value": "0x02000212"
+        },
+        "wrong_base": {
+          "kind": "hex32",
+          "value": "0x01C5A004"
+        },
+        "expected_base": {
+          "kind": "hex32",
+          "value": "0x01C5A000"
+        },
+        "actual_value": {
+          "kind": "hex32",
+          "value": "0x0000005A"
+        },
+        "expected_value": {
+          "kind": "hex32",
+          "value": "0x00000064"
+        }
+      },
+      "roles": {
+        "buggy_function": {
+          "entry": "0x02000200",
+          "symbol": "sum_samples",
+          "role": "Loops four times reading through a pointer initialized to 0x01C5A004, so it reads 20,30,40,0 and stores 90 (0x5A) instead of 100 (0x64)."
+        },
+        "bad_instruction": {
+          "pc": "0x02000212",
+          "symbol": "sum_samples",
+          "instruction": "r6 = 29728772",
+          "role": "Loads wrong base 0x01C5A004 (should be 0x01C5A000)."
+        },
+        "result_field": {
+          "addr": "0x01C5A020",
+          "value": "0x0000005A",
+          "expected_value": "0x00000064"
+        },
+        "seed_function": {
+          "entry": "0x0200018A",
+          "symbol": "seed_samples"
+        },
+        "terminal_self_loop": {
+          "pc": "0x02000290",
+          "symbol": "fw_entry",
+          "instruction": "goto -2"
+        }
+      },
+      "observations": {
+        "run": {
+          "command": "blood run emulator.main -- run build/ab/practice_wrong_offset/fw.bin --raw --entry 0x02000120 --steps 20000 --json",
+          "stopped": "limit_guest",
+          "pc": "0x02000290",
+          "cycle": 20000,
+          "state_hash": "2581e580a620eb65a8ffa13bb4ff3c5d4e41b294cc8d8c61b1bb1f5f76235e31",
+          "unknown_accesses": {
+            "count": 0
+          },
+          "exceptions": [],
+          "errors": []
+        },
+        "memory": {
+          "0x01C5A000": "0x0000000A",
+          "0x01C5A004": "0x00000014",
+          "0x01C5A008": "0x0000001E",
+          "0x01C5A00C": "0x00000028",
+          "0x01C5A010": "0x00000000",
+          "0x01C5A018": "0x00000004",
+          "0x01C5A020": "0x0000005A"
+        }
+      }
+    }
+  }
+}

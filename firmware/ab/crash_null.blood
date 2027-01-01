@@ -1,0 +1,38 @@
+namespace firmware.ab.crash_null
+
+// A small configuration-driven reader.  The configuration block lives at
+// 0x01C52000 in RAM.  init_config fills it except that sample_ptr is left
+// cleared to zero; init_and_read loads that field and passes it to
+// read_sample, which dereferences it through the volatile MMIO shim.
+
+@inline(never)
+fn init_config() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x01C52000u32, 0x43464731u32) // magic "CFG1"
+    firmware.mmio.poke32(0x01C52004u32, 1u32)          // flags
+    firmware.mmio.poke32(0x01C52008u32, 0u32)          // sample_ptr = null
+    firmware.mmio.poke32(0x01C5200Cu32, 4u32)          // count
+}
+
+@inline(never)
+fn read_sample(ptr: u32) -> u32 needs { firmware.mmio.Mmio } {
+    firmware.mmio.peek32(ptr)
+}
+
+@inline(never)
+fn init_and_read() needs { firmware.mmio.Mmio } {
+    init_config()
+    let ptr: u32 = firmware.mmio.peek32(0x01C52008u32)
+    let value: u32 = read_sample(ptr)
+    firmware.mmio.poke32(0x01C52010u32, value)
+    firmware.mmio.poke32(0x01C52014u32, 1u32)
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        init_and_read()
+    }
+    while true {
+    }
+    0u8
+}

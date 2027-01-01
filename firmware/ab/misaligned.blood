@@ -1,0 +1,35 @@
+namespace firmware.ab.misaligned
+
+// The reader asks the volatile MMIO shim for a 32-bit word one byte past an
+// aligned buffer.  The chip performs the aligned-down load anyway and queues a
+// misaligned-32 exception about seven instructions late.
+
+@inline(never)
+fn init_data() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x01C54000u32, 0x11223344u32)
+    firmware.mmio.poke32(0x01C54004u32, 0x55667788u32)
+    firmware.mmio.poke32(0x01C54010u32, 0u32)
+    firmware.mmio.poke32(0x01C54014u32, 0u32)
+}
+
+@inline(never)
+@overflow(wrap)
+fn read_reading() -> u32 needs { firmware.mmio.Mmio } {
+    let raw: u32 = firmware.mmio.peek32(0x01C54001u32)
+    let scaled: u32 = (raw & 0xFFFFu32) + 0x100u32
+    firmware.mmio.poke32(0x01C54010u32, raw)
+    firmware.mmio.poke32(0x01C54014u32, scaled)
+    scaled
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        init_data()
+        let value: u32 = read_reading()
+        firmware.mmio.poke32(0x01C54018u32, value)
+    }
+    while true {
+    }
+    0u8
+}
