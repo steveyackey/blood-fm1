@@ -65,6 +65,15 @@ button/knob discoveries transfer.
 the window at their own local image/skin file (not committed, not shipped).
 This is a user-supplied theme, not part of our distribution.
 
+**Chosen direction (2027-01-01): close illustration.** The panel art is a
+faithful, original vector redraw of the real front panel: same layout,
+proportions, controls, printed functional labels, top-edge ports, screen
+bezel, key/button LEDs and power switch, with our own palette, shading and
+sample UI, no brand marks. The design, coordinates and assets are in
+[ui-design.md](ui-design.md) and [`ui/`](ui/): `layout.json` is the
+machine-readable source for hit regions and screen mapping, `panel.svg` /
+`panel_active.svg` and their 2x PNGs are the visual reference.
+
 ## The panel (what the default view shows)
 
 Window resizable with an integer scale (default e.g. 3x = 720 px screen) so
@@ -95,6 +104,11 @@ wiki (11 upper keys over 16 lower keys, 14 buttons with LEDs, 7 encoders in a
 row, MASTER pot with pointer, screen above). Drawing is resolution-independent;
 a 1x layout test renders at 240 x 240 LCD size for pixel checks and a 2x/3x
 layout for the real window.
+
+Power switch, power LED, USB-C and the two 3.5 mm jacks (MIDI, phones) sit
+on the **top edge**; the diagram above is schematic. Exact coordinates, hit
+regions and SVG ids are in [`ui/layout.json`](ui/layout.json) and
+[ui-design.md](ui-design.md).
 
 Visual states:
 
@@ -207,7 +221,7 @@ after step 4 for live play).
 
 | Milestone | Content | Check |
 | --- | --- | --- |
-| **U0. Design mockup** (now, doc/art only) | Panel geometry spec from hardware facts/photos, palette, original vector layout; legal check against the no-copy list | Steve approves the design |
+| **U0. Design mockup** (now, doc/art only) | Panel geometry spec from hardware facts/photos, palette, original vector layout; legal check against the no-copy list ([ui-design.md](ui-design.md), [`ui/`](ui/)) | Steve approves the design |
 | **U1. Window shell** (after shared run/session layer exists) | `window` member, `ui` dependency, shows emulated LCD from a loaded `.fwsc`, runs/pauses, speed line | Felucca home screen visible in the window; state hash equals `fm1 run` at the same cycle |
 | **U2. Panel skin + input** | Drawn 27 keys / 14 buttons / 7 encoders / MASTER / LEDs / power; mouse + keyboard mapping feeds matrix/ADC/encoder model | Felucca: clicking keys plays notes (once audio model exists), OCT/chord works; LED states match board model |
 | **U3. Audio + MIDI + real-time pacing** | CoreAudio output, dropout counter, MIDI in later; real-time pacing | Felucca plays a pressed key with no dropouts at full speed; events are cycle-stamped and deterministic |
@@ -230,8 +244,10 @@ after step 4 for live play).
 
 ## Open questions for Steve
 
-1. How close should the illustration be? Recommended: faithful functional
-   layout and proportions, deliberately generic materials/markings, no logos.
+1. ~~How close should the illustration be?~~ **Resolved 2027-01-01: close
+   illustration.** Faithful to the real FM-1 layout, proportions and controls
+   (own original vector art, no logos or copied graphics). See
+   [ui-design.md](ui-design.md) and the assets in [`ui/`](ui/).
 2. `window` member name okay?
 3. Is audio real-time output required at step 8, or can the first window be
    visual + input with a slower-than-real-time indicator until speed work

@@ -1,0 +1,2975 @@
+{
+  "schema": "fm1-panel-layout/1",
+  "project": "blood-fm1 window (original illustration; MIT)",
+  "generator": "docs/emulator/ui/make_assets.py",
+  "design": {
+    "width": 1000,
+    "height": 620,
+    "units": "design units; 1 unit = panel body width / 1000",
+    "body_aspect": 1.6949,
+    "reference_front_photo_aspect": 1.71,
+    "note": "Screen is square 176x176 units for a 240x240 LCD; all other values are scaled from the front view in the wiki teardown set (facts/proportions only)."
+  },
+  "body": {
+    "x": 0,
+    "y": 24,
+    "w": 1000,
+    "h": 590,
+    "rx": 32
+  },
+  "palette": "palette.json",
+  "screen": {
+    "glass": {
+      "x": 258,
+      "y": 62,
+      "w": 236,
+      "h": 240,
+      "rx": 26
+    },
+    "lcd": {
+      "x": 288,
+      "y": 94,
+      "w": 176,
+      "h": 176,
+      "px": [
+        240,
+        240
+      ],
+      "units_per_px": 0.733333,
+      "px_per_unit": 1.363636
+    },
+    "lcd_margins_in_glass": {
+      "left": 30,
+      "top": 32,
+      "right": 30,
+      "bottom": 32
+    },
+    "pixel_format": "RGB565, high byte first, 240x240, origin top-left",
+    "backlight_pin": "PA2, active low",
+    "render": "nearest-neighbour; draw the 240x240 framebuffer unmodified (no UI text on the LCD)",
+    "placeholder_svg_id": "lcd-placeholder",
+    "lcd_region_svg_id": "lcd-region"
+  },
+  "encoders": [
+    {
+      "index": 0,
+      "id": "enc-0",
+      "label": "SELECT",
+      "cx": 177,
+      "cy": 108,
+      "r": 24,
+      "hit_r": 32,
+      "pointer_deg": -30,
+      "label_baseline_y": 72,
+      "no_push_switch": true,
+      "relative": true,
+      "label_to_index_confirmed": false,
+      "svg_id": "enc-0"
+    },
+    {
+      "index": 1,
+      "id": "enc-1",
+      "label": "PRESETS",
+      "cx": 69,
+      "cy": 214,
+      "r": 24,
+      "hit_r": 32,
+      "pointer_deg": 40,
+      "label_baseline_y": 178,
+      "no_push_switch": true,
+      "relative": true,
+      "label_to_index_confirmed": false,
+      "svg_id": "enc-1"
+    },
+    {
+      "index": 2,
+      "id": "enc-2",
+      "label": "KNOB1",
+      "cx": 564,
+      "cy": 108,
+      "r": 24,
+      "hit_r": 32,
+      "pointer_deg": -15,
+      "label_baseline_y": 72,
+      "no_push_switch": true,
+      "relative": true,
+      "label_to_index_confirmed": true,
+      "svg_id": "enc-2"
+    },
+    {
+      "index": 3,
+      "id": "enc-3",
+      "label": "KNOB2",
+      "cx": 679,
+      "cy": 108,
+      "r": 24,
+      "hit_r": 32,
+      "pointer_deg": 60,
+      "label_baseline_y": 72,
+      "no_push_switch": true,
+      "relative": true,
+      "label_to_index_confirmed": true,
+      "svg_id": "enc-3"
+    },
+    {
+      "index": 4,
+      "id": "enc-4",
+      "label": "KNOB3",
+      "cx": 794,
+      "cy": 108,
+      "r": 24,
+      "hit_r": 32,
+      "pointer_deg": -70,
+      "label_baseline_y": 72,
+      "no_push_switch": true,
+      "relative": true,
+      "label_to_index_confirmed": true,
+      "svg_id": "enc-4"
+    },
+    {
+      "index": 5,
+      "id": "enc-5",
+      "label": "KNOB4",
+      "cx": 909,
+      "cy": 108,
+      "r": 24,
+      "hit_r": 32,
+      "pointer_deg": 20,
+      "label_baseline_y": 72,
+      "no_push_switch": true,
+      "relative": true,
+      "label_to_index_confirmed": true,
+      "svg_id": "enc-5"
+    },
+    {
+      "index": 6,
+      "id": "enc-6",
+      "label": "ALGORITHM",
+      "cx": 177,
+      "cy": 214,
+      "r": 24,
+      "hit_r": 32,
+      "pointer_deg": 100,
+      "label_baseline_y": 178,
+      "no_push_switch": true,
+      "relative": true,
+      "label_to_index_confirmed": false,
+      "svg_id": "enc-6"
+    }
+  ],
+  "master": {
+    "id": "master",
+    "label": "MASTER",
+    "cx": 68,
+    "cy": 108,
+    "r": 27,
+    "hit_r": 37,
+    "pointer_deg": -60,
+    "min_deg": -135,
+    "max_deg": 135,
+    "adc_channel": 4,
+    "adc_bits": 10,
+    "adc_max": 1023,
+    "drag": "rotary; map angle within [min_deg,max_deg] linearly to 0..1023",
+    "svg_id": "master"
+  },
+  "buttons": [
+    {
+      "control": 0,
+      "kind": "button",
+      "label": "OCT-",
+      "group": "oct",
+      "shape": "rect",
+      "x": 65.0,
+      "y": 286.0,
+      "w": 56,
+      "h": 32,
+      "rx": 7,
+      "cx": 93,
+      "cy": 302,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 0
+      },
+      "led": {
+        "id": "led-btn-0",
+        "mode": "legend-backlight",
+        "cx": 93,
+        "cy": 302,
+        "w": 56,
+        "h": 32,
+        "color": "white"
+      },
+      "svg_id": "btn-0"
+    },
+    {
+      "control": 1,
+      "kind": "button",
+      "label": "OCT+",
+      "group": "oct",
+      "shape": "rect",
+      "x": 147.0,
+      "y": 286.0,
+      "w": 56,
+      "h": 32,
+      "rx": 7,
+      "cx": 175,
+      "cy": 302,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 1
+      },
+      "led": {
+        "id": "led-btn-1",
+        "mode": "legend-backlight",
+        "cx": 175,
+        "cy": 302,
+        "w": 56,
+        "h": 32,
+        "color": "white"
+      },
+      "svg_id": "btn-1"
+    },
+    {
+      "control": 2,
+      "kind": "button",
+      "label": "FX",
+      "group": "grid",
+      "shape": "rect",
+      "x": 542.0,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 569.0,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 6
+      },
+      "led": {
+        "id": "led-btn-2",
+        "mode": "legend-backlight",
+        "cx": 569.0,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-2"
+    },
+    {
+      "control": 3,
+      "kind": "button",
+      "label": "SEL",
+      "group": "grid",
+      "shape": "rect",
+      "x": 607.4,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 634.4,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 4
+      },
+      "led": {
+        "id": "led-btn-3",
+        "mode": "legend-backlight",
+        "cx": 634.4,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-3"
+    },
+    {
+      "control": 4,
+      "kind": "button",
+      "label": "ENV",
+      "group": "grid",
+      "shape": "rect",
+      "x": 672.8,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 699.8,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 2
+      },
+      "led": {
+        "id": "led-btn-4",
+        "mode": "legend-backlight",
+        "cx": 699.8,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-4"
+    },
+    {
+      "control": 5,
+      "kind": "button",
+      "label": "LFO",
+      "group": "grid",
+      "shape": "rect",
+      "x": 738.2,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 765.2,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 0
+      },
+      "led": {
+        "id": "led-btn-5",
+        "mode": "legend-backlight",
+        "cx": 765.2,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-5"
+    },
+    {
+      "control": 6,
+      "kind": "button",
+      "label": "EDIT",
+      "group": "grid",
+      "shape": "rect",
+      "x": 803.6,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 830.6,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 9
+      },
+      "led": {
+        "id": "led-btn-6",
+        "mode": "legend-backlight",
+        "cx": 830.6,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-6"
+    },
+    {
+      "control": 7,
+      "kind": "button",
+      "label": "GLO",
+      "group": "grid",
+      "shape": "rect",
+      "x": 869.0,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 896.0,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 8
+      },
+      "led": {
+        "id": "led-btn-7",
+        "mode": "legend-backlight",
+        "cx": 896.0,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-7"
+    },
+    {
+      "control": 8,
+      "kind": "button",
+      "label": "HOME",
+      "group": "grid",
+      "shape": "rect",
+      "x": 542.0,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 569.0,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 7
+      },
+      "led": {
+        "id": "led-btn-8",
+        "mode": "legend-backlight",
+        "cx": 569.0,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-8"
+    },
+    {
+      "control": 9,
+      "kind": "button",
+      "label": "SAVE",
+      "group": "grid",
+      "shape": "rect",
+      "x": 607.4,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 634.4,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 5
+      },
+      "led": {
+        "id": "led-btn-9",
+        "mode": "legend-backlight",
+        "cx": 634.4,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-9"
+    },
+    {
+      "control": 10,
+      "kind": "button",
+      "label": "ARP",
+      "group": "grid",
+      "shape": "rect",
+      "x": 672.8,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 699.8,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 3
+      },
+      "led": {
+        "id": "led-btn-10",
+        "mode": "legend-backlight",
+        "cx": 699.8,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-10"
+    },
+    {
+      "control": 11,
+      "kind": "button",
+      "label": "SEQ",
+      "group": "grid",
+      "shape": "rect",
+      "x": 738.2,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 765.2,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 1
+      },
+      "led": {
+        "id": "led-btn-11",
+        "mode": "legend-backlight",
+        "cx": 765.2,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-11"
+    },
+    {
+      "control": 12,
+      "kind": "button",
+      "label": "PLAY/STOP",
+      "group": "grid",
+      "shape": "rect",
+      "x": 803.6,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 830.6,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 10
+      },
+      "led": {
+        "id": "led-btn-12",
+        "mode": "legend-backlight",
+        "cx": 830.6,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "green"
+      },
+      "svg_id": "btn-12"
+    },
+    {
+      "control": 13,
+      "kind": "button",
+      "label": "REC",
+      "group": "grid",
+      "shape": "rect",
+      "x": 869.0,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 896.0,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 7
+      },
+      "led": {
+        "id": "led-btn-13",
+        "mode": "legend-backlight",
+        "cx": 896.0,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "red"
+      },
+      "svg_id": "btn-13"
+    }
+  ],
+  "keys": [
+    {
+      "control": 14,
+      "kind": "key",
+      "note": 0,
+      "name": "F3",
+      "row": "lower",
+      "slot": 0.0,
+      "shape": "rect",
+      "x": 49.0,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 71.0,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 3
+      },
+      "legend": null,
+      "led": {
+        "id": "led-14",
+        "mode": "window",
+        "cx": 71.0,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-14"
+    },
+    {
+      "control": 15,
+      "kind": "key",
+      "note": 1,
+      "name": "F#3",
+      "row": "upper",
+      "slot": 0.5,
+      "shape": "rect",
+      "x": 77.65,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 99.65,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 2
+      },
+      "legend": "OP1",
+      "led": {
+        "id": "led-15",
+        "mode": "window",
+        "cx": 99.65,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-15"
+    },
+    {
+      "control": 16,
+      "kind": "key",
+      "note": 2,
+      "name": "G3",
+      "row": "lower",
+      "slot": 1.0,
+      "shape": "rect",
+      "x": 106.3,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 128.3,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 5
+      },
+      "legend": null,
+      "led": {
+        "id": "led-16",
+        "mode": "window",
+        "cx": 128.3,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-16"
+    },
+    {
+      "control": 17,
+      "kind": "key",
+      "note": 3,
+      "name": "G#3",
+      "row": "upper",
+      "slot": 1.5,
+      "shape": "rect",
+      "x": 134.95,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 156.95,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 4
+      },
+      "legend": "OP2",
+      "led": {
+        "id": "led-17",
+        "mode": "window",
+        "cx": 156.95,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-17"
+    },
+    {
+      "control": 18,
+      "kind": "key",
+      "note": 4,
+      "name": "A3",
+      "row": "lower",
+      "slot": 2.0,
+      "shape": "rect",
+      "x": 163.6,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 185.6,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 7
+      },
+      "legend": null,
+      "led": {
+        "id": "led-18",
+        "mode": "window",
+        "cx": 185.6,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-18"
+    },
+    {
+      "control": 19,
+      "kind": "key",
+      "note": 5,
+      "name": "A#3",
+      "row": "upper",
+      "slot": 2.5,
+      "shape": "rect",
+      "x": 192.25,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 214.25,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 6
+      },
+      "legend": "OP3",
+      "led": {
+        "id": "led-19",
+        "mode": "window",
+        "cx": 214.25,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-19"
+    },
+    {
+      "control": 20,
+      "kind": "key",
+      "note": 6,
+      "name": "B3",
+      "row": "lower",
+      "slot": 3.0,
+      "shape": "rect",
+      "x": 220.9,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 242.9,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 8
+      },
+      "legend": null,
+      "led": {
+        "id": "led-20",
+        "mode": "window",
+        "cx": 242.9,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-20"
+    },
+    {
+      "control": 21,
+      "kind": "key",
+      "note": 7,
+      "name": "C4",
+      "row": "lower",
+      "slot": 4.0,
+      "shape": "rect",
+      "x": 278.2,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 300.2,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 9
+      },
+      "legend": null,
+      "led": {
+        "id": "led-21",
+        "mode": "window",
+        "cx": 300.2,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-21"
+    },
+    {
+      "control": 22,
+      "kind": "key",
+      "note": 8,
+      "name": "C#4",
+      "row": "upper",
+      "slot": 4.5,
+      "shape": "rect",
+      "x": 306.85,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 328.85,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 10
+      },
+      "legend": "OP4",
+      "led": {
+        "id": "led-22",
+        "mode": "window",
+        "cx": 328.85,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-22"
+    },
+    {
+      "control": 23,
+      "kind": "key",
+      "note": 9,
+      "name": "D4",
+      "row": "lower",
+      "slot": 5.0,
+      "shape": "rect",
+      "x": 335.5,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 357.5,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 0
+      },
+      "legend": null,
+      "led": {
+        "id": "led-23",
+        "mode": "window",
+        "cx": 357.5,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-23"
+    },
+    {
+      "control": 24,
+      "kind": "key",
+      "note": 10,
+      "name": "D#4",
+      "row": "upper",
+      "slot": 5.5,
+      "shape": "rect",
+      "x": 364.15,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 386.15,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 1
+      },
+      "legend": "OP5",
+      "led": {
+        "id": "led-24",
+        "mode": "window",
+        "cx": 386.15,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-24"
+    },
+    {
+      "control": 25,
+      "kind": "key",
+      "note": 11,
+      "name": "E4",
+      "row": "lower",
+      "slot": 6.0,
+      "shape": "rect",
+      "x": 392.8,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 414.8,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 2
+      },
+      "legend": null,
+      "led": {
+        "id": "led-25",
+        "mode": "window",
+        "cx": 414.8,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-25"
+    },
+    {
+      "control": 26,
+      "kind": "key",
+      "note": 12,
+      "name": "F4",
+      "row": "lower",
+      "slot": 7.0,
+      "shape": "rect",
+      "x": 450.1,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 472.1,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 3
+      },
+      "legend": null,
+      "led": {
+        "id": "led-26",
+        "mode": "window",
+        "cx": 472.1,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-26"
+    },
+    {
+      "control": 27,
+      "kind": "key",
+      "note": 13,
+      "name": "F#4",
+      "row": "upper",
+      "slot": 7.5,
+      "shape": "rect",
+      "x": 478.75,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 500.75,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 4
+      },
+      "legend": "OP6",
+      "led": {
+        "id": "led-27",
+        "mode": "window",
+        "cx": 500.75,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-27"
+    },
+    {
+      "control": 28,
+      "kind": "key",
+      "note": 14,
+      "name": "G4",
+      "row": "lower",
+      "slot": 8.0,
+      "shape": "rect",
+      "x": 507.4,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 529.4,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 5
+      },
+      "legend": null,
+      "led": {
+        "id": "led-28",
+        "mode": "window",
+        "cx": 529.4,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-28"
+    },
+    {
+      "control": 29,
+      "kind": "key",
+      "note": 15,
+      "name": "G#4",
+      "row": "upper",
+      "slot": 8.5,
+      "shape": "rect",
+      "x": 536.05,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 558.05,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 6
+      },
+      "legend": "PIT",
+      "led": {
+        "id": "led-29",
+        "mode": "window",
+        "cx": 558.05,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-29"
+    },
+    {
+      "control": 30,
+      "kind": "key",
+      "note": 16,
+      "name": "A4",
+      "row": "lower",
+      "slot": 9.0,
+      "shape": "rect",
+      "x": 564.7,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 586.7,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 7
+      },
+      "legend": null,
+      "led": {
+        "id": "led-30",
+        "mode": "window",
+        "cx": 586.7,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-30"
+    },
+    {
+      "control": 31,
+      "kind": "key",
+      "note": 17,
+      "name": "A#4",
+      "row": "upper",
+      "slot": 9.5,
+      "shape": "rect",
+      "x": 593.35,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 615.35,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 8
+      },
+      "legend": "GLO",
+      "led": {
+        "id": "led-31",
+        "mode": "window",
+        "cx": 615.35,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-31"
+    },
+    {
+      "control": 32,
+      "kind": "key",
+      "note": 18,
+      "name": "B4",
+      "row": "lower",
+      "slot": 10.0,
+      "shape": "rect",
+      "x": 622.0,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 644.0,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 9
+      },
+      "legend": null,
+      "led": {
+        "id": "led-32",
+        "mode": "window",
+        "cx": 644.0,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-32"
+    },
+    {
+      "control": 33,
+      "kind": "key",
+      "note": 19,
+      "name": "C5",
+      "row": "lower",
+      "slot": 11.0,
+      "shape": "rect",
+      "x": 679.3,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 701.3,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 10
+      },
+      "legend": null,
+      "led": {
+        "id": "led-33",
+        "mode": "window",
+        "cx": 701.3,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-33"
+    },
+    {
+      "control": 34,
+      "kind": "key",
+      "note": 20,
+      "name": "C#5",
+      "row": "upper",
+      "slot": 11.5,
+      "shape": "rect",
+      "x": 707.95,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 729.95,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 0
+      },
+      "legend": "MONO",
+      "led": {
+        "id": "led-34",
+        "mode": "window",
+        "cx": 729.95,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-34"
+    },
+    {
+      "control": 35,
+      "kind": "key",
+      "note": 21,
+      "name": "D5",
+      "row": "lower",
+      "slot": 12.0,
+      "shape": "rect",
+      "x": 736.6,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 758.6,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 1
+      },
+      "legend": null,
+      "led": {
+        "id": "led-35",
+        "mode": "window",
+        "cx": 758.6,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-35"
+    },
+    {
+      "control": 36,
+      "kind": "key",
+      "note": 22,
+      "name": "D#5",
+      "row": "upper",
+      "slot": 12.5,
+      "shape": "rect",
+      "x": 765.25,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 787.25,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 2
+      },
+      "legend": "POLY",
+      "led": {
+        "id": "led-36",
+        "mode": "window",
+        "cx": 787.25,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-36"
+    },
+    {
+      "control": 37,
+      "kind": "key",
+      "note": 23,
+      "name": "E5",
+      "row": "lower",
+      "slot": 13.0,
+      "shape": "rect",
+      "x": 793.9,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 815.9,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 3
+      },
+      "legend": null,
+      "led": {
+        "id": "led-37",
+        "mode": "window",
+        "cx": 815.9,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-37"
+    },
+    {
+      "control": 38,
+      "kind": "key",
+      "note": 24,
+      "name": "F5",
+      "row": "lower",
+      "slot": 14.0,
+      "shape": "rect",
+      "x": 851.2,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 873.2,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 4
+      },
+      "legend": null,
+      "led": {
+        "id": "led-38",
+        "mode": "window",
+        "cx": 873.2,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-38"
+    },
+    {
+      "control": 39,
+      "kind": "key",
+      "note": 25,
+      "name": "F#5",
+      "row": "upper",
+      "slot": 14.5,
+      "shape": "rect",
+      "x": 879.85,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 901.85,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 6
+      },
+      "legend": null,
+      "led": {
+        "id": "led-39",
+        "mode": "window",
+        "cx": 901.85,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-39"
+    },
+    {
+      "control": 40,
+      "kind": "key",
+      "note": 26,
+      "name": "G5",
+      "row": "lower",
+      "slot": 15.0,
+      "shape": "rect",
+      "x": 908.5,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 930.5,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 5
+      },
+      "legend": null,
+      "led": {
+        "id": "led-40",
+        "mode": "window",
+        "cx": 930.5,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-40"
+    }
+  ],
+  "controls": [
+    {
+      "control": 0,
+      "kind": "button",
+      "label": "OCT-",
+      "group": "oct",
+      "shape": "rect",
+      "x": 65.0,
+      "y": 286.0,
+      "w": 56,
+      "h": 32,
+      "rx": 7,
+      "cx": 93,
+      "cy": 302,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 0
+      },
+      "led": {
+        "id": "led-btn-0",
+        "mode": "legend-backlight",
+        "cx": 93,
+        "cy": 302,
+        "w": 56,
+        "h": 32,
+        "color": "white"
+      },
+      "svg_id": "btn-0"
+    },
+    {
+      "control": 1,
+      "kind": "button",
+      "label": "OCT+",
+      "group": "oct",
+      "shape": "rect",
+      "x": 147.0,
+      "y": 286.0,
+      "w": 56,
+      "h": 32,
+      "rx": 7,
+      "cx": 175,
+      "cy": 302,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 1
+      },
+      "led": {
+        "id": "led-btn-1",
+        "mode": "legend-backlight",
+        "cx": 175,
+        "cy": 302,
+        "w": 56,
+        "h": 32,
+        "color": "white"
+      },
+      "svg_id": "btn-1"
+    },
+    {
+      "control": 2,
+      "kind": "button",
+      "label": "FX",
+      "group": "grid",
+      "shape": "rect",
+      "x": 542.0,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 569.0,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 6
+      },
+      "led": {
+        "id": "led-btn-2",
+        "mode": "legend-backlight",
+        "cx": 569.0,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-2"
+    },
+    {
+      "control": 3,
+      "kind": "button",
+      "label": "SEL",
+      "group": "grid",
+      "shape": "rect",
+      "x": 607.4,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 634.4,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 4
+      },
+      "led": {
+        "id": "led-btn-3",
+        "mode": "legend-backlight",
+        "cx": 634.4,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-3"
+    },
+    {
+      "control": 4,
+      "kind": "button",
+      "label": "ENV",
+      "group": "grid",
+      "shape": "rect",
+      "x": 672.8,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 699.8,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 2
+      },
+      "led": {
+        "id": "led-btn-4",
+        "mode": "legend-backlight",
+        "cx": 699.8,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-4"
+    },
+    {
+      "control": 5,
+      "kind": "button",
+      "label": "LFO",
+      "group": "grid",
+      "shape": "rect",
+      "x": 738.2,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 765.2,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 0
+      },
+      "led": {
+        "id": "led-btn-5",
+        "mode": "legend-backlight",
+        "cx": 765.2,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-5"
+    },
+    {
+      "control": 6,
+      "kind": "button",
+      "label": "EDIT",
+      "group": "grid",
+      "shape": "rect",
+      "x": 803.6,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 830.6,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 9
+      },
+      "led": {
+        "id": "led-btn-6",
+        "mode": "legend-backlight",
+        "cx": 830.6,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-6"
+    },
+    {
+      "control": 7,
+      "kind": "button",
+      "label": "GLO",
+      "group": "grid",
+      "shape": "rect",
+      "x": 869.0,
+      "y": 198.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 896.0,
+      "cy": 222.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 8
+      },
+      "led": {
+        "id": "led-btn-7",
+        "mode": "legend-backlight",
+        "cx": 896.0,
+        "cy": 222.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-7"
+    },
+    {
+      "control": 8,
+      "kind": "button",
+      "label": "HOME",
+      "group": "grid",
+      "shape": "rect",
+      "x": 542.0,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 569.0,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 7
+      },
+      "led": {
+        "id": "led-btn-8",
+        "mode": "legend-backlight",
+        "cx": 569.0,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-8"
+    },
+    {
+      "control": 9,
+      "kind": "button",
+      "label": "SAVE",
+      "group": "grid",
+      "shape": "rect",
+      "x": 607.4,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 634.4,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 5
+      },
+      "led": {
+        "id": "led-btn-9",
+        "mode": "legend-backlight",
+        "cx": 634.4,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-9"
+    },
+    {
+      "control": 10,
+      "kind": "button",
+      "label": "ARP",
+      "group": "grid",
+      "shape": "rect",
+      "x": 672.8,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 699.8,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 3
+      },
+      "led": {
+        "id": "led-btn-10",
+        "mode": "legend-backlight",
+        "cx": 699.8,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-10"
+    },
+    {
+      "control": 11,
+      "kind": "button",
+      "label": "SEQ",
+      "group": "grid",
+      "shape": "rect",
+      "x": 738.2,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 765.2,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA5",
+        "col": 1
+      },
+      "led": {
+        "id": "led-btn-11",
+        "mode": "legend-backlight",
+        "cx": 765.2,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "white"
+      },
+      "svg_id": "btn-11"
+    },
+    {
+      "control": 12,
+      "kind": "button",
+      "label": "PLAY/STOP",
+      "group": "grid",
+      "shape": "rect",
+      "x": 803.6,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 830.6,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 10
+      },
+      "led": {
+        "id": "led-btn-12",
+        "mode": "legend-backlight",
+        "cx": 830.6,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "green"
+      },
+      "svg_id": "btn-12"
+    },
+    {
+      "control": 13,
+      "kind": "button",
+      "label": "REC",
+      "group": "grid",
+      "shape": "rect",
+      "x": 869.0,
+      "y": 262.0,
+      "w": 54,
+      "h": 48,
+      "rx": 8,
+      "cx": 896.0,
+      "cy": 286.0,
+      "hit_pad": 3.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 7
+      },
+      "led": {
+        "id": "led-btn-13",
+        "mode": "legend-backlight",
+        "cx": 896.0,
+        "cy": 286.0,
+        "w": 54,
+        "h": 48,
+        "color": "red"
+      },
+      "svg_id": "btn-13"
+    },
+    {
+      "control": 14,
+      "kind": "key",
+      "note": 0,
+      "name": "F3",
+      "row": "lower",
+      "slot": 0.0,
+      "shape": "rect",
+      "x": 49.0,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 71.0,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 3
+      },
+      "legend": null,
+      "led": {
+        "id": "led-14",
+        "mode": "window",
+        "cx": 71.0,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-14"
+    },
+    {
+      "control": 15,
+      "kind": "key",
+      "note": 1,
+      "name": "F#3",
+      "row": "upper",
+      "slot": 0.5,
+      "shape": "rect",
+      "x": 77.65,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 99.65,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 2
+      },
+      "legend": "OP1",
+      "led": {
+        "id": "led-15",
+        "mode": "window",
+        "cx": 99.65,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-15"
+    },
+    {
+      "control": 16,
+      "kind": "key",
+      "note": 2,
+      "name": "G3",
+      "row": "lower",
+      "slot": 1.0,
+      "shape": "rect",
+      "x": 106.3,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 128.3,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 5
+      },
+      "legend": null,
+      "led": {
+        "id": "led-16",
+        "mode": "window",
+        "cx": 128.3,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-16"
+    },
+    {
+      "control": 17,
+      "kind": "key",
+      "note": 3,
+      "name": "G#3",
+      "row": "upper",
+      "slot": 1.5,
+      "shape": "rect",
+      "x": 134.95,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 156.95,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 4
+      },
+      "legend": "OP2",
+      "led": {
+        "id": "led-17",
+        "mode": "window",
+        "cx": 156.95,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-17"
+    },
+    {
+      "control": 18,
+      "kind": "key",
+      "note": 4,
+      "name": "A3",
+      "row": "lower",
+      "slot": 2.0,
+      "shape": "rect",
+      "x": 163.6,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 185.6,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 7
+      },
+      "legend": null,
+      "led": {
+        "id": "led-18",
+        "mode": "window",
+        "cx": 185.6,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-18"
+    },
+    {
+      "control": 19,
+      "kind": "key",
+      "note": 5,
+      "name": "A#3",
+      "row": "upper",
+      "slot": 2.5,
+      "shape": "rect",
+      "x": 192.25,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 214.25,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 6
+      },
+      "legend": "OP3",
+      "led": {
+        "id": "led-19",
+        "mode": "window",
+        "cx": 214.25,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-19"
+    },
+    {
+      "control": 20,
+      "kind": "key",
+      "note": 6,
+      "name": "B3",
+      "row": "lower",
+      "slot": 3.0,
+      "shape": "rect",
+      "x": 220.9,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 242.9,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 8
+      },
+      "legend": null,
+      "led": {
+        "id": "led-20",
+        "mode": "window",
+        "cx": 242.9,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-20"
+    },
+    {
+      "control": 21,
+      "kind": "key",
+      "note": 7,
+      "name": "C4",
+      "row": "lower",
+      "slot": 4.0,
+      "shape": "rect",
+      "x": 278.2,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 300.2,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 9
+      },
+      "legend": null,
+      "led": {
+        "id": "led-21",
+        "mode": "window",
+        "cx": 300.2,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-21"
+    },
+    {
+      "control": 22,
+      "kind": "key",
+      "note": 8,
+      "name": "C#4",
+      "row": "upper",
+      "slot": 4.5,
+      "shape": "rect",
+      "x": 306.85,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 328.85,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA8",
+        "col": 10
+      },
+      "legend": "OP4",
+      "led": {
+        "id": "led-22",
+        "mode": "window",
+        "cx": 328.85,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-22"
+    },
+    {
+      "control": 23,
+      "kind": "key",
+      "note": 9,
+      "name": "D4",
+      "row": "lower",
+      "slot": 5.0,
+      "shape": "rect",
+      "x": 335.5,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 357.5,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 0
+      },
+      "legend": null,
+      "led": {
+        "id": "led-23",
+        "mode": "window",
+        "cx": 357.5,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-23"
+    },
+    {
+      "control": 24,
+      "kind": "key",
+      "note": 10,
+      "name": "D#4",
+      "row": "upper",
+      "slot": 5.5,
+      "shape": "rect",
+      "x": 364.15,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 386.15,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 1
+      },
+      "legend": "OP5",
+      "led": {
+        "id": "led-24",
+        "mode": "window",
+        "cx": 386.15,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-24"
+    },
+    {
+      "control": 25,
+      "kind": "key",
+      "note": 11,
+      "name": "E4",
+      "row": "lower",
+      "slot": 6.0,
+      "shape": "rect",
+      "x": 392.8,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 414.8,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 2
+      },
+      "legend": null,
+      "led": {
+        "id": "led-25",
+        "mode": "window",
+        "cx": 414.8,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-25"
+    },
+    {
+      "control": 26,
+      "kind": "key",
+      "note": 12,
+      "name": "F4",
+      "row": "lower",
+      "slot": 7.0,
+      "shape": "rect",
+      "x": 450.1,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 472.1,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 3
+      },
+      "legend": null,
+      "led": {
+        "id": "led-26",
+        "mode": "window",
+        "cx": 472.1,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-26"
+    },
+    {
+      "control": 27,
+      "kind": "key",
+      "note": 13,
+      "name": "F#4",
+      "row": "upper",
+      "slot": 7.5,
+      "shape": "rect",
+      "x": 478.75,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 500.75,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 4
+      },
+      "legend": "OP6",
+      "led": {
+        "id": "led-27",
+        "mode": "window",
+        "cx": 500.75,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-27"
+    },
+    {
+      "control": 28,
+      "kind": "key",
+      "note": 14,
+      "name": "G4",
+      "row": "lower",
+      "slot": 8.0,
+      "shape": "rect",
+      "x": 507.4,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 529.4,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 5
+      },
+      "legend": null,
+      "led": {
+        "id": "led-28",
+        "mode": "window",
+        "cx": 529.4,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-28"
+    },
+    {
+      "control": 29,
+      "kind": "key",
+      "note": 15,
+      "name": "G#4",
+      "row": "upper",
+      "slot": 8.5,
+      "shape": "rect",
+      "x": 536.05,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 558.05,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 6
+      },
+      "legend": "PIT",
+      "led": {
+        "id": "led-29",
+        "mode": "window",
+        "cx": 558.05,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-29"
+    },
+    {
+      "control": 30,
+      "kind": "key",
+      "note": 16,
+      "name": "A4",
+      "row": "lower",
+      "slot": 9.0,
+      "shape": "rect",
+      "x": 564.7,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 586.7,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 7
+      },
+      "legend": null,
+      "led": {
+        "id": "led-30",
+        "mode": "window",
+        "cx": 586.7,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-30"
+    },
+    {
+      "control": 31,
+      "kind": "key",
+      "note": 17,
+      "name": "A#4",
+      "row": "upper",
+      "slot": 9.5,
+      "shape": "rect",
+      "x": 593.35,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 615.35,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 8
+      },
+      "legend": "GLO",
+      "led": {
+        "id": "led-31",
+        "mode": "window",
+        "cx": 615.35,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-31"
+    },
+    {
+      "control": 32,
+      "kind": "key",
+      "note": 18,
+      "name": "B4",
+      "row": "lower",
+      "slot": 10.0,
+      "shape": "rect",
+      "x": 622.0,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 644.0,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 9
+      },
+      "legend": null,
+      "led": {
+        "id": "led-32",
+        "mode": "window",
+        "cx": 644.0,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-32"
+    },
+    {
+      "control": 33,
+      "kind": "key",
+      "note": 19,
+      "name": "C5",
+      "row": "lower",
+      "slot": 11.0,
+      "shape": "rect",
+      "x": 679.3,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 701.3,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA7",
+        "col": 10
+      },
+      "legend": null,
+      "led": {
+        "id": "led-33",
+        "mode": "window",
+        "cx": 701.3,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-33"
+    },
+    {
+      "control": 34,
+      "kind": "key",
+      "note": 20,
+      "name": "C#5",
+      "row": "upper",
+      "slot": 11.5,
+      "shape": "rect",
+      "x": 707.95,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 729.95,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 0
+      },
+      "legend": "MONO",
+      "led": {
+        "id": "led-34",
+        "mode": "window",
+        "cx": 729.95,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-34"
+    },
+    {
+      "control": 35,
+      "kind": "key",
+      "note": 21,
+      "name": "D5",
+      "row": "lower",
+      "slot": 12.0,
+      "shape": "rect",
+      "x": 736.6,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 758.6,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 1
+      },
+      "legend": null,
+      "led": {
+        "id": "led-35",
+        "mode": "window",
+        "cx": 758.6,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-35"
+    },
+    {
+      "control": 36,
+      "kind": "key",
+      "note": 22,
+      "name": "D#5",
+      "row": "upper",
+      "slot": 12.5,
+      "shape": "rect",
+      "x": 765.25,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 787.25,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 2
+      },
+      "legend": "POLY",
+      "led": {
+        "id": "led-36",
+        "mode": "window",
+        "cx": 787.25,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-36"
+    },
+    {
+      "control": 37,
+      "kind": "key",
+      "note": 23,
+      "name": "E5",
+      "row": "lower",
+      "slot": 13.0,
+      "shape": "rect",
+      "x": 793.9,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 815.9,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 3
+      },
+      "legend": null,
+      "led": {
+        "id": "led-37",
+        "mode": "window",
+        "cx": 815.9,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-37"
+    },
+    {
+      "control": 38,
+      "kind": "key",
+      "note": 24,
+      "name": "F5",
+      "row": "lower",
+      "slot": 14.0,
+      "shape": "rect",
+      "x": 851.2,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 873.2,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 4
+      },
+      "legend": null,
+      "led": {
+        "id": "led-38",
+        "mode": "window",
+        "cx": 873.2,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-38"
+    },
+    {
+      "control": 39,
+      "kind": "key",
+      "note": 25,
+      "name": "F#5",
+      "row": "upper",
+      "slot": 14.5,
+      "shape": "rect",
+      "x": 879.85,
+      "y": 379.0,
+      "w": 44.0,
+      "h": 88.0,
+      "rx": 21.0,
+      "cx": 901.85,
+      "cy": 423.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 6
+      },
+      "legend": null,
+      "led": {
+        "id": "led-39",
+        "mode": "window",
+        "cx": 901.85,
+        "cy": 417.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-39"
+    },
+    {
+      "control": 40,
+      "kind": "key",
+      "note": 26,
+      "name": "G5",
+      "row": "lower",
+      "slot": 15.0,
+      "shape": "rect",
+      "x": 908.5,
+      "y": 480.0,
+      "w": 44.0,
+      "h": 84.0,
+      "rx": 21.0,
+      "cx": 930.5,
+      "cy": 522.0,
+      "hit_pad": 2.0,
+      "matrix": {
+        "row": "PA6",
+        "col": 5
+      },
+      "legend": null,
+      "led": {
+        "id": "led-40",
+        "mode": "window",
+        "cx": 930.5,
+        "cy": 516.0,
+        "w": 6.5,
+        "h": 34.0,
+        "rx": 3.25,
+        "color": "warm_white"
+      },
+      "svg_id": "key-40"
+    }
+  ],
+  "control_count": 41,
+  "wells": {
+    "oct": {
+      "x": 61,
+      "y": 278,
+      "w": 146,
+      "h": 46,
+      "rx": 9
+    },
+    "buttons": {
+      "x": 530,
+      "y": 187,
+      "w": 404,
+      "h": 138,
+      "rx": 14
+    },
+    "keyboard": {
+      "x": 37,
+      "y": 363,
+      "w": 929,
+      "h": 217,
+      "rx": 24
+    }
+  },
+  "aux": {
+    "ports_edge": "top edge of the unit (y < body.y + 14); drawn as protruding nubs",
+    "power_switch": {
+      "x": 186,
+      "y": 9,
+      "w": 56,
+      "h": 17,
+      "slider_w": 24,
+      "travel": 24,
+      "cx": 214,
+      "states": [
+        "off",
+        "on"
+      ],
+      "shape": "rect",
+      "slider_y": 7.5,
+      "slider_h": 17,
+      "off_slider_x": 190,
+      "on_slider_x": 214,
+      "hit": {
+        "x": 182,
+        "y": 4,
+        "w": 64,
+        "h": 40
+      },
+      "drag": "horizontal; off=left, on=right; feeds emulator power state"
+    },
+    "power_led": {
+      "cx": 170,
+      "cy": 34,
+      "r": 4.2,
+      "states": [
+        "off",
+        "on",
+        "low_battery_optional"
+      ],
+      "on_color": "#57f08c",
+      "off_color": "#36423c"
+    },
+    "usb_c": {
+      "cx": 304,
+      "cy": 17,
+      "w": 40,
+      "h": 12,
+      "shape": "capsule",
+      "purpose": "USB device / power / recovery"
+    },
+    "midi_trs": {
+      "cx": 456,
+      "cy": 19,
+      "r": 8.5,
+      "shape": "circle",
+      "purpose": "3.5 mm TRS MIDI in (UART1)"
+    },
+    "phones": {
+      "cx": 532,
+      "cy": 19,
+      "r": 8.5,
+      "shape": "circle",
+      "purpose": "3.5 mm stereo headphone/line out; jack switch PB5"
+    }
+  },
+  "states": {
+    "press": {
+      "key_travel": 1.6,
+      "button_travel": 1.4,
+      "note": "translate down by travel px; switch to pressed gradient (darken ~18%); shadow narrows"
+    },
+    "hover": {
+      "stroke_color": "#59b8ff",
+      "stroke_width": 1.6,
+      "opacity": 0.75,
+      "note": "draw on top of hovered control's hit shape; only while pointer is over it"
+    },
+    "led": {
+      "duty_input": "emulated column duty 0..1 per control (from LED line multiplexing)",
+      "key_core_mix": "mix(led_off, led_on, 0.25 + 0.75*duty)",
+      "glow_opacity": "0.55 + 0.45*duty",
+      "glow_filter": "ledGlow (stdDeviation 3.4)",
+      "unlit_key_led_fill": "#465062",
+      "button_legend_alpha": "duty>0: 0.35 + 0.65*duty; duty==0: printed (dim) legend",
+      "colors": {
+        "warm_white": "#fff6e6",
+        "button_white": "#fff2dc",
+        "button_green": "#5cffa8",
+        "button_red": "#ff5f6f"
+      }
+    },
+    "encoder": {
+      "pointer_rotation": "deg clockwise from 12 o'clock; relative steps accumulate in UI only",
+      "drag_units_per_step_vertical": 14,
+      "drag_deg_per_step_circular": 22,
+      "note": "one detent = one quadrature step emitted to the matrix; UI does not track absolute position"
+    },
+    "master": {
+      "drag": "absolute pointer angle (atan2(dx, -dy), clockwise from 12 o'clock) clamped to [-135, 135] deg, mapped linearly to ADC 0..1023",
+      "dead_zone_below_center": "ignore drags inside r < 12 units; a click inside hit_r jumps to the clicked angle"
+    },
+    "power": {
+      "off": {
+        "power_led": "off",
+        "switch": "left",
+        "screen": "black",
+        "leds": "off",
+        "backlight": "off"
+      },
+      "on": {
+        "power_led": "on",
+        "switch": "right",
+        "screen": "emulated LCD",
+        "leds": "from emulated duty",
+        "backlight": "PA2 low -> lit"
+      },
+      "backlight_off_leds_on": "optional variant: screen dark, LEDs still driven"
+    },
+    "screen_backlight": {
+      "lit": 1.0,
+      "dim": "optional 0.35..1.0 multiplier over LCD output",
+      "off": "draw lcd_off over the LCD rect; glass gloss stays"
+    }
+  },
+  "input": {
+    "control_index": "controls[control] = 0..40 (0..13 buttons, 14..40 note keys F3..G5)",
+    "hit_test_scale": "multiply all design coordinates by the window scale s (px per unit); hit pad adds in units before scaling",
+    "encoder_indices": "0..6; index -> label mapping for KNOB1..4 confirmed by wiki teardown; SELECT/PRESETS/ALGORITHM -> 0/1/6 is provisional",
+    "keyboard": "UI-level default keymap feeds matrix(column,row) via controls[control].matrix; firmware decides meaning"
+  },
+  "assets": {
+    "svg_idle": "panel.svg",
+    "svg_active": "panel_active.svg",
+    "png_idle": "panel.png",
+    "png_active": "panel_active.png",
+    "png_size_px": [
+      2000,
+      1240
+    ],
+    "png_px_per_unit": 2,
+    "palette": "palette.json",
+    "generator": "make_assets.py",
+    "layer_order_svg": [
+      "layer-ports",
+      "layer-body",
+      "layer-encoders",
+      "layer-oct",
+      "layer-buttons",
+      "layer-keyboard",
+      "layer-screen"
+    ],
+    "ids": {
+      "screen_glass": "layer-screen",
+      "lcd_region": "lcd-region",
+      "lcd_placeholder": "lcd-placeholder",
+      "sample_art": "screen-sample",
+      "power_switch": "power-switch-knob",
+      "power_led": "power-led",
+      "control_prefixes": {
+        "button": "btn-",
+        "key": "key-",
+        "encoder": "enc-",
+        "led_key": "led-",
+        "led_button": "led-btn-"
+      },
+      "master": "master",
+      "ticks_master": "ticks-master"
+    }
+  },
+  "reference_uncertainty": [
+    "Button ids 2..13 to printed labels: wiki says the button numbering order is each firmware's own table; row-major (FX=2 ... REC=13) is our provisional convention. Matrix (row,col) per id is exact from hardware.md.",
+    "Encoder index -> panel label for E0, E1, E6 (SELECT/PRESETS/ALGORITHM) is unconfirmed; E2..E5 = KNOB1..4 is from the teardown.",
+    "Top-edge port positions (power switch, USB-C, MIDI, phones) are estimated from the teardown board photos; front photos do not show the edge.",
+    "Speaker is internal in the rear shell (approx 28 mm, left-hand side from the back); there is no front speaker grille.",
+    "Exact panel dimensions in mm are not published; all proportions come from the 2000x1125 front photo (body ~1748x1030 px, aspect 1.70).",
+    "Key travel depth is not published; 1.6/1.4 units is a visual suggestion.",
+    "Moulded upper-key legends OP1..OP6, PIT, GLO, MONO, POLY are generic function words visible on the unit; no logo appears on the panel face."
+  ]
+}
