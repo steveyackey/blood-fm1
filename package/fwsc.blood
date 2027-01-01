@@ -1,0 +1,554 @@
+namespace package
+
+// .fwsc container, flash image, app-area directory, and resource/extra-region parsing.
+// Mirrors fm1-emu crates/fm1-soc/src/fwsc.rs @ 80943d6 (MIT).
+
+struct Entry {
+    kind: u16,
+    crc16: u16,
+    offset: u64,
+    length: u64,
+    extra: u64,
+    address: u64,
+    name: str,
+}
+
+struct Directory {
+    stream: Vec<u8>,
+    entries: Vec<Entry>,
+}
+
+fn push_codepoint_byte(mut out: std.bytes.Bytes, v: u8) {
+    if v < 0x80u8 {
+        out.push_byte(v)
+    } else {
+        let hi: u8 = 0xC0u8 | (v >> 6)
+        let lo: u8 = 0x80u8 | (v & 0x3Fu8)
+        out.push_byte(hi)
+        out.push_byte(lo)
+    }
+}
+
+fn cstring(data: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    let n = data.len()
+    while i < n && data[i] != 0u8 {
+        push_codepoint_byte(mut out, data[i])
+        i = i + 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn head_from(data: [u8]) -> Head {
+    let name = cstring(data[16u64..32u64])
+    Head {
+        name: name,
+        offset: std.bytes.load_u32_le(data, 4u64).to_u64(),
+        size: std.bytes.load_u32_le(data, 8u64).to_u64(),
+        flags: data[12u64],
+        last: std.bytes.load_u16_le(data, 14u64) != 0u16,
+    }
+}
+
+fn parse_directory(file: [u8], blocks: u64) -> Directory fails { Error } {
+    if blocks < 20u64 || file.len() < blocks * 0x30u64 {
+        let need = blocks * 0x30u64
+        fail .TooShort { len: file.len(), blocks: blocks, need: need }
+    }
+    let hdr = Vec.new<u8>()
+    let i = 0u64
+    while i < blocks {
+        let from = i * 0x30u64
+        hdr.push_bytes(file[from..from + 0x2Fu64])
+        i = i + 1u64
+    }
+    unmask_range(mut hdr, 0u64, 0x40u64, HEADER_MASK_KEY)
+    let stored = std.bytes.load_u16_le(hdr.view_of(), 0u64)
+    let computed = crc16(hdr.view_of()[2u64..0x40u64])
+    if stored != computed {
+        fail .HeaderCrc { stored: stored, computed: computed }
+    }
+    let count = std.bytes.load_u16_le(hdr.view_of(), 8u64).to_u64()
+    let entries = Vec.new<Entry>()
+    let k = 0u64
+    while k < count {
+        let at = 0x40u64 + k * 0x50u64
+        if at + 0x50u64 > hdr.len() {
+            break
+        }
+        let e = hdr.slice(at, at + 0x50u64)
+        unmask_in_place(mut e, HEADER_MASK_KEY)
+        let eb = e.view_of()
+        entries.push(Entry {
+            kind: std.bytes.load_u16_le(eb, 0u64),
+            crc16: std.bytes.load_u16_le(eb, 4u64),
+            offset: std.bytes.load_u32_le(eb, 8u64).to_u64(),
+            length: std.bytes.load_u32_le(eb, 12u64).to_u64(),
+            extra: std.bytes.load_u32_le(eb, 16u64).to_u64(),
+            address: std.bytes.load_u32_le(eb, 0x14u64).to_u64(),
+            name: cstring(eb[0x40u64..0x50u64]),
+        })
+        k = k + 1u64
+    }
+    let stream = hdr
+    stream.push_bytes(file[blocks * 0x30u64 .. file.len()])
+    Directory { stream: stream, entries: entries }
+}
+
+fn entry_in_stream(stream_len: u64, e: Entry) -> bool {
+    e.offset <= stream_len && e.length <= stream_len - e.offset
+}
+
+fn raw_flash(stream: [u8], entries: [Entry]) -> Vec<u8> fails { Error } {
+    let found = false
+    let chosen = Entry {
+        kind: 0u16,
+        crc16: 0u16,
+        offset: 0u64,
+        length: 0u64,
+        extra: 0u64,
+        address: 0u64,
+        name: "",
+    }
+    let i = 0u64
+    while i < entries.len() {
+        if !found && entries[i].kind == 0u16 {
+            found = true
+            let e = entries[i]
+            chosen = Entry {
+                kind: e.kind,
+                crc16: e.crc16,
+                offset: e.offset,
+                length: e.length,
+                extra: e.extra,
+                address: e.address,
+                name: e.name.clone(),
+            }
+        }
+        i = i + 1u64
+    }
+    if !found {
+        fail .NoFlashImage
+    }
+    if !entry_in_stream(stream.len(), chosen) {
+        fail .Truncated {
+            offset: chosen.offset,
+            length: chosen.length,
+            stream_len: stream.len(),
+        }
+    }
+    stream[chosen.offset .. chosen.offset + chosen.length].to_vec()
+}
+
+fn resource_from(stream: [u8], entries: [Entry]) -> Option<Resource> fails { ResourceError } {
+    let found = false
+    let chosen = Entry {
+        kind: 0u16,
+        crc16: 0u16,
+        offset: 0u64,
+        length: 0u64,
+        extra: 0u64,
+        address: 0u64,
+        name: "",
+    }
+    let i = entries.len()
+    while i > 0u64 {
+        if entries[i - 1u64].kind == RESOURCE_TYPE {
+            let e = entries[i - 1u64]
+            chosen = Entry {
+                kind: e.kind,
+                crc16: e.crc16,
+                offset: e.offset,
+                length: e.length,
+                extra: e.extra,
+                address: e.address,
+                name: e.name.clone(),
+            }
+            found = true
+            break
+        }
+        i = i - 1u64
+    }
+    if !found {
+        return .None
+    }
+    if !entry_in_stream(stream.len(), chosen) {
+        fail .Truncated {
+            offset: chosen.offset,
+            length: chosen.length,
+            stream_len: stream.len(),
+        }
+    }
+    let data = stream[chosen.offset .. chosen.offset + chosen.length].to_vec()
+    let db = data.view_of()
+    let n = data.len()
+    if n < 32u64 {
+        fail .TooShort { length: n }
+    }
+    if n % 0x1000u64 != 0u64 {
+        fail .NotSectorAligned { length: n }
+    }
+    let stored = std.bytes.load_u32_le(db, 28u64)
+    let computed = crc32(db[0u64..28u64])
+    if stored != computed {
+        fail .RecordCrc { stored: stored, computed: computed }
+    }
+    let magic = std.bytes.load_u32_le(db, 0u64)
+    let base = if magic == MAGIC_MELODEE {
+        RESOURCE_MELODEE
+    } else if magic == MAGIC_BASE {
+        chosen.address
+    } else {
+        fail .UnknownMagic { magic: magic }
+    }
+    if base % 0x1000u64 != 0u64 {
+        fail .UnalignedBase { base: base }
+    }
+    if base < RESOURCE_LO || base >= RESOURCE_HI {
+        fail .BaseOutOfRange { base: base }
+    }
+    if n > RESOURCE_HI - base {
+        fail .RegionTooLarge { base: base, length: n }
+    }
+    let payload_len = std.bytes.load_u32_le(db, 4u64).to_u64()
+    if payload_len > n - 32u64 {
+        fail .PayloadTooLong { length: payload_len, available: n - 32u64 }
+    }
+    let payload_crc = std.bytes.load_u32_le(db, 8u64)
+    let payload_ok = crc32(db[32u64 .. 32u64 + payload_len]) == payload_crc
+    if !payload_ok {
+        let record = data.slice_mut(0u64, 32u64)
+        let j = 0u64
+        while j < 32u64 {
+            record[j] = 0xFFu8
+            j = j + 1u64
+        }
+    }
+    .Some(Resource {
+        base: base,
+        bytes: data,
+        magic: magic,
+        payload_length: payload_len,
+        payload_crc32: payload_crc,
+        payload_crc_ok: payload_ok,
+        record_erased: !payload_ok,
+    })
+}
+
+fn parse_extra_regions(stream: [u8], entries: [Entry], app_end: u64) -> Vec<ExtraRegion> {
+    let regions = Vec.new<ExtraRegion>()
+    let app_hi = if app_end > APP_SECTOR_END { app_end } else { APP_SECTOR_END }
+    let data_lo = if app_hi > RESOURCE_LO { app_hi } else { RESOURCE_LO }
+    let seen = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.kind == EXTRA_REGION_TYPE && seen < EXTRA_REGION_MAX {
+            seen = seen + 1u64
+            let off = e.offset
+            let size = e.length
+            let base = e.address
+            let aligned = size != 0u64 && (size % 0x1000u64) == 0u64 && (base % 0x1000u64) == 0u64
+            let window1 = base >= app_hi && base < data_lo && size <= data_lo - base
+            let window2 = base >= EXTRA_REGION_X1_LO && base < EXTRA_REGION_X1_HI && size <= EXTRA_REGION_X1_HI - base
+            let in_stream = off != 0u64 && off <= stream.len() && size <= stream.len() - off
+            if aligned && (window1 || window2) && in_stream {
+                let bytes = stream[off .. off + size].to_vec()
+                let crc_matches = crc16(bytes.view_of()) == e.crc16
+                regions.push(ExtraRegion {
+                    base: base,
+                    bytes: bytes,
+                    entry_crc16: e.crc16,
+                    crc_matches: crc_matches,
+                })
+            }
+        }
+        i = i + 1u64
+    }
+    regions
+}
+
+fn count_type102(entries: [Entry]) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < entries.len() {
+        if entries[i].kind == EXTRA_REGION_TYPE {
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    n
+}
+
+fn parse_blocks(file: [u8], blocks: u64, identity: str) -> Package fails { Error } {
+    let directory = parse_directory(file, blocks)?
+    let stream = directory.stream
+    let entries = directory.entries
+    let raw = raw_flash(stream.view_of(), entries.view_of())?
+    let flash = raw.clone()
+
+    let checked_key: u16 = 0u16
+    let has_checked = false
+    let unchecked_key: u16 = 0u16
+    let has_unchecked = false
+    let area: u64 = 0u64
+    let has_area = false
+
+    let o = 32u64
+    while o + 32u64 <= flash.len() {
+        unmask_range(mut flash, o, 32u64, HEADER_MASK_KEY)
+        let h = head_from(flash.view_of()[o .. o + 32u64])
+        if h.name == "isd_config.ini" {
+            let off = h.offset
+            if off <= flash.len() && flash.len() - off >= 34u64 {
+                let blob = flash.slice(off, off + 34u64)
+                let bb = blob.view_of()
+                let k = chip_key(bb)
+                if crc16(bb[0u64..32u64]) == std.bytes.load_u16_le(bb, 32u64) {
+                    checked_key = k
+                    has_checked = true
+                } else {
+                    unchecked_key = k
+                    has_unchecked = true
+                }
+            }
+        }
+        if h.name == "app_dir_head" && h.flags == 0x81u8 && !has_area {
+            area = h.offset
+            has_area = true
+        }
+        if h.last {
+            break
+        }
+        o = o + 32u64
+    }
+
+    if !has_area || (!has_checked && !has_unchecked) {
+        fail .NoChipKeyOrArea
+    }
+    let key = if has_checked { checked_key } else { unchecked_key }
+
+    let first = 32u64 + (32u64 - (area % 32u64)) % 32u64
+    if area > flash.len() || first > flash.len() - area {
+        fail .AppHeadPastFlash { area: area, first: first, flash_len: flash.len() }
+    }
+    scramble_range(mut flash.view_of_mut(), area, first, area, key)
+    let area_head = head_from(flash.slice(area, area + 32u64).view_of())
+    let size = area_head.size
+    if size > flash.len() - area {
+        fail .AppAreaPastFlash { area: area, size: size, flash_len: flash.len() }
+    }
+    if size > first {
+        scramble_range(mut flash.view_of_mut(), area + first, size - first, area, key)
+    }
+
+    let dir = Vec.new<Head>()
+    let p = area + 32u64
+    let limit = area + size
+    while p + 32u64 <= limit {
+        let h = head_from(flash.slice(p, p + 32u64).view_of())
+        let is_last = h.last
+        dir.push(h)
+        if is_last {
+            break
+        }
+        p = p + 32u64
+    }
+    let has_app = false
+    for h in dir {
+        if h.name == "app.bin" {
+            has_app = true
+        }
+    }
+    if !has_app {
+        fail .NoAppBin
+    }
+
+    let area_end = area + size
+    let end = area_end
+    let prct_seen = false
+    for h in dir {
+        if !prct_seen && h.name == "PRCT" && h.offset == 0u64 {
+            prct_seen = true
+            if h.size > area_end && h.size <= flash.len() {
+                end = h.size
+            }
+        }
+    }
+    if end > area_end {
+        let delta = if area_end > area + first { area_end - (area + first) } else { 0u64 }
+        let blk = area + first + (delta - (delta % 32u64))
+        let t = raw.slice(0u64, end)
+        if end > blk {
+            scramble_range(mut t.view_of_mut(), blk, end - blk, area, key)
+        }
+        let n = end - area_end
+        if n > 0u64 {
+            let dst = flash.slice_mut(area_end, end)
+            let src = t.view_of()[area_end..end]
+            let j = 0u64
+            while j < n {
+                dst[j] = src[j]
+                j = j + 1u64
+            }
+        }
+    }
+
+    let resource: Option<Resource> = .None
+    let issue: Option<ResourceError> = .None
+    match try resource_from(stream.view_of(), entries.view_of()) {
+        .Ok(r) => {
+            resource = r
+        }
+        .Err(e) => {
+            issue = .Some(e)
+        }
+    }
+    let extra_regions = parse_extra_regions(stream.view_of(), entries.view_of(), end)
+    let type102_entries = count_type102(entries.view_of())
+    let xip = flash.slice(area, flash.len())
+
+    Package {
+        identity: identity.clone(),
+        blocks: blocks,
+        raw: raw,
+        xip: xip,
+        area: area,
+        size: size,
+        end: end,
+        dir: dir,
+        key: key,
+        key_checked: has_checked,
+        resource: resource,
+        resource_issue: issue,
+        extra_regions: extra_regions,
+        type102_entries: type102_entries,
+    }
+}
+
+/// Parse a .fwsc package, with the 20-block retry when a container marker was a data byte.
+pub fn parse_package(file: [u8]) -> Package fails { Error } {
+    let c = container(file)
+    match try parse_blocks(file, c.blocks, c.identity) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if c.blocks != 20u64 {
+                parse_blocks(file, 20u64, c.identity)?
+            } else {
+                fail e
+            }
+        }
+    }
+}
+
+/// Parse the package's type-101 resource, distinguishing why a present-but-invalid one is ignored.
+pub fn parse_resource(file: [u8]) -> Option<Resource> fails { Error } {
+    let pkg = parse_package(file)?
+    if pkg.resource_issue is .Some(reason) {
+        fail .InvalidResource { reason: reason }
+    }
+    pkg.resource
+}
+
+fn copy_into_flash(mut flash: Vec<u8>, at: u64, bytes: [u8]) -> bool {
+    if at > flash.len() || bytes.len() > flash.len() - at {
+        return false
+    }
+    let dst = flash.slice_mut(at, at + bytes.len())
+    let i = 0u64
+    while i < bytes.len() {
+        dst[i] = bytes[i]
+        i = i + 1u64
+    }
+    true
+}
+
+/// Build the 1 MiB erased-flash image: 0xFF-filled, raw image copied at 0, resource laid.
+/// Fails when the raw image is larger than the 1 MiB chip (fm1-emu keeps longer images;
+/// the FM-1 chip cannot).
+pub fn build_flash(pkg: Package) -> Vec<u8> fails { Error } {
+    build_flash_with(pkg, FlashOptions.new())?
+}
+
+/// Build the flash image with explicit options. Type-102 extra regions are omitted by
+/// default to match fm1-emu; set lay_type_102 to write structurally valid ones after
+/// the type-101 resource using the loader's fresh-install rule (a bad entry CRC leaves
+/// the first sector blank).
+pub fn build_flash_with(pkg: Package, options: FlashOptions) -> Vec<u8> fails { Error } {
+    let raw_len = pkg.raw.len()
+    if raw_len > FLASH_SIZE {
+        fail .FlashTooLarge { size: raw_len, max: FLASH_SIZE }
+    }
+    let flash = Vec.filled(FLASH_SIZE, 0xFFu8)
+    {
+        let dst = flash.slice_mut(0u64, raw_len)
+        let src = pkg.raw.view_of()
+        let i = 0u64
+        while i < raw_len {
+            dst[i] = src[i]
+            i = i + 1u64
+        }
+    }
+    match pkg.resource {
+        .Some(res) => {
+            let at = res.base
+            let n = res.bytes.len()
+            if at <= flash.len() && n <= flash.len() - at {
+                let dst = flash.slice_mut(at, at + n)
+                let src = res.bytes.view_of()
+                let i = 0u64
+                while i < n {
+                    dst[i] = src[i]
+                    i = i + 1u64
+                }
+            }
+        }
+        .None => {}
+    }
+    if options.lay_type_102 {
+        for r in pkg.extra_regions {
+            let at = r.base
+            let n = r.bytes.len()
+            if at <= flash.len() && n <= flash.len() - at {
+                let first_len = if n < 0x1000u64 { n } else { 0x1000u64 }
+                let first = flash.slice_mut(at, at + first_len)
+                let z = 0u64
+                while z < first_len {
+                    first[z] = 0xFFu8
+                    z = z + 1u64
+                }
+                if r.crc_matches {
+                    let dst = flash.slice_mut(at, at + n)
+                    let src = r.bytes.view_of()
+                    let i = 0u64
+                    while i < n {
+                        dst[i] = src[i]
+                        i = i + 1u64
+                    }
+                } else if n > 0x1000u64 {
+                    let dst = flash.slice_mut(at + 0x1000u64, at + n)
+                    let src = r.bytes.view_of()[0x1000u64..n]
+                    let i = 0u64
+                    while i < n - 0x1000u64 {
+                        dst[i] = src[i]
+                        i = i + 1u64
+                    }
+                }
+            }
+        }
+    }
+    flash
+}
+
+/// Convenience: the entry point recorded for the app (XIP_BASE + app.bin's offset).
+/// Matches fm1-emu's wrapping add; returns None when app.bin is absent.
+pub fn app_entry(pkg: Package) -> Option<u64> {
+    for h in pkg.dir {
+        if h.name == "app.bin" {
+            let off = h.offset
+            return .Some((XIP_BASE + off) & 0xFFFFFFFFu64)
+        }
+    }
+    .None
+}

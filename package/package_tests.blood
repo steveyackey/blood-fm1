@@ -1,0 +1,1046 @@
+namespace package
+
+// Hermetic .fwsc fixtures built in test code: no firmware bytes are committed.
+// The builder uses its own CRC/mask/scramble loops so parser tests do not just
+// mirror the library helpers.
+
+fn t_crc16(data: [u8]) -> u16 {
+    let c: u32 = 0
+    let i = 0u64
+    while i < data.len() {
+        c = c ^ (data[i].to_u32() << 8)
+        let b = 0u64
+        while b < 8u64 {
+            if (c & 0x8000u32) != 0u32 {
+                c = ((c << 1) ^ 0x1021u32) & 0xFFFFu32
+            } else {
+                c = (c << 1) & 0xFFFFu32
+            }
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    c.to_u16()
+}
+
+fn t_crc32(data: [u8]) -> u32 {
+    let c: u32 = 0xFFFFFFFFu32
+    let i = 0u64
+    while i < data.len() {
+        c = c ^ data[i].to_u32()
+        let b = 0u64
+        while b < 8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1) ^ 0xEDB88320u32
+            } else {
+                c = c >> 1
+            }
+            b = b + 1u64
+        }
+        i = i + 1u64
+    }
+    c ^ 0xFFFFFFFFu32
+}
+
+fn t_mask(mut data: Vec<u8>, key: u16) {
+    let k = key.to_u32()
+    let i = 0u64
+    while i < data.len() {
+        let x: u8 = (k & 0xFFu32).to_u8()
+        let old = data[i]
+        std.bytes.set_byte(mut data, i, old ^ x)
+        let high = (k & 0x8000u32) != 0u32
+        k = (k << 1) & 0xFFFFu32
+        if high {
+            k = k ^ 0x1021u32
+        }
+        i = i + 1u64
+    }
+}
+
+fn t_mask_bytes(data: [u8], key: u16) -> Vec<u8> {
+    let out = data.to_vec()
+    t_mask(mut out, key)
+    out
+}
+
+fn t_scramble(mut data: Vec<u8>, from: u64, len: u64, base: u64, key: u16) {
+    let end = from + len
+    let pos = from
+    while pos < end {
+        let remain = end - pos
+        let n = if remain < 32u64 { remain } else { 32u64 }
+        let off = (pos - base) >> 2
+        let k = (key.to_u64() ^ (off & 0xFFFFu64)).to_u16()
+        let j = 0u64
+        let kk = k.to_u32()
+        while j < n {
+            let x: u8 = (kk & 0xFFu32).to_u8()
+            let at = pos + j
+            let old = data[at]
+            std.bytes.set_byte(mut data, at, old ^ x)
+            let high = (kk & 0x8000u32) != 0u32
+            kk = (kk << 1) & 0xFFFFu32
+            if high {
+                kk = kk ^ 0x1021u32
+            }
+            j = j + 1u64
+        }
+        pos = pos + 32u64
+    }
+}
+
+fn t_write_bytes(mut v: Vec<u8>, at: u64, data: [u8]) {
+    let i = 0u64
+    while i < data.len() {
+        std.bytes.set_byte(mut v, at + i, data[i])
+        i = i + 1u64
+    }
+}
+
+fn t_head(offset: u64, size: u64, flags: u8, last: bool, name: str) -> Vec<u8> {
+    let b = Vec.filled(32u64, 0u8)
+    b.put_u32_le(4u64, offset.to_u32())
+    b.put_u32_le(8u64, size.to_u32())
+    std.bytes.set_byte(mut b, 12u64, flags)
+    let last_word: u16 = if last { 1u16 } else { 0u16 }
+    b.put_u16_le(14u64, last_word)
+    let name_bytes = std.bytes.of_str(name)
+    t_write_bytes(mut b, 16u64, name_bytes.view_of())
+    b
+}
+
+fn t_put_head(mut raw: Vec<u8>, at: u64, plain: Vec<u8>, masked: bool) {
+    let h = if masked { t_mask_bytes(plain.view_of(), HEADER_MASK_KEY) } else { plain }
+    t_write_bytes(mut raw, at, h.view_of())
+}
+
+fn t_blob_for_key(key: u16) -> Vec<u8> {
+    // First 16 bytes 0x10 sum to 0x100 -> masked to 0x55; choose XOR 0 for set bits
+    // and 0xFF for clear bits, which gives exactly `key`.
+    let blob = Vec.filled(34u64, 0u8)
+    let i = 0u64
+    while i < 16u64 {
+        std.bytes.set_byte(mut blob, i, 0x10u8)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 16u64 {
+        let old = blob[15u64 - i]
+        let set = ((key.to_u64() >> i) & 1u64) != 0u64
+        let x: u8 = if set { old } else { old ^ 0xFFu8 }
+        std.bytes.set_byte(mut blob, 16u64 + i, x)
+        i = i + 1u64
+    }
+    let crc = t_crc16(blob.view_of()[0u64..32u64])
+    blob.put_u16_le(32u64, crc)
+    blob
+}
+
+struct FlashSpec {
+    image_len: u64 = 0x300,
+    area: u64 = 0x100,
+    area_size: u64 = 0x100,
+    end: u64 = 0x280,
+    app_off: u64 = 0x80,
+    app_size: u64 = 0x80,
+    key: u16 = 0x980F,
+    config_key: u16 = 0x980F,
+    config_at: u64 = 0x80,
+    config_present: bool = true,
+    config_bad_crc: bool = false,
+    extra_config: bool = false,
+    extra_config_at: u64 = 0xB0,
+    extra_config_key: u16 = 0x55AA,
+    extra_config_bad_crc: bool = false,
+    area_present: bool = true,
+    app_dir_flags: u8 = 0x81,
+    app_bin_flags: u8 = 0x82,
+    app_present: bool = true,
+    prct_present: bool = true,
+    app_fill: u8 = 0x5A,
+    extension_fill: u8 = 0x3C,
+}
+
+struct Built {
+    file: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+struct TestEntry {
+    kind: u16,
+    crc16: u16,
+    offset: u64,
+    length: u64,
+    extra: u64,
+    address: u64,
+    name: str,
+    data: Vec<u8>,
+}
+
+fn t_entry(kind: u16, name: str, data: [u8]) -> TestEntry {
+    TestEntry {
+        kind: kind,
+        crc16: 0u16,
+        offset: 0u64,
+        length: 0u64,
+        extra: 0u64,
+        address: 0u64,
+        name: name.clone(),
+        data: data.to_vec(),
+    }
+}
+
+fn t_wrap(identity: str, blocks: u64, entries: Vec<TestEntry>) -> Vec<u8> {
+    let count = entries.len()
+    let header_end = 0x40u64 + count * 0x50u64
+    let data_start = if header_end > 0x400u64 { header_end } else { 0x400u64 }
+    let offsets = Vec.new<u64>()
+    let lengths = Vec.new<u64>()
+    let extras = Vec.new<u64>()
+    let data_cursor = data_start
+    let i = 0u64
+    while i < count {
+        let blob_len = entries[i].data.len()
+        let length = if entries[i].length != 0u64 { entries[i].length } else { blob_len }
+        let extra = if entries[i].extra == 0u64 { length } else { entries[i].extra }
+        offsets.push(data_cursor)
+        lengths.push(length)
+        extras.push(extra)
+        data_cursor = data_cursor + blob_len
+        i = i + 1u64
+    }
+    let header = Vec.filled(0x40u64, 0u8)
+    header.put_u16_le(8u64, count.to_u16())
+    let hcrc = t_crc16(header.view_of()[2u64..0x40u64])
+    header.put_u16_le(0u64, hcrc)
+    t_mask(mut header, HEADER_MASK_KEY)
+
+    let stream = Vec.new<u8>()
+    stream.push_bytes(header.view_of())
+    i = 0u64
+    while i < count {
+        let ebytes = Vec.filled(0x50u64, 0u8)
+        ebytes.put_u16_le(0u64, entries[i].kind)
+        ebytes.put_u16_le(2u64, i.to_u16())
+        ebytes.put_u16_le(4u64, entries[i].crc16)
+        ebytes.put_u32_le(8u64, offsets[i].to_u32())
+        ebytes.put_u32_le(12u64, lengths[i].to_u32())
+        ebytes.put_u32_le(16u64, extras[i].to_u32())
+        ebytes.put_u32_le(20u64, entries[i].address.to_u32())
+        let name_bytes = std.bytes.of_str(entries[i].name)
+        t_write_bytes(mut ebytes, 0x40u64, name_bytes.view_of())
+        t_mask(mut ebytes, HEADER_MASK_KEY)
+        stream.push_bytes(ebytes.view_of())
+        i = i + 1u64
+    }
+    while stream.len() < data_start {
+        stream.push_byte(0u8)
+    }
+    i = 0u64
+    while i < count {
+        stream.push_bytes(entries[i].data.view_of())
+        i = i + 1u64
+    }
+    let need = blocks * 0x2Fu64
+    while stream.len() < need {
+        stream.push_byte(0u8)
+    }
+    let ident = std.bytes.of_str(identity)
+    let file = Vec.new<u8>()
+    i = 0u64
+    while i < blocks {
+        let from = i * 0x2Fu64
+        file.push_bytes(stream.view_of()[from..from + 0x2Fu64])
+        let marker: u8 = if i < ident.len() {
+            ((ident[i].to_u64() + i + 1u64) & 0xFFu64).to_u8()
+        } else {
+            0x7Du8
+        }
+        file.push_byte(marker)
+        i = i + 1u64
+    }
+    let tail_from = blocks * 0x2Fu64
+    file.push_bytes(stream.view_of()[tail_from..stream.len()])
+    file
+}
+
+fn t_first(area: u64) -> u64 {
+    32u64 + (32u64 - (area % 32u64)) % 32u64
+}
+
+fn t_make_flash(spec: FlashSpec) -> Vec<u8> {
+    let raw = Vec.filled(spec.image_len, 0xFFu8)
+    let eff_end = if spec.end == 0u64 { spec.area + spec.area_size } else { spec.end }
+
+    // Main flash directory heads (masked 0xFFFF).
+    let mut_o = 32u64
+    let main_total: u64 = (if spec.config_present { 1u64 } else { 0u64 })
+        + (if spec.extra_config { 1u64 } else { 0u64 })
+        + (if spec.area_present { 1u64 } else { 0u64 })
+    let mut_slot = 0u64
+    if spec.config_present {
+        let last = mut_slot + 1u64 == main_total
+        let h = t_head(spec.config_at, 0x22u64, 0x02u8, last, "isd_config.ini")
+        t_put_head(mut raw, mut_o, h, true)
+        mut_o = mut_o + 32u64
+        mut_slot = mut_slot + 1u64
+    }
+    if spec.extra_config {
+        let last = mut_slot + 1u64 == main_total
+        let h = t_head(spec.extra_config_at, 0x22u64, 0x02u8, last, "isd_config.ini")
+        t_put_head(mut raw, mut_o, h, true)
+        mut_o = mut_o + 32u64
+        mut_slot = mut_slot + 1u64
+    }
+    if spec.area_present {
+        let last = mut_slot + 1u64 == main_total
+        let h = t_head(spec.area, 0xFFFFFFFFu64, spec.app_dir_flags, last, "app_dir_head")
+        t_put_head(mut raw, mut_o, h, true)
+        mut_o = mut_o + 32u64
+        mut_slot = mut_slot + 1u64
+    }
+
+    // Config blobs (unmasked in flash).
+    if spec.config_present {
+        let blob = t_blob_for_key(spec.config_key)
+        if spec.config_bad_crc {
+            let c = blob[32u64] ^ 0xFFu8
+            std.bytes.set_byte(mut blob, 32u64, c)
+        }
+        t_write_bytes(mut raw, spec.config_at, blob.view_of())
+    }
+    if spec.extra_config {
+        let blob = t_blob_for_key(spec.extra_config_key)
+        if spec.extra_config_bad_crc {
+            let c = blob[32u64] ^ 0xFFu8
+            std.bytes.set_byte(mut blob, 32u64, c)
+        }
+        t_write_bytes(mut raw, spec.extra_config_at, blob.view_of())
+    }
+
+    // App area plaintext: area head, directory heads, app bytes, extension bytes.
+    if spec.area_present {
+        let ah = t_head(0x02000120u64, spec.area_size, 0x83u8, false, "app_area_head")
+        t_write_bytes(mut raw, spec.area, ah.view_of())
+
+        let dir_slots = (if spec.app_present { 1u64 } else { 0u64 })
+            + (if spec.prct_present { 1u64 } else { 0u64 }) + 1u64
+        let p = spec.area + 32u64
+        let slot = 0u64
+        if spec.app_present {
+            let last = slot + 1u64 == dir_slots
+            let h = t_head(spec.app_off, spec.app_size, spec.app_bin_flags, last, "app.bin")
+            t_write_bytes(mut raw, p, h.view_of())
+        }
+        if spec.prct_present {
+            let app_last = slot + 1u64 == dir_slots
+            let h = t_head(0u64, eff_end, 0x92u8, app_last, "PRCT")
+            let at = if spec.app_present { p + 32u64 } else { p }
+            t_write_bytes(mut raw, at, h.view_of())
+        }
+        let usr_at = p + (if spec.app_present { 32u64 } else { 0u64 })
+            + (if spec.prct_present { 32u64 } else { 0u64 })
+        let usr = t_head(0xEA000u64, 0x12000u64, 0x92u8, true, "USR")
+        t_write_bytes(mut raw, usr_at, usr.view_of())
+
+        let app_at = spec.area + spec.app_off
+        let ai = 0u64
+        while ai < spec.app_size && app_at + ai < raw.len() {
+            let v = (spec.app_fill.to_u64() + (ai % 16u64)) & 0xFFu64
+            std.bytes.set_byte(mut raw, app_at + ai, v.to_u8())
+            ai = ai + 1u64
+        }
+        let area_end = spec.area + spec.area_size
+        let ei = 0u64
+        while area_end + ei < eff_end && area_end + ei < raw.len() {
+            let v = (spec.extension_fill.to_u64() + (ei % 7u64)) & 0xFFu64
+            std.bytes.set_byte(mut raw, area_end + ei, v.to_u8())
+            ei = ei + 1u64
+        }
+    }
+
+    // Scramble as the package stores it.
+    if spec.area_present {
+        let first = t_first(spec.area)
+        if spec.area + first <= raw.len() {
+            t_scramble(mut raw, spec.area, first, spec.area, spec.key)
+        }
+        if spec.area_size > first {
+            let rest = spec.area_size - first
+            if spec.area + first + rest <= raw.len() {
+                t_scramble(mut raw, spec.area + first, rest, spec.area, spec.key)
+            }
+        }
+        let area_end = spec.area + spec.area_size
+        if eff_end > area_end && eff_end <= raw.len() {
+            let delta = if area_end > spec.area + first { area_end - (spec.area + first) } else { 0u64 }
+            let blk = spec.area + first + (delta - (delta % 32u64))
+            let tmp = raw.slice(0u64, eff_end)
+            if eff_end > blk {
+                t_scramble(mut tmp, blk, eff_end - blk, spec.area, spec.key)
+            }
+            let n = eff_end - area_end
+            let j = 0u64
+            while j < n {
+                std.bytes.set_byte(mut raw, area_end + j, tmp[area_end + j])
+                j = j + 1u64
+            }
+        }
+    }
+    raw
+}
+
+fn t_build(spec: FlashSpec) -> Built {
+    let raw = t_make_flash(spec)
+    let entries = Vec.new<TestEntry>()
+    let zero = t_entry(0u16, "flash.bin", raw.view_of())
+    let raw_crc = t_crc16(raw.view_of())
+    zero.crc16 = raw_crc
+    entries.push(zero)
+    let file = t_wrap("FM-1_015", 20u64, entries)
+    Built { file: file, raw: raw }
+}
+
+fn t_empty_resource() -> Resource {
+    Resource {
+        base: 0u64,
+        bytes: Vec.new<u8>(),
+        magic: 0u32,
+        payload_length: 0u64,
+        payload_crc32: 0u32,
+        payload_crc_ok: false,
+        record_erased: false,
+    }
+}
+
+fn t_make_resource(magic: u32, payload_len: u64, sectors: u64, fill: u8) -> Vec<u8> {
+    let n = sectors * 0x1000u64
+    let data = Vec.filled(n, 0u8)
+    let i = 0u64
+    while i < payload_len {
+        let v = (fill.to_u64() + (i * 3u64)) & 0xFFu64
+        std.bytes.set_byte(mut data, 32u64 + i, v.to_u8())
+        i = i + 1u64
+    }
+    data.put_u32_le(0u64, magic)
+    data.put_u32_le(4u64, payload_len.to_u32())
+    let pcrc = t_crc32(data.view_of()[32u64..32u64 + payload_len])
+    data.put_u32_le(8u64, pcrc)
+    let rcrc = t_crc32(data.view_of()[0u64..28u64])
+    data.put_u32_le(28u64, rcrc)
+    data
+}
+
+test "crc16, crc32, masking and scrambling vectors" {
+    assert crc16(b"123456789") == 0x31C3u16
+    assert t_crc16(b"123456789") == 0x31C3u16
+    assert crc32(b"123456789") == t_crc32(b"123456789")
+    assert crc32(b"123456789") == 0xCBF43926u32
+    assert t_crc32(b"123456789") == 0xCBF43926u32
+
+    let pattern = Vec.filled(70u64, 0u8)
+    let i = 0u64
+    while i < 70u64 {
+        std.bytes.set_byte(mut pattern, i, (i * 3u64 + 7u64).to_u8())
+        i = i + 1u64
+    }
+    let masked = unmask(pattern.view_of(), 0x1234u16)
+    let expected = t_mask_bytes(pattern.view_of(), 0x1234u16)
+    assert masked == expected
+    let back = unmask(masked.view_of(), 0x1234u16)
+    assert back == pattern
+
+    // Block k uses key ^ 8k; partial final block is self-inverse.
+    let a = pattern.clone()
+    scramble_range(mut a.view_of_mut(), 0u64, 70u64, 0u64, 0x980Fu16)
+    let b = pattern.clone()
+    t_scramble(mut b, 0u64, 70u64, 0u64, 0x980Fu16)
+    assert a == b
+    // Compare block 2 (offset 64, 6 bytes) with an explicit key^16 mask.
+    let tail_expect = t_mask_bytes(pattern.view_of()[64u64..70u64], 0x980Fu16 ^ 16u16)
+    assert a.view_of()[64u64..70u64] == tail_expect.view_of()
+    let c = a.clone()
+    scramble_range(mut c.view_of_mut(), 0u64, 70u64, 0u64, 0x980Fu16)
+    assert c == pattern
+
+    // Unaligned base grid: from=base=0x110, first 48 bytes uses blocks 0 and 8.
+    let d = pattern.clone()
+    let e = pattern.clone()
+    scramble_range(mut d.view_of_mut(), 0x10u64, 48u64, 0x10u64, 0x55u16)
+    t_scramble(mut e, 0x10u64, 48u64, 0x10u64, 0x55u16)
+    assert d == e
+}
+
+test "minimal FM-1 package round-trip and flash build" {
+    let spec = FlashSpec {}
+    let built = t_build(spec)
+    let pkg = parse_package(built.file.view_of())?
+    assert pkg.identity == "FM-1_015"
+    assert pkg.blocks == 20u64
+    assert pkg.area == 0x100u64
+    assert pkg.size == 0x100u64
+    assert pkg.end == 0x280u64
+    assert pkg.key == 0x980Fu16
+    assert pkg.key_checked
+    assert pkg.raw == built.raw
+    assert pkg.dir.len() == 3u64
+    assert pkg.dir[0].name == "app.bin"
+    assert pkg.dir[0].offset == 0x80u64
+    assert pkg.dir[0].size == 0x80u64
+    assert pkg.dir[0].flags == 0x82u8
+    assert !pkg.dir[0].last
+    assert pkg.dir[1].name == "PRCT"
+    assert pkg.dir[1].offset == 0u64
+    assert pkg.dir[1].size == 0x280u64
+    assert pkg.dir[2].name == "USR"
+    assert pkg.dir[2].last
+    assert pkg.resource is .None
+    assert pkg.resource_issue is .None
+    assert pkg.type102_entries == 0u64
+    assert app_entry(pkg) is .Some(0x02000080u64)
+    // Decoded app bytes at xip[app_off..app_off+app_size].
+    let i = 0u64
+    while i < 0x80u64 {
+        let want = (0x5Au64 + (i % 16u64)) & 0xFFu64
+        assert pkg.xip[0x80u64 + i] == want.to_u8()
+        i = i + 1u64
+    }
+    // Extension decrypted into xip past the area.
+    let ei = 0u64
+    while ei < 0x80u64 {
+        let want = (0x3Cu64 + (ei % 7u64)) & 0xFFu64
+        assert pkg.xip[0x100u64 + ei] == want.to_u8()
+        ei = ei + 1u64
+    }
+    // Past end stays as stored.
+    assert pkg.xip.len() == built.raw.len() - 0x100u64
+    let flash = build_flash(pkg)?
+    assert flash.len() == FLASH_SIZE
+    assert flash.view_of()[0u64..built.raw.len()] == built.raw.view_of()
+    let fi = built.raw.len()
+    while fi < FLASH_SIZE {
+        assert flash[fi] == 0xFFu8
+        fi = fi + 1u64
+    }
+}
+
+test "area at 0x4000 and custom 0x140 app.bin offset" {
+    let spec = FlashSpec {
+        image_len: 0x4400u64,
+        area: 0x4000u64,
+        area_size: 0x200u64,
+        end: 0x4200u64,
+        app_off: 0x140u64,
+        app_size: 0x80u64,
+    }
+    let built = t_build(spec)
+    let pkg = parse_package(built.file.view_of())?
+    assert pkg.area == 0x4000u64
+    assert pkg.size == 0x200u64
+    assert pkg.end == 0x4200u64
+    assert pkg.dir[0].offset == 0x140u64
+    assert app_entry(pkg) is .Some(0x02000140u64)
+    assert pkg.xip[0x140u64] == 0x5Au8
+}
+
+test "unaligned area and PRCT extension mid-block" {
+    let spec = FlashSpec {
+        image_len: 0x300u64,
+        area: 0x110u64,
+        area_size: 0x100u64,
+        end: 0x280u64,
+        app_off: 0x90u64,
+        app_size: 0x60u64,
+    }
+    let built = t_build(spec)
+    let pkg = parse_package(built.file.view_of())?
+    assert pkg.area == 0x110u64
+    assert pkg.size == 0x100u64
+    assert pkg.end == 0x280u64
+    assert pkg.dir[0].name == "app.bin"
+    let i = 0u64
+    while i < 0x60u64 {
+        let want = (0x5Au64 + (i % 16u64)) & 0xFFu64
+        assert pkg.xip[0x90u64 + i] == want.to_u8()
+        i = i + 1u64
+    }
+    let ei = 0u64
+    while ei < 0x70u64 {
+        let want = (0x3Cu64 + (ei % 7u64)) & 0xFFu64
+        assert pkg.xip[0x100u64 + ei] == want.to_u8()
+        ei = ei + 1u64
+    }
+}
+
+test "container 36-block SMK and 20-block fallback" {
+    let spec = FlashSpec {}
+    let raw = t_make_flash(spec)
+    let entries = Vec.new<TestEntry>()
+    entries.push(t_entry(0u16, "flash.bin", raw))
+    let smk = t_wrap("SMK-37 Pro_016", 36u64, entries)
+    let pkg = parse_package(smk.view_of())?
+    assert pkg.identity == "SMK-37 Pro_016"
+    assert pkg.blocks == 36u64
+    assert pkg.area == 0x100u64
+    assert pkg.key == 0x980Fu16
+
+    // A data byte at block 20's marker position reads 0x7D: count 21 fails, retry 20 works.
+    let built = t_build(FlashSpec {})
+    std.bytes.set_byte(mut built.file, 20u64 * 0x30u64 + 0x2Fu64, 0x7Du8)
+    let c = container(built.file.view_of())
+    assert c.blocks == 21u64
+    let retry = parse_package(built.file.view_of())?
+    assert retry.blocks == 20u64
+    assert retry.identity == "FM-1_015"
+    assert retry.area == 0x100u64
+
+    let short = built.file.slice(0u64, 20u64 * 0x30u64 - 1u64)
+    let r = try parse_package(short.view_of())
+    let ok = match r {
+        .Err(e) => match e {
+            Error.TooShort { len, blocks, need } => {
+                len == 20u64 * 0x30u64 - 1u64 && blocks == 20u64 && need == 20u64 * 0x30u64
+            }
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+}
+
+test "header CRC, missing flash image, truncation, missing app.bin, no key/area" {
+    // Wrong header CRC.
+    let built = t_build(FlashSpec {})
+    let bad = built.file.clone()
+    let at = 5u64
+    let old = bad[at]
+    std.bytes.set_byte(mut bad, at, old ^ 0x33u8)
+    let r = try parse_package(bad.view_of())
+    let ok = match r {
+        .Err(e) => match e {
+            Error.HeaderCrc { stored, computed } => stored != computed,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok
+
+    // No type-0 entry.
+    let raw = t_make_flash(FlashSpec {})
+    let entries = Vec.new<TestEntry>()
+    let other = t_entry(100u16, "ota.bin", raw)
+    entries.push(other)
+    let noflash = t_wrap("FM-1_015", 20u64, entries)
+    let r2 = try parse_package(noflash.view_of())
+    let ok2 = match r2 {
+        .Err(e) => match e {
+            Error.NoFlashImage => true,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok2
+
+    // Truncated type-0 range.
+    let raw2 = t_make_flash(FlashSpec {})
+    let entries2 = Vec.new<TestEntry>()
+    let e0 = t_entry(0u16, "flash.bin", raw2)
+    e0.offset = 0x400u64
+    e0.length = 0x10000u64
+    entries2.push(e0)
+    let trunc = t_wrap("FM-1_015", 20u64, entries2)
+    let r3 = try parse_package(trunc.view_of())
+    let ok3 = match r3 {
+        .Err(e) => match e {
+            Error.Truncated { offset, length, stream_len } => {
+                offset == 0x400u64 && length == 0x10000u64 && stream_len < offset + length
+            }
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok3
+
+    // Missing app.bin.
+    let noapp = t_build(FlashSpec { app_present: false })
+    let r4 = try parse_package(noapp.file.view_of())
+    let ok4 = match r4 {
+        .Err(e) => match e {
+            Error.NoAppBin => true,
+            _ => false,
+        },
+        .Ok(_) => false,
+    }
+    assert ok4
+
+    // No key or no area.
+    let nokey = t_build(FlashSpec { config_present: false })
+    let r5 = try parse_package(nokey.file.view_of())
+    assert match r5 {
+        .Err(Error.NoChipKeyOrArea) => true,
+        _ => false,
+    }
+    let noarea = t_build(FlashSpec { area_present: false, app_present: false })
+    let r6 = try parse_package(noarea.file.view_of())
+    assert match r6 {
+        .Err(Error.NoChipKeyOrArea) => true,
+        _ => false,
+    }
+}
+
+test "key selection, CRC fallback, and chip key edges" {
+    // Unchecked fallback accepted when no checked isd_config.ini exists.
+    let bad = t_build(FlashSpec { config_bad_crc: true })
+    let pkg = parse_package(bad.file.view_of())?
+    assert pkg.key == 0x980Fu16
+    assert !pkg.key_checked
+
+    // chip_key sum edges: 0xE0 remaps to 0xAA, 0x10 remaps to 0x55.
+    let b1 = Vec.filled(32u64, 0u8)
+    std.bytes.set_byte(mut b1, 0u64, 0xE0u8)
+    // XOR value 0x60: below 0xAA (set) but above 0x55 (clear).
+    let i = 0u64
+    while i < 16u64 {
+        std.bytes.set_byte(mut b1, 16u64 + i, 0x60u8 ^ b1[15u64 - i])
+        i = i + 1u64
+    }
+    assert chip_key(b1.view_of()) == 0xFFFFu16
+    let b2 = Vec.filled(32u64, 0u8)
+    std.bytes.set_byte(mut b2, 0u64, 0x10u8)
+    i = 0u64
+    while i < 16u64 {
+        std.bytes.set_byte(mut b2, 16u64 + i, 0x60u8 ^ b2[15u64 - i])
+        i = i + 1u64
+    }
+    assert chip_key(b2.view_of()) == 0u16
+}
+
+test "type 101 resource valid, MRS1 fixed base, payload CRC fallback" {
+    // Build a valid RES1 resource res_bytes of two sectors at 0xAB000.
+    let spec = FlashSpec {}
+    let raw = t_make_flash(spec)
+    let res_bytes = Vec.filled(0x2000u64, 0u8)
+    let payload_len = 0x1FE0u64
+    let pi = 0u64
+    while pi < payload_len {
+        std.bytes.set_byte(mut res_bytes, 32u64 + pi, ((pi * 5u64 + 11u64) & 0xFFu64).to_u8())
+        pi = pi + 1u64
+    }
+    res_bytes.put_u32_le(0u64, MAGIC_BASE)
+    res_bytes.put_u32_le(4u64, payload_len.to_u32())
+    let payload_crc = t_crc32(res_bytes.view_of()[32u64..32u64 + payload_len])
+    res_bytes.put_u32_le(8u64, payload_crc)
+    let rec_crc = t_crc32(res_bytes.view_of()[0u64..28u64])
+    res_bytes.put_u32_le(28u64, rec_crc)
+
+    let entries = Vec.new<TestEntry>()
+    entries.push(t_entry(0u16, "flash.bin", raw))
+    let res_entry = t_entry(101u16, "res.bin", res_bytes)
+    res_entry.address = 0xAB000u64
+    entries.push(res_entry)
+    let file = t_wrap("FM-1_015", 20u64, entries)
+    let pkg = parse_package(file.view_of())?
+    let res = pkg.resource ?? t_empty_resource()
+    assert res.base != 0u64
+    assert res.base == 0xAB000u64
+    assert res.magic == MAGIC_BASE
+    assert res.payload_crc_ok
+    assert !res.record_erased
+    assert res.bytes.len() == 0x2000u64
+    assert res.bytes[32u64] == (11u8)
+    assert pkg.resource_issue is .None
+    let flash = build_flash(pkg)?
+    assert flash[0xAB000u64 + 32u64] == (11u8)
+    assert flash[0xAB000u64 + 32u64] == res.bytes[32u64]
+
+    // MRS1 uses fixed 0xCB000 and ignores the entry address.
+    let mrs = res_bytes.clone()
+    mrs.put_u32_le(0u64, MAGIC_MELODEE)
+    let mrs_rec = t_crc32(mrs.view_of()[0u64..28u64])
+    mrs.put_u32_le(28u64, mrs_rec)
+    let entries_m = Vec.new<TestEntry>()
+    entries_m.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let me = t_entry(101u16, "res.bin", mrs)
+    me.address = 0x99000u64
+    entries_m.push(me)
+    let fm = t_wrap("FM-1_015", 20u64, entries_m)
+    let pm = parse_package(fm.view_of())?
+    let rm = pm.resource ?? t_empty_resource()
+    assert rm.base == 0xCB000u64
+
+    // Payload CRC failure: record erased with 0xFF, payload still laid.
+    let bad_payload = res_bytes.clone()
+    let flipped = bad_payload[32u64] ^ 0xFFu8
+    std.bytes.set_byte(mut bad_payload, 32u64, flipped)
+    // Fix record CRC (record bytes changed only at payload, record CRC unchanged); payload CRC now mismatch.
+    let entries_b = Vec.new<TestEntry>()
+    entries_b.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let be = t_entry(101u16, "res.bin", bad_payload)
+    be.address = 0xAB000u64
+    entries_b.push(be)
+    let fb = t_wrap("FM-1_015", 20u64, entries_b)
+    let pb = parse_package(fb.view_of())?
+    let rb = pb.resource ?? t_empty_resource()
+    assert !rb.payload_crc_ok
+    assert rb.record_erased
+    let j = 0u64
+    while j < 32u64 {
+        assert rb.bytes[j] == 0xFFu8
+        j = j + 1u64
+    }
+    assert rb.bytes[32u64] == (flipped)
+    let flash_b = build_flash(pb)?
+    assert flash_b[0xAB000u64] == 0xFFu8
+    assert flash_b[0xAB000u64 + 32u64] == (flipped)
+
+    // Bad record CRC: ignored by parse_package, reported by parse_resource.
+    let bad_rec = res_bytes.clone()
+    let br = bad_rec[28u64] ^ 0xFFu8
+    std.bytes.set_byte(mut bad_rec, 28u64, br)
+    let entries_r = Vec.new<TestEntry>()
+    entries_r.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let re = t_entry(101u16, "res.bin", bad_rec)
+    re.address = 0xAB000u64
+    entries_r.push(re)
+    let fr = t_wrap("FM-1_015", 20u64, entries_r)
+    let pr = parse_package(fr.view_of())?
+    assert pr.resource is .None
+    assert pr.resource_issue is .Some(ResourceError.RecordCrc { .. })
+    let rr = try parse_resource(fr.view_of())
+    assert match rr {
+        .Err(Error.InvalidResource { reason }) => match reason {
+            ResourceError.RecordCrc { .. } => true,
+            _ => false,
+        },
+        _ => false,
+    }
+
+    // Unknown magic, non-sector length, base out of range all rejected.
+    let bad_magic = res_bytes.clone()
+    bad_magic.put_u32_le(0u64, 0x12345678u32)
+    let bm_crc = t_crc32(bad_magic.view_of()[0u64..28u64])
+    bad_magic.put_u32_le(28u64, bm_crc)
+    let entries_x = Vec.new<TestEntry>()
+    entries_x.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let xe = t_entry(101u16, "res.bin", bad_magic)
+    xe.address = 0xAB000u64
+    entries_x.push(xe)
+    let fx = t_wrap("FM-1_015", 20u64, entries_x)
+    let px = parse_package(fx.view_of())?
+    assert px.resource_issue is .Some(ResourceError.UnknownMagic { magic: 0x12345678u32 })
+
+    let nonsector = Vec.filled(0x1001u64, 0u8)
+    nonsector.put_u32_le(0u64, MAGIC_BASE)
+    let ns_crc = t_crc32(nonsector.view_of()[0u64..28u64])
+    nonsector.put_u32_le(28u64, ns_crc)
+    let entries_ns = Vec.new<TestEntry>()
+    entries_ns.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let nse = t_entry(101u16, "res.bin", nonsector)
+    nse.address = 0xAB000u64
+    entries_ns.push(nse)
+    let fns = t_wrap("FM-1_015", 20u64, entries_ns)
+    let pns = parse_package(fns.view_of())?
+    assert pns.resource_issue is .Some(ResourceError.NotSectorAligned { length: 0x1001u64 })
+
+    let entries_oob = Vec.new<TestEntry>()
+    entries_oob.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let oe = t_entry(101u16, "res.bin", res_bytes)
+    oe.address = 0x96000u64
+    entries_oob.push(oe)
+    let fo = t_wrap("FM-1_015", 20u64, entries_oob)
+    let po = parse_package(fo.view_of())?
+    assert po.resource_issue is .Some(ResourceError.BaseOutOfRange { base: 0x96000u64 })
+}
+
+test "unknown entries are ignored; type 102 parsed but not laid by default" {
+    let spec = FlashSpec {}
+    let raw = t_make_flash(spec)
+    let entries = Vec.new<TestEntry>()
+    entries.push(t_entry(0u16, "flash.bin", raw))
+    entries.push(t_entry(100u16, "ota.bin", Vec.filled(0x100u64, 0x44u8)))
+    entries.push(t_entry(200u16, "res2.bin", Vec.filled(0x100u64, 0x66u8)))
+    // Valid type-102 res_bytes in [0xE5000, 0xFC000), one sector, with matching CRC-16.
+    let xbytes = Vec.filled(0x1000u64, 0x99u8)
+    let xe = t_entry(102u16, "xres.bin", xbytes.view_of())
+    xe.address = 0xE5000u64
+    xe.crc16 = t_crc16(xbytes.view_of())
+    entries.push(xe)
+    // Non-sector size ignored.
+    let bad = t_entry(102u16, "bad.bin", Vec.filled(0x800u64, 0x77u8))
+    bad.address = 0xE6000u64
+    entries.push(bad)
+    let file = t_wrap("FM-1_015", 20u64, entries)
+    let pkg = parse_package(file.view_of())?
+    assert pkg.type102_entries == 2u64
+    assert pkg.raw == raw
+    assert pkg.extra_regions.len() == 1u64
+    assert pkg.extra_regions[0].base == 0xE5000u64
+    assert pkg.extra_regions[0].crc_matches
+    assert pkg.resource is .None
+
+    let default_flash = build_flash(pkg)?
+    assert default_flash[0xE5000u64] == 0xFFu8
+    let opts = FlashOptions { lay_type_102: true }
+    let with102 = build_flash_with(pkg, opts)?
+    assert with102[0xE5000u64] == 0x99u8
+    assert with102[0xE5000u64 + 0xFFFu64] == 0x99u8
+}
+
+test "app.bin is accepted by name regardless of flags" {
+    let built = t_build(FlashSpec { app_bin_flags: 0x80u8 })
+    let pkg = parse_package(built.file.view_of())?
+    assert pkg.dir[0].name == "app.bin"
+    assert pkg.dir[0].flags == 0x80u8
+    assert app_entry(pkg) is .Some(0x02000080u64)
+}
+
+test "key selection: checked wins anywhere, unchecked fallback is last bad" {
+    let a = t_build(FlashSpec {
+        key: 0x55AAu16,
+        config_key: 0x980Fu16,
+        config_bad_crc: true,
+        extra_config: true,
+        extra_config_key: 0x55AAu16,
+    })
+    let pa = parse_package(a.file.view_of())?
+    assert pa.key == 0x55AAu16
+    assert pa.key_checked
+
+    let b = t_build(FlashSpec {
+        key: 0x55AAu16,
+        config_key: 0x55AAu16,
+        extra_config: true,
+        extra_config_key: 0x980Fu16,
+        extra_config_bad_crc: true,
+    })
+    let pb = parse_package(b.file.view_of())?
+    assert pb.key == 0x55AAu16
+    assert pb.key_checked
+
+    let c = t_build(FlashSpec {
+        key: 0x980Fu16,
+        config_key: 0x55AAu16,
+        config_bad_crc: true,
+        extra_config: true,
+        extra_config_key: 0x980Fu16,
+        extra_config_bad_crc: true,
+    })
+    let pc = parse_package(c.file.view_of())?
+    assert pc.key == 0x980Fu16
+    assert !pc.key_checked
+}
+
+test "type 101 last entry wins; base, size and payload length checks" {
+    let res_a = t_make_resource(MAGIC_BASE, 0x20u64, 1u64, 0x11u8)
+    let res_b = t_make_resource(MAGIC_MELODEE, 0x20u64, 1u64, 0x22u8)
+
+    let entries = Vec.new<TestEntry>()
+    entries.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let ea = t_entry(101u16, "res.bin", res_a)
+    ea.address = 0xAB000u64
+    entries.push(ea)
+    let eb = t_entry(101u16, "res.bin", res_b)
+    eb.address = 0x99000u64
+    entries.push(eb)
+    let pkg = parse_package(t_wrap("FM-1_015", 20u64, entries).view_of())?
+    let resource = pkg.resource ?? t_empty_resource()
+    assert resource.base == 0xCB000u64
+    assert resource.magic == MAGIC_MELODEE
+    assert resource.payload_crc_ok
+    assert resource.bytes[32u64] == 0x22u8
+
+    // Misaligned base.
+    let entries_u = Vec.new<TestEntry>()
+    entries_u.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let eu = t_entry(101u16, "res.bin", res_a)
+    eu.address = 0xAB800u64
+    entries_u.push(eu)
+    let pu = parse_package(t_wrap("FM-1_015", 20u64, entries_u).view_of())?
+    assert pu.resource_issue is .Some(ResourceError.UnalignedBase { base: 0xAB800u64 })
+
+    // Region runs past 0xE0000.
+    let res_big = t_make_resource(MAGIC_BASE, 0x20u64, 2u64, 0x33u8)
+    let entries_l = Vec.new<TestEntry>()
+    entries_l.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let el = t_entry(101u16, "res.bin", res_big)
+    el.address = 0xDF000u64
+    entries_l.push(el)
+    let pl = parse_package(t_wrap("FM-1_015", 20u64, entries_l).view_of())?
+    assert pl.resource_issue is .Some(ResourceError.RegionTooLarge { base: 0xDF000u64, length: 0x2000u64 })
+
+    // Payload length beyond the data after the record.
+    let res_long = t_make_resource(MAGIC_BASE, 0x20u64, 1u64, 0x44u8)
+    res_long.put_u32_le(4u64, 0x2000u32)
+    let rec = t_crc32(res_long.view_of()[0u64..28u64])
+    res_long.put_u32_le(28u64, rec)
+    let entries_p = Vec.new<TestEntry>()
+    entries_p.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let ep = t_entry(101u16, "res.bin", res_long)
+    ep.address = 0xAB000u64
+    entries_p.push(ep)
+    let pp = parse_package(t_wrap("FM-1_015", 20u64, entries_p).view_of())?
+    assert pp.resource_issue is .Some(ResourceError.PayloadTooLong { length: 0x2000u64, available: 0xFE0u64 })
+}
+
+test "type 102 rejects data area and only first four entries lay" {
+    // A valid-looking extra region in the resource/data area is never accepted.
+    let entries_d = Vec.new<TestEntry>()
+    entries_d.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let xd = t_entry(102u16, "data.bin", Vec.filled(0x1000u64, 0x55u8))
+    xd.address = 0x97000u64
+    xd.crc16 = t_crc16(xd.data.view_of())
+    entries_d.push(xd)
+    let pd = parse_package(t_wrap("FM-1_015", 20u64, entries_d).view_of())?
+    assert pd.type102_entries == 1u64
+    assert pd.extra_regions.len() == 0u64
+
+    let entries = Vec.new<TestEntry>()
+    entries.push(t_entry(0u16, "flash.bin", t_make_flash(FlashSpec {})))
+    let k = 0u64
+    while k < 5u64 {
+        let data = Vec.filled(0x1000u64, (0x80u64 + k).to_u8())
+        let e = t_entry(102u16, "xres.bin", data.view_of())
+        e.address = 0xE5000u64 + k * 0x1000u64
+        e.crc16 = t_crc16(data.view_of())
+        entries.push(e)
+        k = k + 1u64
+    }
+    let pkg = parse_package(t_wrap("FM-1_015", 20u64, entries).view_of())?
+    assert pkg.type102_entries == 5u64
+    assert pkg.extra_regions.len() == 4u64
+    assert pkg.extra_regions[0].base == 0xE5000u64
+    assert pkg.extra_regions[3].base == 0xE8000u64
+    let opts = FlashOptions { lay_type_102: true }
+    let flash = build_flash_with(pkg, opts)?
+    assert flash[0xE5000u64] == 0x80u8
+    assert flash[0xE6000u64] == 0x81u8
+    assert flash[0xE7000u64] == 0x82u8
+    assert flash[0xE8000u64] == 0x83u8
+    assert flash[0xE9000u64] == 0xFFu8
+}
+
+test "build_flash rejects a flash image larger than 1 MiB" {
+    let big = Vec.filled(FLASH_SIZE + 1u64, 0xFFu8)
+    let pkg = Package {
+        identity: "FM-1_015",
+        blocks: 20u64,
+        raw: big,
+        xip: Vec.new<u8>(),
+        area: 0u64,
+        size: 0u64,
+        end: 0u64,
+        dir: Vec.new<Head>(),
+        key: 0x980Fu16,
+        key_checked: true,
+        resource: .None,
+        resource_issue: .None,
+        extra_regions: Vec.new<ExtraRegion>(),
+        type102_entries: 0u64,
+    }
+    let r = try build_flash(pkg)
+    assert match r {
+        .Err(Error.FlashTooLarge { size, max }) => size == FLASH_SIZE + 1u64 && max == FLASH_SIZE,
+        _ => false,
+    }
+}

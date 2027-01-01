@@ -1,1 +1,378 @@
 namespace package
+
+// Pure .fwsc package reader and flash builder for the FM-1 emulator.
+//
+// The format and edge-case behaviour follow fm1-emu crates/fm1-soc/src/fwsc.rs at
+// pinned commit 80943d6 (MIT, Joakim Eriksson). This file keeps the small pure
+// primitives and data types; fwsc.blood holds the container/flash parser.
+// Boot info, USR patch-bank defaults and the SMK-37 trim record are board/chip steps:
+// this package returns the flash image, XIP window, app entry, key and directory heads
+// they consume.
+
+pub const FLASH_SIZE: u64 = 0x100000
+pub const MAX_PACKAGE: u64 = 8 * 1024 * 1024
+pub const XIP_BASE: u64 = 0x02000000
+pub const XIP_FLASH_OFFSET: u64 = 0x4000
+pub const HEADER_MASK_KEY: u16 = 0xFFFF
+
+pub const RESOURCE_TYPE: u16 = 101
+pub const EXTRA_REGION_TYPE: u16 = 102
+
+pub const RESOURCE_LO: u64 = 0x97000
+pub const RESOURCE_HI: u64 = 0xE0000
+pub const RESOURCE_MELODEE: u64 = 0xCB000
+pub const MAGIC_MELODEE: u32 = 0x3153524D // "MRS1"
+pub const MAGIC_BASE: u32 = 0x31534552 // "RES1"
+
+pub const APP_SECTOR_END: u64 = 0x93000
+pub const EXTRA_REGION_X1_LO: u64 = 0xE5000
+pub const EXTRA_REGION_X1_HI: u64 = 0xFC000
+pub const EXTRA_REGION_MAX: u64 = 4
+
+@derive(Copy, Eq)
+pub enum ResourceError {
+    Truncated { offset: u64, length: u64, stream_len: u64 },
+    TooShort { length: u64 },
+    NotSectorAligned { length: u64 },
+    RecordCrc { stored: u32, computed: u32 },
+    UnknownMagic { magic: u32 },
+    UnalignedBase { base: u64 },
+    BaseOutOfRange { base: u64 },
+    RegionTooLarge { base: u64, length: u64 },
+    PayloadTooLong { length: u64, available: u64 },
+}
+
+pub fn ResourceError.message(e: ResourceError) -> str {
+    match e {
+        ResourceError.Truncated { offset, length, stream_len } => {
+            "type-101 entry data runs past the package stream (offset $offset, length $length, stream $stream_len bytes)"
+        }
+        ResourceError.TooShort { length } => {
+            "type-101 entry is $length bytes, shorter than the 32-byte resource record"
+        }
+        ResourceError.NotSectorAligned { length } => {
+            "type-101 entry is $length bytes, not a whole number of 0x1000-byte sectors"
+        }
+        ResourceError.RecordCrc { stored, computed } => {
+            "type-101 resource record CRC-32 is 0x${stored}, computed 0x${computed}"
+        }
+        ResourceError.UnknownMagic { magic } => {
+            "type-101 resource magic 0x${magic} is neither RES1 nor MRS1"
+        }
+        ResourceError.UnalignedBase { base } => {
+            "type-101 resource base 0x${base} is not 0x1000-aligned"
+        }
+        ResourceError.BaseOutOfRange { base } => {
+            "type-101 resource base 0x${base} is outside the resource area 0x97000..0xE0000"
+        }
+        ResourceError.RegionTooLarge { base, length } => {
+            "type-101 resource of $length bytes at 0x${base} runs past 0xE0000"
+        }
+        ResourceError.PayloadTooLong { length, available } => {
+            "type-101 resource payload length $length exceeds the $available bytes after its record"
+        }
+    }
+}
+
+impl std.Show for ResourceError {
+    fn show(e: ResourceError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    TooShort { len: u64, blocks: u64, need: u64 },
+    HeaderCrc { stored: u16, computed: u16 },
+    NoFlashImage,
+    Truncated { offset: u64, length: u64, stream_len: u64 },
+    NoChipKeyOrArea,
+    AppHeadPastFlash { area: u64, first: u64, flash_len: u64 },
+    AppAreaPastFlash { area: u64, size: u64, flash_len: u64 },
+    NoAppBin,
+    FlashTooLarge { size: u64, max: u64 },
+    InvalidResource { reason: ResourceError },
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        Error.TooShort { len, blocks, need } => {
+            "too short for an FM-1 update package (.fwsc): $len bytes, need $need for $blocks header blocks"
+        }
+        Error.HeaderCrc { stored, computed } => {
+            "not an FM-1 update package (.fwsc): header CRC-16 is 0x${stored}, computed 0x${computed}"
+        }
+        Error.NoFlashImage => {
+            "no flash image in the package (no type-0 entry)"
+        }
+        Error.Truncated { offset, length, stream_len } => {
+            "truncated package: entry range $offset..${offset + length} runs past the $stream_len-byte stream"
+        }
+        Error.NoChipKeyOrArea => {
+            "no chip key or app area in the flash image (need isd_config.ini and an 0x81 app_dir_head)"
+        }
+        Error.AppHeadPastFlash { area, first, flash_len } => {
+            "app area runs past the flash image: head at 0x${area} needs $first bytes, image is $flash_len bytes"
+        }
+        Error.AppAreaPastFlash { area, size, flash_len } => {
+            "app area runs past the flash image: area 0x${area} size $size, image is $flash_len bytes"
+        }
+        Error.NoAppBin => {
+            "no app.bin in the app area directory"
+        }
+        Error.FlashTooLarge { size, max } => {
+            "flash image is $size bytes, larger than the $max-byte FM-1 flash"
+        }
+        Error.InvalidResource { reason } => {
+            "invalid type-101 resource: ${reason.message()}"
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Error, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+pub struct Container {
+    pub blocks: u64,
+    pub identity: str,
+}
+
+pub struct Head {
+    pub name: str,
+    pub offset: u64,
+    pub size: u64,
+    pub flags: u8,
+    pub last: bool,
+}
+
+pub struct Resource {
+    pub base: u64,
+    pub bytes: Vec<u8>,
+    pub magic: u32,
+    pub payload_length: u64,
+    pub payload_crc32: u32,
+    pub payload_crc_ok: bool,
+    pub record_erased: bool,
+}
+
+pub struct ExtraRegion {
+    pub base: u64,
+    pub bytes: Vec<u8>,
+    pub entry_crc16: u16,
+    pub crc_matches: bool,
+}
+
+pub struct Package {
+    pub identity: str,
+    // Header blocks actually used (20 after the fallback when a data byte looked like 0x7D).
+    pub blocks: u64,
+    // The type-0 flash image exactly as stored (heads still masked, app area scrambled).
+    pub raw: Vec<u8>,
+    // The XIP window: decoded app area through the rest of raw, mapped at XIP_BASE.
+    pub xip: Vec<u8>,
+    pub area: u64,
+    pub size: u64,
+    pub end: u64,
+    pub dir: Vec<Head>,
+    pub key: u16,
+    pub key_checked: bool,
+    pub resource: Option<Resource>,
+    // Why an existing type-101 entry was rejected, when one was present but invalid.
+    pub resource_issue: Option<ResourceError>,
+    // Structurally valid type-102 entries (up to the first four), never laid by default.
+    pub extra_regions: Vec<ExtraRegion>,
+    pub type102_entries: u64,
+}
+
+@derive(Copy, Eq)
+pub struct FlashOptions {
+    // Off by default, matching fm1-emu (fwsc.rs ignores type 102). Turn on only when a
+    // gate package needs it; build_flash_with then lays valid extra regions after the
+    // type-101 resource.
+    pub lay_type_102: bool,
+}
+
+pub fn FlashOptions.new() -> FlashOptions {
+    FlashOptions { lay_type_102: false }
+}
+
+/// CRC-16/XMODEM: polynomial 0x1021, init 0, MSB-first, no reflection or xorout.
+pub fn crc16(data: [u8]) -> u16 {
+    let crc: u32 = 0
+    let n = data.len()
+    let i = 0u64
+    while i < n {
+        let b: u32 = data[i].to_u32()
+        crc = crc ^ (b << 8)
+        let bit = 0u64
+        while bit < 8u64 {
+            if (crc & 0x8000u32) != 0u32 {
+                crc = ((crc << 1) ^ 0x1021u32) & 0xFFFFu32
+            } else {
+                crc = (crc << 1) & 0xFFFFu32
+            }
+            bit = bit + 1u64
+        }
+        i = i + 1u64
+    }
+    crc.to_u16()
+}
+
+/// Reflected CRC-32 (zlib): polynomial 0xEDB88320, init/xorout 0xFFFFFFFF.
+pub fn crc32(data: [u8]) -> u32 {
+    let c: u32 = 0xFFFFFFFFu32
+    let n = data.len()
+    let i = 0u64
+    while i < n {
+        c = c ^ data[i].to_u32()
+        let bit = 0u64
+        while bit < 8u64 {
+            if (c & 1u32) != 0u32 {
+                c = (c >> 1) ^ 0xEDB88320u32
+            } else {
+                c = c >> 1
+            }
+            bit = bit + 1u64
+        }
+        i = i + 1u64
+    }
+    c ^ 0xFFFFFFFFu32
+}
+
+/// The UFW header/entry XOR mask. Symmetric: masking and unmasking are the same stream.
+pub fn unmask_in_place(mut data: [u8], key: u16) {
+    let k: u32 = key.to_u32()
+    let n = data.len()
+    let i = 0u64
+    while i < n {
+        let x: u8 = (k & 0xFFu32).to_u8()
+        data[i] = data[i] ^ x
+        let high = (k & 0x8000u32) != 0u32
+        k = (k << 1) & 0xFFFFu32
+        if high {
+            k = k ^ 0x1021u32
+        }
+        i = i + 1u64
+    }
+}
+
+/// Apply the UFW mask to `len` bytes of `data` starting at `from` (in place).
+pub fn unmask_range(mut data: [u8], from: u64, len: u64, key: u16) {
+    let k: u32 = key.to_u32()
+    let end = from + len
+    let i = from
+    while i < end {
+        let x: u8 = (k & 0xFFu32).to_u8()
+        data[i] = data[i] ^ x
+        let high = (k & 0x8000u32) != 0u32
+        k = (k << 1) & 0xFFFFu32
+        if high {
+            k = k ^ 0x1021u32
+        }
+        i = i + 1u64
+    }
+}
+
+/// Copy of `data` with the UFW mask applied (unmask with 0xFFFF for headers).
+pub fn unmask(data: [u8], key: u16) -> Vec<u8> {
+    let out = data.to_vec()
+    unmask_in_place(mut out, key)
+    out
+}
+
+/// FM-1 app-area scrambling from flash offset `base`: each 32-byte block starting at
+/// `from` uses unmask key `key ^ ((pos - base) >> 2)` (block k uses key ^ 8k), with the
+/// final block possibly shorter. Self-inverse per block.
+pub fn scramble_range(mut data: [u8], from: u64, len: u64, base: u64, key: u16) {
+    let end = from + len
+    let pos = from
+    while pos < end {
+        let remain = end - pos
+        let n = if remain < 32u64 { remain } else { 32u64 }
+        let off = (pos - base) >> 2
+        let k: u16 = key ^ (off & 0xFFFFu64).to_u16()
+        unmask_range(mut data, pos, n, k)
+        pos = pos + 32u64
+    }
+}
+
+/// Alias of `scramble_range` (scrambling and unscrambling are the same operation).
+pub fn unscramble_range(mut data: [u8], from: u64, len: u64, base: u64, key: u16) {
+    scramble_range(mut data, from, len, base, key)
+}
+
+/// Unscramble a buffer whose byte 0 is flash offset `base`.
+pub fn unscramble(mut data: [u8], base: u64, key: u16) {
+    let len = data.len()
+    scramble_range(mut data, 0u64, len, base, key)
+}
+
+/// The 16-bit app-area key derived from isd_config.ini's 32-byte blob.
+pub fn chip_key(blob: [u8]) -> u16 {
+    if blob.len() < 32u64 {
+        return 0u16
+    }
+    let total = 0u64
+    let i = 0u64
+    while i < 16u64 {
+        total = total + blob[i].to_u64()
+        i = i + 1u64
+    }
+    let sum: u8 = (total & 0xFFu64).to_u8()
+    if sum >= 0xE0u8 {
+        sum = 0xAAu8
+    } else if sum <= 0x10u8 {
+        sum = 0x55u8
+    }
+    let key: u16 = 0
+    i = 0u64
+    while i < 16u64 {
+        let x: u8 = blob[16u64 + i] ^ blob[15u64 - i]
+        if x < sum {
+            key = key | (1u64 << i).to_u16()
+        }
+        i = i + 1u64
+    }
+    key
+}
+
+/// Container block count and identity from the header markers.
+pub fn container(file: [u8]) -> Container {
+    let n = 0u64
+    let size = file.len()
+    while n * 0x30u64 + 0x2Fu64 < size {
+        let marker = file[n * 0x30u64 + 0x2Fu64]
+        if n >= 20u64 && marker != 0x7Du8 {
+            break
+        }
+        n = n + 1u64
+    }
+    let end = n
+    while end > 0u64 {
+        if file[(end - 1u64) * 0x30u64 + 0x2Fu64] == 0x7Du8 {
+            end = end - 1u64
+        } else {
+            break
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < end {
+        let marker = file[i * 0x30u64 + 0x2Fu64]
+        let v: u8 = ((marker.to_u64() + 0x100u64 - ((i + 1u64) & 0xFFu64)) & 0xFFu64).to_u8()
+        // Each marker byte is one Unicode scalar in fm1-emu's Rust String; encode it as UTF-8.
+        if v < 0x80u8 {
+            out.push_byte(v)
+        } else {
+            let hi: u8 = 0xC0u8 | (v >> 6)
+            let lo: u8 = 0x80u8 | (v & 0x3Fu8)
+            out.push_byte(hi)
+            out.push_byte(lo)
+        }
+        i = i + 1u64
+    }
+    Container { blocks: n, identity: std.text.from_utf8_lossy(out.view_of()) }
+}
