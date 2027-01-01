@@ -1,0 +1,3290 @@
+// Step-2b agent operations: open, run, step, state, memory, disassemble,
+// breakpoint, close. Each is a thin layer over session files and the CPU.
+
+namespace emulator
+
+pub const OP_DEFAULT_STEPS: u64 = 1000000u64
+pub const MEMORY_DEFAULT_LEN: u64 = 16u64
+pub const MEMORY_INLINE_CAP: u64 = 256u64
+pub const MEMORY_MAX_LEN: u64 = 1048576u64
+pub const MEMORY_SEARCH_CAP: u64 = 32u64
+pub const DISASM_DEFAULT_COUNT: u64 = 8u64
+pub const DISASM_MAX_COUNT: u64 = 96u64
+pub const STATE_DISASM_COUNT: u64 = 4u64
+pub const STEP_OVER_LIMIT: u64 = 1000000u64
+pub const RUN_WALL_LIMIT_NS: u64 = 30000000000u64
+pub const RESULT_LIST_CAP: u64 = 64u64
+
+// ---------------------------------------------------------------------------
+// Small formatting/parsing helpers.
+
+pub fn hex_width(v: u64, width: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_hex(v, width, std.enc.Case.Lower)
+    b.finish()
+}
+
+pub fn hex_u8(v: u8) -> str {
+    "0x${hex_width(v.to_u64(), 2u64)}"
+}
+
+pub fn hex64_u64(v: u64) -> str {
+    "0x${hex_width(v, 16u64)}"
+}
+
+pub fn hex_bytes(bytes: [u8]) -> str {
+    let out = "0123456789abcdef"
+    let s = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if i > 0u64 {
+            s.push_byte(32u8)
+        }
+        let b: u8 = bytes[i]
+        let hi: u8 = b / 16u8
+        let lo: u8 = b & 15u8
+        s.push_byte(out.byte(hi.to_u64()))
+        s.push_byte(out.byte(lo.to_u64()))
+        i += 1u64
+    }
+    s.to_str() ?? ""
+}
+
+pub fn parse_u64_dec(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    let parsed: u64 = try { std.text.parse_u64(s)? } catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(parsed)
+}
+
+pub fn parse_u64_any(s: str) -> Option<u64> {
+    let t: str = s
+    if t.starts_with("0x") || t.starts_with("0X") {
+        let hex: str = t[2..t.len()]
+        if hex.is_empty() {
+            return .None
+        }
+        let v: u64 = 0u64
+        let i: u64 = 0u64
+        while i < hex.len() {
+            let b: u8 = hex.byte(i)
+            let d: u64 = if b >= 48u8 && b <= 57u8 {
+                (b - 48u8).to_u64()
+            } else if b >= 97u8 && b <= 102u8 {
+                (b - 87u8).to_u64()
+            } else if b >= 65u8 && b <= 70u8 {
+                (b - 55u8).to_u64()
+            } else {
+                return .None
+            }
+            if v > (0xFFFFFFFFFFFFFFFFu64 - d) / 16u64 {
+                return .None
+            }
+            v = v * 16u64 + d
+            i += 1u64
+        }
+        .Some(v)
+    } else {
+        parse_u64_dec(t)
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some((b - 48u8))
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some((b - 87u8))
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some((b - 55u8))
+    } else {
+        .None
+    }
+}
+
+pub fn parse_hex_bytes(s: str) -> Option<Vec<u8>> {
+    let t: str = s
+    if t.starts_with("0x") || t.starts_with("0X") {
+        t = t[2..t.len()]
+    }
+    let nibs = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b == 32u8 || b == 9u8 || b == 95u8 || b == 44u8 {
+            // spaces, tabs, '_' and ',' separate bytes
+        } else {
+            match hex_nibble(b) {
+                .Some(n) => { nibs.push(n) }
+                .None => { return .None }
+            }
+        }
+        i += 1u64
+    }
+    if nibs.is_empty() || (nibs.len() & 1u64) != 0u64 {
+        return .None
+    }
+    let out = Vec.new<u8>()
+    let j: u64 = 0u64
+    while j < nibs.len() {
+        let hi: u8 = nibs[j]
+        let lo: u8 = nibs[j + 1u64]
+        out.push(hi * 16u8 + lo)
+        j += 2u64
+    }
+    .Some(out)
+}
+
+pub fn emit_json<T: std.Json>(value: T) needs { std.sys.Stdio } {
+    let text: str = std.json.encode<T>(value)
+    let _a: bool = say(text)
+    let _b: bool = say("\n")
+}
+
+fn bus_has_byte(bus: cpu.RamBus, addr: u32) -> bool {
+    let ro: u32 = addr.wrapping_sub(bus.ram_base)
+    if ro.to_u64() < bus.ram.len() {
+        return true
+    }
+    let xo: u32 = addr.wrapping_sub(bus.xip_base)
+    xo.to_u64() < bus.xip.len()
+}
+
+@overflow(wrap)
+pub fn bus_read_byte(bus: cpu.RamBus, addr: u32) -> Option<u8> {
+    let ro: u32 = addr.wrapping_sub(bus.ram_base)
+    if ro.to_u64() < bus.ram.len() {
+        return .Some(bus.ram[ro.to_u64()])
+    }
+    let xo: u32 = addr.wrapping_sub(bus.xip_base)
+    if xo.to_u64() < bus.xip.len() {
+        return .Some(bus.xip[xo.to_u64()])
+    }
+    .None
+}
+
+@overflow(wrap)
+fn win_byte(win: u64, i: u64) -> u8 {
+    ((win >> (i * 8u64)) & 0xFFu64).to_u8()
+}
+
+// ---------------------------------------------------------------------------
+// Disassembly units.
+
+@derive(std.Json)
+pub struct DisasmItem {
+    pub addr: str
+    pub length: u64
+    pub bytes: str
+    pub text: str
+    pub form: str
+    pub pair: bool
+}
+
+// One semantic unit (a pair is one item, with both halves in bytes/text).
+pub fn disasm_unit(mut bus: cpu.RamBus, pc: u32) -> Option<DisasmItem> {
+    let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
+    let win: u64 = parts.2
+    let dec: isa.Decoded = try { isa.decode_window(win)? } catch { isa.DecodeError { .. } => {
+        return .None
+    } }
+    let total: u64 = dec.length.to_u64()
+    let text: str = isa.format(dec)
+    let pair: bool = isa.form_is_pair(dec.form)
+    let pwin: u64 = 0u64
+    let mut_text: str = text.clone()
+    if pair {
+        let partner_pc: u32 = pc.wrapping_add(dec.length.to_u32())
+        let pparts: (u32, u32, u64) = cpu.fetch_window(mut bus, partner_pc)
+        let pwin2: u64 = pparts.2
+        let pdec: isa.Decoded = try { isa.decode_window(pwin2)? } catch { isa.DecodeError { .. } => {
+            return .None
+        } }
+        pwin = pwin2
+        mut_text = "${text} ; ${isa.format(pdec)}"
+        total = total + pdec.length.to_u64()
+    }
+    let raw = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < total {
+        if i < 6u64 {
+            raw.push(win_byte(win, i))
+        } else {
+            raw.push(win_byte(pwin, i - 6u64))
+        }
+        i += 1u64
+    }
+    .Some(DisasmItem {
+        addr: hex32(pc),
+        length: total,
+        bytes: hex_bytes(raw.view_of()),
+        text: mut_text.clone(),
+        form: isa.form_id(dec.form),
+        pair: pair,
+    })
+}
+
+fn disasm_sequence(mut bus: cpu.RamBus, start: u32, count: u64) -> (Vec<DisasmItem>, str) {
+    let items = Vec.new<DisasmItem>()
+    let addr: u32 = start
+    let err: str = ""
+    let k: u64 = 0u64
+    while k < count {
+        match disasm_unit(mut bus, addr) {
+            .Some(item) => {
+                let item_len: u8 = item.length.to_u8()
+                items.push(item)
+                addr = addr.wrapping_add(item_len.to_u32())
+                k += 1u64
+            }
+            .None => {
+                err = "cannot decode instruction at ${hex32(addr)}"
+                break
+            }
+        }
+    }
+    (items, err)
+}
+
+// ---------------------------------------------------------------------------
+// Operation result structs (all include cycle + state_hash).
+
+@derive(std.Json)
+pub struct OpenResult {
+    pub session: str
+    pub dir: str
+    pub firmware: str
+    pub firmware_hash: str
+    pub kind: str
+    pub entry: str
+    pub profile: str
+    pub core: u64
+    pub pc: str
+    pub cycle: u64
+    pub ms: f64
+    pub state_hash: str
+    pub firmware_bytes: u64
+    pub breakpoints: u64
+    pub next: Vec<str>
+}
+
+@derive(std.Json)
+pub struct BreakpointHit {
+    pub id: u64
+    pub kind: str
+    pub addr: str
+    pub hits: u64
+    pub reason: str
+    pub pc: str
+}
+
+@derive(std.Json)
+pub struct RunOpResult {
+    pub session: str
+    pub stopped: str
+    pub summary: str
+    pub core: u64
+    pub pc: str
+    pub cycle: u64
+    pub ms: f64
+    pub state_hash: str
+    pub profile: str
+    pub steps: u64,
+    pub gap: bool,
+    pub unknown_accesses: UnknownSummary,
+    pub exceptions: Vec<ExceptionInfo>,
+    pub exceptions_omitted: u64,
+    pub errors: Vec<ErrorInfo>,
+    @std.Json(omit_empty) pub breakpoint: Option<BreakpointHit>,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct StepOpResult {
+    pub session: str
+    pub stopped: str
+    pub summary: str,
+    pub core: u64,
+    pub from_pc: str,
+    pub pc: str,
+    pub steps: u64,
+    pub requested: u64,
+    pub cycle: u64,
+    pub ms: f64,
+    pub state_hash: str,
+    pub profile: str,
+    pub gap: bool,
+    pub next_disasm: str,
+    pub next_form: str,
+    pub exceptions: Vec<ExceptionInfo>,
+    pub exceptions_omitted: u64,
+    pub errors: Vec<ErrorInfo>,
+    pub unknown_accesses: UnknownSummary,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct PendingExceptionInfo {
+    pub due_insn: u64,
+    pub kind: u8,
+    pub name: str,
+    pub culprit_pc: str,
+    pub reason: str,
+    @std.Json(omit_empty) pub addr: str,
+}
+
+@derive(std.Json)
+pub struct StateOpResult {
+    pub session: str,
+    pub core: u64,
+    pub mode: str,
+    pub pc: str,
+    pub r0: str, pub r1: str, pub r2: str, pub r3: str,
+    pub r4: str, pub r5: str, pub r6: str, pub r7: str,
+    pub r8: str, pub r9: str, pub r10: str, pub r11: str,
+    pub r12: str, pub r13: str, pub r14: str, pub r15: str,
+    pub sp: str,
+    pub ssp: str,
+    pub usp: str,
+    pub rets: str,
+    pub flags: str,
+    pub n: bool,
+    pub z: bool,
+    pub c: bool,
+    pub v: bool,
+    pub icfg: str,
+    pub ie: bool,
+    pub user: bool,
+    pub insn_count: u64,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub firmware: FirmwareInfo,
+    pub breakpoints: Vec<Breakpoint>,
+    pub breakpoints_total: u64,
+    pub pending_exceptions: Vec<PendingExceptionInfo>,
+    pub pending_exceptions_omitted: u64,
+    pub next_disasm: Vec<DisasmItem>,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct MemoryMatch {
+    pub addr: str,
+    pub bytes: str,
+}
+
+@derive(std.Json)
+pub struct MemoryOpResult {
+    pub session: str,
+    pub mode: str,
+    @std.Json(omit_empty) pub addr: str,
+    @std.Json(omit_empty) pub bytes: str,
+    pub length: u64,
+    pub total: u64,
+    pub inline_length: u64,
+    @std.Json(omit_empty) pub path: str,
+    @std.Json(omit_empty) pub note: str,
+    @std.Json(omit_empty) pub pattern: str,
+    pub truncated: bool,
+    @std.Json(omit_empty) pub matches: Vec<MemoryMatch>,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct DisassembleOpResult {
+    pub session: str,
+    pub at: str,
+    pub count: u64,
+    pub items: Vec<DisasmItem>,
+    @std.Json(omit_empty) pub note: str,
+    @std.Json(omit_empty) pub error: str,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct BreakpointOpResult {
+    pub session: str,
+    pub action: str,
+    pub breakpoints: Vec<Breakpoint>,
+    pub total: u64,
+    pub removed: u64,
+    @std.Json(omit_empty) pub note: str,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct CloseResult {
+    pub session: str,
+    pub dir: str,
+    pub closed: bool,
+    pub cycle: u64,
+    pub state_hash: str,
+    pub note: str,
+    pub next: Vec<str>,
+}
+
+// ---------------------------------------------------------------------------
+// Command-line option structs and parsers.
+
+pub struct OpenOptions {
+    pub firmware: str,
+    pub session: Option<str>,
+    pub raw: bool,
+    pub has_entry: bool,
+    pub entry: u32,
+    pub profile: str,
+    pub json: bool,
+}
+
+pub enum OpenParse {
+    Help
+    Usage { message: str }
+    Go { options: OpenOptions }
+}
+
+pub fn parse_open_args(args: [str]) -> OpenParse {
+    let firmware: str = ""
+    let have_firmware: bool = false
+    let session: Option<str> = .None
+    let used_session: bool = false
+    let used_name: bool = false
+    let raw: bool = false
+    let json: bool = false
+    let profile: str = PROFILE_COMPAT_240
+    let has_entry: bool = false
+    let entry: u32 = 0u32
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return OpenParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--raw" {
+            raw = true
+        } else if a == "--entry" || a.starts_with("--entry=") {
+            let v: str = ""
+            if a == "--entry" {
+                if i + 1u64 >= n {
+                    return OpenParse.Usage { message: "--entry needs a hex address such as 0x02000120" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_hex_u32(v) {
+                .Some(x) => {
+                    entry = x
+                    has_entry = true
+                }
+                .None => {
+                    return OpenParse.Usage { message: "invalid --entry '$v': expected a 32-bit hex address such as 0x02000120" }
+                }
+            }
+        } else if a == "--profile" || a.starts_with("--profile=") {
+            let v: str = ""
+            if a == "--profile" {
+                if i + 1u64 >= n {
+                    return OpenParse.Usage { message: "--profile needs a profile name (step 2b supports compat-240)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            if v != PROFILE_COMPAT_240 {
+                return OpenParse.Usage { message: "unsupported profile '$v'; step 2b supports only compat-240" }
+            }
+            profile = PROFILE_COMPAT_240
+        } else if a == "--session" || a.starts_with("--session=") || a == "--name" || a.starts_with("--name=") {
+            let is_name: bool = a == "--name" || a.starts_with("--name=")
+            if is_name {
+                if used_name {
+                    return OpenParse.Usage { message: "session name given twice; pass --session NAME once" }
+                }
+                used_name = true
+            } else {
+                if used_session {
+                    return OpenParse.Usage { message: "session name given twice; pass --session NAME once" }
+                }
+                used_session = true
+            }
+            if used_session && used_name {
+                return OpenParse.Usage { message: "--session and --name are aliases; pass only one" }
+            }
+            let v: str = ""
+            if a == "--session" || a == "--name" {
+                if i + 1u64 >= n {
+                    return OpenParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else if is_name {
+                v = a[7..a.len()]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return OpenParse.Usage { message: "unknown option '$a'" }
+        } else if have_firmware {
+            return OpenParse.Usage { message: "unexpected argument '$a' (only one FIRMWARE is allowed)" }
+        } else {
+            firmware = a.clone()
+            have_firmware = true
+        }
+        i += 1u64
+    }
+    if !have_firmware {
+        return OpenParse.Usage { message: "missing <FIRMWARE> (.fwsc package or raw binary with --raw)" }
+    }
+    OpenParse.Go {
+        options: OpenOptions {
+            firmware: firmware,
+            session: session,
+            raw: raw,
+            has_entry: has_entry,
+            entry: entry,
+            profile: profile,
+            json: json,
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum RunCond {
+    Limit
+    Ms
+    Pc { addr: u32 }
+    Fault
+    Write { addr: u32 }
+    Breakpoint
+}
+
+pub fn run_cond_name(cond: RunCond) -> str {
+    match cond {
+        RunCond.Limit => "limit",
+        RunCond.Ms => "ms",
+        RunCond.Pc { .. } => "pc",
+        RunCond.Fault => "fault",
+        RunCond.Write { .. } => "write",
+        RunCond.Breakpoint => "breakpoint",
+    }
+}
+
+pub struct RunOpOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub cond: RunCond
+    pub cond_text: str
+    pub steps: Option<u64>
+    pub ms: Option<u64>
+}
+
+pub enum RunOpParse {
+    Help
+    Usage { message: str }
+    Go { options: RunOpOptions }
+}
+
+pub fn parse_run_op_args(args: [str]) -> RunOpParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let cond: RunCond = .Limit
+    let cond_text: str = "limit"
+    let steps: Option<u64> = .None
+    let ms: Option<u64> = .None
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return RunOpParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return RunOpParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--until" || a.starts_with("--until=") {
+            let v: str = ""
+            if a == "--until" {
+                if i + 1u64 >= n {
+                    return RunOpParse.Usage { message: "--until needs a condition; try ms, pc=HEX, fault, write=HEX, breakpoint" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            cond_text = v.clone()
+            if v == "ms" {
+                cond = RunCond.Ms
+            } else if v == "fault" || v == "failure" {
+                cond = RunCond.Fault
+            } else if v == "breakpoint" {
+                cond = RunCond.Breakpoint
+            } else if v.starts_with("pc=") {
+                let rest: str = v[3..v.len()]
+                match parse_hex_u32(rest) {
+                    .Some(x) => { cond = RunCond.Pc { addr: x } }
+                    .None => {
+                        return RunOpParse.Usage { message: "invalid --until pc address '$rest': expected a 32-bit hex address such as 0x02000120" }
+                    }
+                }
+            } else if v.starts_with("write=") {
+                let rest: str = v[6..v.len()]
+                match parse_hex_u32(rest) {
+                    .Some(x) => { cond = RunCond.Write { addr: x } }
+                    .None => {
+                        return RunOpParse.Usage { message: "invalid --until write address '$rest': expected a 32-bit hex address such as 0x01c00100" }
+                    }
+                }
+            } else {
+                return RunOpParse.Usage { message: "unknown --until condition '$v'; try ms, pc=HEX, fault, write=HEX, breakpoint" }
+            }
+        } else if a == "--steps" || a.starts_with("--steps=") || a == "--max-steps" || a.starts_with("--max-steps=") {
+            let is_max: bool = a == "--max-steps" || a.starts_with("--max-steps=")
+            let v: str = ""
+            if a == "--steps" || a == "--max-steps" {
+                if i + 1u64 >= n {
+                    return RunOpParse.Usage { message: "--steps needs a non-negative integer" }
+                }
+                i += 1u64
+                v = args[i]
+            } else if is_max {
+                v = a[12..a.len()]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => { steps = .Some(x) }
+                .None => {
+                    return RunOpParse.Usage { message: "invalid --steps '$v': expected a non-negative integer" }
+                }
+            }
+        } else if a == "--ms" || a.starts_with("--ms=") || a == "--max-ms" || a.starts_with("--max-ms=") {
+            let is_max: bool = a == "--max-ms" || a.starts_with("--max-ms=")
+            let v: str = ""
+            if a == "--ms" || a == "--max-ms" {
+                if i + 1u64 >= n {
+                    return RunOpParse.Usage { message: "--ms needs a non-negative integer" }
+                }
+                i += 1u64
+                v = args[i]
+            } else if is_max {
+                v = a[9..a.len()]
+            } else {
+                v = a[5..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x > MAX_MS {
+                        return RunOpParse.Usage { message: "--ms $x is too large (max $MAX_MS)" }
+                    }
+                    ms = .Some(x)
+                }
+                .None => {
+                    return RunOpParse.Usage { message: "invalid --ms '$v': expected a non-negative integer" }
+                }
+            }
+        } else if a.starts_with("-") {
+            return RunOpParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return RunOpParse.Usage { message: "unexpected argument '$a' (session run takes no FILE; use 'fm1 open FILE' first)" }
+        }
+        i += 1u64
+    }
+    RunOpParse.Go {
+        options: RunOpOptions {
+            session: session,
+            json: json,
+            cond: cond,
+            cond_text: cond_text,
+            steps: steps,
+            ms: ms,
+        }
+    }
+}
+
+pub struct StepOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub count: u64
+    pub has_count: bool
+    pub over: bool
+    pub out: bool
+}
+
+pub enum StepParse {
+    Help
+    Usage { message: str }
+    Go { options: StepOptions }
+}
+
+pub fn parse_step_args(args: [str]) -> StepParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let count: u64 = 1u64
+    let has_count: bool = false
+    let over: bool = false
+    let out: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return StepParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--over" {
+            over = true
+        } else if a == "--out" {
+            out = true
+        } else if a == "--back" || a.starts_with("--back=") {
+            return StepParse.Usage { message: "--back is not supported yet (rewind arrives in step 5); use run or step forward" }
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return StepParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--count" || a.starts_with("--count=") {
+            let v: str = ""
+            if a == "--count" {
+                if i + 1u64 >= n {
+                    return StepParse.Usage { message: "--count needs a positive integer (default 1)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x == 0u64 {
+                        return StepParse.Usage { message: "--count must be at least 1" }
+                    }
+                    count = x
+                    has_count = true
+                }
+                .None => {
+                    return StepParse.Usage { message: "invalid --count '$v': expected a positive integer" }
+                }
+            }
+        } else if a.starts_with("-") {
+            return StepParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return StepParse.Usage { message: "unexpected argument '$a'" }
+        }
+        i += 1u64
+    }
+    if over && out {
+        return StepParse.Usage { message: "--over and --out are mutually exclusive" }
+    }
+    if (over || out) && has_count {
+        return StepParse.Usage { message: "--over and --out take no --count" }
+    }
+    StepParse.Go {
+        options: StepOptions {
+            session: session,
+            json: json,
+            count: count,
+            has_count: has_count,
+            over: over,
+            out: out,
+        }
+    }
+}
+
+pub struct SimpleOptions {
+    pub session: Option<str>
+    pub json: bool
+}
+
+pub enum SimpleParse {
+    Help
+    Usage { message: str }
+    Go { options: SimpleOptions }
+}
+
+fn parse_simple_args(args: [str], cmd: str) -> SimpleParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return SimpleParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return SimpleParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return SimpleParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return SimpleParse.Usage { message: "unexpected argument '$a' ($cmd takes no positional arguments)" }
+        }
+        i += 1u64
+    }
+    SimpleParse.Go { options: SimpleOptions { session: session, json: json } }
+}
+
+pub fn parse_state_args(args: [str]) -> SimpleParse {
+    parse_simple_args(args, "state")
+}
+
+pub fn parse_close_args(args: [str]) -> SimpleParse {
+    parse_simple_args(args, "close")
+}
+
+pub struct MemoryOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub addr: Option<u32>
+    pub len: Option<u64>
+    pub write_addr: Option<u32>
+    pub data: Vec<u8>
+    pub has_data: bool,
+    pub value: Option<u64>,
+    pub width: u64,
+    pub has_width: bool,
+    pub search: Vec<u8>,
+    pub has_search: bool,
+}
+
+pub enum MemoryParse {
+    Help
+    Usage { message: str }
+    Go { options: MemoryOptions }
+}
+
+pub fn parse_memory_args(args: [str]) -> MemoryParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let addr: Option<u32> = .None
+    let len: Option<u64> = .None
+    let write_addr: Option<u32> = .None
+    let data: Vec<u8> = Vec.new<u8>()
+    let has_data: bool = false
+    let value: Option<u64> = .None
+    let width: u64 = 0u64
+    let has_width: bool = false
+    let search: Vec<u8> = Vec.new<u8>()
+    let has_search: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return MemoryParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--addr" || a.starts_with("--addr=") {
+            let v: str = ""
+            if a == "--addr" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--addr needs a hex address such as 0x01c00100" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[7..a.len()]
+            }
+            match parse_hex_u32(v) {
+                .Some(x) => { addr = .Some(x) }
+                .None => {
+                    return MemoryParse.Usage { message: "invalid --addr '$v': expected a 32-bit hex address such as 0x01c00100" }
+                }
+            }
+        } else if a == "--write" || a.starts_with("--write=") {
+            let v: str = ""
+            if a == "--write" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--write needs a hex address such as 0x01c00100" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_hex_u32(v) {
+                .Some(x) => { write_addr = .Some(x) }
+                .None => {
+                    return MemoryParse.Usage { message: "invalid --write address '$v': expected a 32-bit hex address such as 0x01c00100" }
+                }
+            }
+        } else if a == "--len" || a.starts_with("--len=") {
+            let v: str = ""
+            if a == "--len" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--len needs a positive integer (default 16)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x == 0u64 {
+                        return MemoryParse.Usage { message: "--len must be at least 1 (default 16)" }
+                    }
+                    if x > MEMORY_MAX_LEN {
+                        return MemoryParse.Usage { message: "--len $x is too large (max $MEMORY_MAX_LEN bytes; read in chunks)" }
+                    }
+                    len = .Some(x)
+                }
+                .None => {
+                    return MemoryParse.Usage { message: "invalid --len '$v': expected a positive integer" }
+                }
+            }
+        } else if a == "--bytes" || a.starts_with("--bytes=") {
+            let v: str = ""
+            if a == "--bytes" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--bytes needs hex bytes such as de ad be ef or deadbeef" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_hex_bytes(v) {
+                .Some(b) => {
+                    data = b
+                    has_data = true
+                }
+                .None => {
+                    return MemoryParse.Usage { message: "invalid --bytes '$v': expected an even number of hex digits (e.g. deadbeef or 'de ad be ef')" }
+                }
+            }
+        } else if a == "--value" || a.starts_with("--value=") {
+            let v: str = ""
+            if a == "--value" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--value needs a non-negative integer (decimal or 0x hex)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_any(v) {
+                .Some(x) => { value = .Some(x) }
+                .None => {
+                    return MemoryParse.Usage { message: "invalid --value '$v': expected a non-negative integer such as 42 or 0x2a" }
+                }
+            }
+        } else if a == "--width" || a.starts_with("--width=") {
+            let v: str = ""
+            if a == "--width" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--width needs 1, 2 or 4" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x != 1u64 && x != 2u64 && x != 4u64 {
+                        return MemoryParse.Usage { message: "--width must be 1, 2 or 4 (got $v)" }
+                    }
+                    width = x
+                    has_width = true
+                }
+                .None => {
+                    return MemoryParse.Usage { message: "invalid --width '$v': expected 1, 2 or 4" }
+                }
+            }
+        } else if a == "--search" || a.starts_with("--search=") {
+            let v: str = ""
+            if a == "--search" {
+                if i + 1u64 >= n {
+                    return MemoryParse.Usage { message: "--search needs hex bytes such as deadbeef" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[9..a.len()]
+            }
+            match parse_hex_bytes(v) {
+                .Some(b) => {
+                    search = b
+                    has_search = true
+                }
+                .None => {
+                    return MemoryParse.Usage { message: "invalid --search '$v': expected an even number of hex digits (e.g. deadbeef or 'de ad be ef')" }
+                }
+            }
+        } else if a.starts_with("-") {
+            return MemoryParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return MemoryParse.Usage { message: "unexpected argument '$a'" }
+        }
+        i += 1u64
+    }
+    if has_search {
+        if write_addr.is_some() || has_data || value.is_some() || addr.is_some() || len.is_some() {
+            return MemoryParse.Usage { message: "--search scans all RAM and XIP and cannot be combined with --addr, --len, --write, --bytes or --value" }
+        }
+    }
+    if write_addr.is_some() {
+        if has_data && value.is_some() {
+            return MemoryParse.Usage { message: "memory --write needs either --bytes HEX or --value N --width 1|2|4, not both" }
+        }
+        if !has_data && value.is_none() {
+            return MemoryParse.Usage { message: "memory --write HEX needs --bytes HEX or --value N --width 1|2|4" }
+        }
+        if has_data {
+            if has_width {
+                return MemoryParse.Usage { message: "--width applies to --value, not --bytes (the byte count comes from --bytes)" }
+            }
+        } else {
+            if !has_width {
+                return MemoryParse.Usage { message: "--value needs --width 1, 2 or 4" }
+            }
+        }
+        if addr.is_some() || len.is_some() {
+            return MemoryParse.Usage { message: "--write ADDR is the write target; do not combine it with --addr or --len" }
+        }
+    } else {
+        if has_data {
+            return MemoryParse.Usage { message: "--bytes needs --write HEX (the address) to say where to write" }
+        }
+        if value.is_some() || has_width {
+            return MemoryParse.Usage { message: "--value/--width need --write HEX (the address) to say where to write" }
+        }
+    }
+    MemoryParse.Go {
+        options: MemoryOptions {
+            session: session,
+            json: json,
+            addr: addr,
+            len: len,
+            write_addr: write_addr,
+            data: data,
+            has_data: has_data,
+            value: value,
+            width: width,
+            has_width: has_width,
+            search: search,
+            has_search: has_search,
+        }
+    }
+}
+
+pub struct DisassembleOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub at: Option<u32>
+    pub count: u64
+    pub count_given: u64
+}
+
+pub enum DisassembleParse {
+    Help
+    Usage { message: str }
+    Go { options: DisassembleOptions }
+}
+
+pub fn parse_disassemble_args(args: [str]) -> DisassembleParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let at: Option<u32> = .None
+    let count: u64 = DISASM_DEFAULT_COUNT
+    let count_given: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return DisassembleParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return DisassembleParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--at" || a.starts_with("--at=") {
+            let v: str = ""
+            if a == "--at" {
+                if i + 1u64 >= n {
+                    return DisassembleParse.Usage { message: "--at needs a hex address such as 0x02000120" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[5..a.len()]
+            }
+            match parse_hex_u32(v) {
+                .Some(x) => { at = .Some(x) }
+                .None => {
+                    return DisassembleParse.Usage { message: "invalid --at '$v': expected a 32-bit hex address such as 0x02000120" }
+                }
+            }
+        } else if a == "--count" || a.starts_with("--count=") {
+            let v: str = ""
+            if a == "--count" {
+                if i + 1u64 >= n {
+                    return DisassembleParse.Usage { message: "--count needs a positive integer (default 8)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x == 0u64 {
+                        return DisassembleParse.Usage { message: "--count must be at least 1 (default 8)" }
+                    }
+                    count_given = x
+                    count = if x > DISASM_MAX_COUNT { DISASM_MAX_COUNT } else { x }
+                }
+                .None => {
+                    return DisassembleParse.Usage { message: "invalid --count '$v': expected a positive integer" }
+                }
+            }
+        } else if a.starts_with("-") {
+            return DisassembleParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return DisassembleParse.Usage { message: "unexpected argument '$a'" }
+        }
+        i += 1u64
+    }
+    DisassembleParse.Go {
+        options: DisassembleOptions {
+            session: session,
+            json: json,
+            at: at,
+            count: count,
+            count_given: count_given,
+        }
+    }
+}
+
+pub struct BreakpointOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub adds: Vec<str>
+    pub removes: Vec<str>
+    pub list: bool
+    pub clear: bool
+}
+
+pub enum BreakpointParse {
+    Help
+    Usage { message: str }
+    Go { options: BreakpointOptions }
+}
+
+pub fn parse_breakpoint_args(args: [str]) -> BreakpointParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let adds = Vec.new<str>()
+    let removes = Vec.new<str>()
+    let list: bool = false
+    let clear: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return BreakpointParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--list" {
+            list = true
+        } else if a == "--clear" {
+            clear = true
+        } else if a == "--add" || a.starts_with("--add=") {
+            let v: str = ""
+            if a == "--add" {
+                if i + 1u64 >= n {
+                    return BreakpointParse.Usage { message: "--add needs exec:HEX, write:HEX or read:HEX (e.g. exec:0x02000120)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            adds.push(v.clone())
+        } else if a == "--remove" || a.starts_with("--remove=") {
+            let v: str = ""
+            if a == "--remove" {
+                if i + 1u64 >= n {
+                    return BreakpointParse.Usage { message: "--remove needs a breakpoint id or hex address" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[9..a.len()]
+            }
+            removes.push(v.clone())
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return BreakpointParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return BreakpointParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return BreakpointParse.Usage { message: "unexpected argument '$a'" }
+        }
+        i += 1u64
+    }
+    if !adds.is_empty() && !removes.is_empty() {
+        return BreakpointParse.Usage { message: "use --add or --remove in separate commands, not both" }
+    }
+    if clear && (!adds.is_empty() || !removes.is_empty()) {
+        return BreakpointParse.Usage { message: "--clear alone removes every breakpoint; do not combine it with --add or --remove" }
+    }
+    if list && (clear || !adds.is_empty() || !removes.is_empty()) {
+        return BreakpointParse.Usage { message: "--list alone lists breakpoints; do not combine it with --add, --remove or --clear" }
+    }
+    BreakpointParse.Go {
+        options: BreakpointOptions {
+            session: session,
+            json: json,
+            adds: adds,
+            removes: removes,
+            list: list,
+            clear: clear,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bus wrapper that observes reads/writes for breakpoints and --until write.
+
+pub struct Watch {
+    pub id: u64,
+    pub kind: str,
+    pub is_write: bool,
+    pub addr: u32,
+}
+
+pub struct WatchHit {
+    pub found: bool,
+    pub id: u64,
+    pub kind: str,
+    pub is_write: bool,
+    pub addr: u32,
+    pub width: u8,
+    pub value: u32,
+    pub pc: u32,
+}
+
+pub struct WatchBus {
+    pub bus: cpu.RamBus,
+    pub watches: Vec<Watch>,
+    pub hit: WatchHit,
+}
+
+pub fn watch_bus_new(move bus: cpu.RamBus, move watches: Vec<Watch>) -> WatchBus {
+    WatchBus {
+        bus: bus,
+        watches: watches,
+        hit: WatchHit {
+            found: false,
+            id: 0u64,
+            kind: "",
+            is_write: false,
+            addr: 0u32,
+            width: 0u8,
+            value: 0u32,
+            pc: 0u32,
+        },
+    }
+}
+
+fn watch_effective(addr: u32, width: u8) -> u32 {
+    if width == 2u8 {
+        addr & 0xFFFFFFFEu32
+    } else if width == 4u8 {
+        addr & 0xFFFFFFFCu32
+    } else {
+        addr
+    }
+}
+
+fn watch_note(mut b: WatchBus, is_write: bool, addr: u32, width: u8, value: u32) {
+    if b.hit.found {
+        return
+    }
+    let aligned: u32 = watch_effective(addr, width)
+    let i: u64 = 0u64
+    while i < b.watches.len() {
+        let w: Watch = b.watches[i]
+        if w.is_write == is_write && (w.addr == addr || w.addr == aligned) {
+            b.hit = WatchHit {
+                found: true,
+                id: w.id,
+                kind: w.kind.clone(),
+                is_write: is_write,
+                addr: w.addr,
+                width: width,
+                value: value,
+                pc: b.bus.last_pc,
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+impl cpu.Bus for WatchBus {
+    fn set_pc(mut b: WatchBus, pc: u32) {
+        b.bus.set_pc(pc)
+    }
+
+    fn read8(mut b: WatchBus, addr: u32) -> u8 {
+        watch_note(mut b, false, addr, 1u8, 0u32)
+        b.bus.read8(addr)
+    }
+
+    fn read16(mut b: WatchBus, addr: u32) -> u16 {
+        watch_note(mut b, false, addr, 2u8, 0u32)
+        b.bus.read16(addr)
+    }
+
+    fn read32(mut b: WatchBus, addr: u32) -> u32 {
+        watch_note(mut b, false, addr, 4u8, 0u32)
+        b.bus.read32(addr)
+    }
+
+    fn write8(mut b: WatchBus, addr: u32, value: u8) {
+        watch_note(mut b, true, addr, 1u8, value.to_u32())
+        b.bus.write8(addr, value)
+    }
+
+    fn write16(mut b: WatchBus, addr: u32, value: u16) {
+        watch_note(mut b, true, addr, 2u8, value.to_u32())
+        b.bus.write16(addr, value)
+    }
+
+    fn write32(mut b: WatchBus, addr: u32, value: u32) {
+        watch_note(mut b, true, addr, 4u8, value)
+        b.bus.write32(addr, value)
+    }
+
+    fn fetch32(mut b: WatchBus, addr: u32) -> u32 {
+        b.bus.fetch32(addr)
+    }
+
+    fn idle(mut b: WatchBus) {
+        b.bus.idle()
+    }
+
+    fn raise_exception(mut b: WatchBus, cause: u32, culprit_pc: u32, reported_pc: u32) {
+        b.bus.raise_exception(cause, culprit_pc, reported_pc)
+    }
+
+    fn alignment_traps(b: WatchBus, addr: u32, width: u8) -> bool {
+        b.bus.alignment_traps(addr, width)
+    }
+
+    fn note_code_write(mut b: WatchBus, addr: u32, width: u8) {
+        b.bus.note_code_write(addr, width)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared result helpers.
+
+pub fn pending_exception_info_op(e: cpu.PendingException) -> ExceptionInfo {
+    let addr: str = if e.kind == cpu.EXC_MISALIGNED_16 || e.kind == cpu.EXC_MISALIGNED_32 {
+        hex32(e.addr)
+    } else {
+        ""
+    }
+    ExceptionInfo {
+        cause: cpu.exception_emu_mask(e.kind),
+        name: exception_name(e.kind),
+        kind: e.kind,
+        reason: "${exception_reason(e)} (pending, not yet delivered at stop)",
+        culprit_pc: hex32(e.pc),
+        reported_pc: "",
+        addr: addr,
+    }
+}
+
+fn state_next_disasm(mut bus: cpu.RamBus, pc: u32) -> Vec<DisasmItem> {
+    let items = Vec.new<DisasmItem>()
+    let cur: u32 = pc
+    let k: u64 = 0u64
+    while k < STATE_DISASM_COUNT {
+        match disasm_unit(mut bus, cur) {
+            .Some(it) => {
+                let l: u8 = it.length.to_u8()
+                items.push(it)
+                cur = cur.wrapping_add(l.to_u32())
+                k += 1u64
+            }
+            .None => {
+                break
+            }
+        }
+    }
+    items
+}
+
+pub fn format_disasm_item(it: DisasmItem) -> str {
+    "${it.addr}: ${it.bytes}  ${it.text}"
+}
+
+fn next_disasm_at(mut bus: cpu.RamBus, pc: u32) -> (str, str) {
+    match disasm_unit(mut bus, pc) {
+        .Some(it) => (format_disasm_item(it), it.form.clone())
+        .None => ("${hex32(pc)}: <undecodable>".clone(), ""),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Run loop.
+
+struct RunLoopResult {
+    stopped: str,
+    summary: str,
+    errors: Vec<ErrorInfo>,
+    exceptions: Vec<ExceptionInfo>,
+    exceptions_omitted: u64,
+    steps: u64,
+    bp_id: u64,
+    bp_kind: str,
+    bp_addr: str,
+    bp_reason: str,
+}
+
+fn bp_by_id(bps: [Breakpoint], id: u64) -> Option<Breakpoint> {
+    let i: u64 = 0u64
+    while i < bps.len() {
+        if bps[i].id == id {
+            return .Some(bps[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@overflow(wrap)
+fn run_loop(
+    mut core: cpu.Cpu,
+    mut wb: WatchBus,
+    bps: [Breakpoint],
+    cond: RunCond,
+    limit_steps: u64,
+    unknown_start: u64,
+) -> RunLoopResult {
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let exceptions = Vec.new<ExceptionInfo>()
+    let exceptions_omitted: u64 = 0u64
+    let errors = Vec.new<ErrorInfo>()
+    let start_insn: u64 = core.insn_count
+    let started_ns: u64 = std.perf.now_ns()
+    let attempts: u64 = 0u64
+    let stopped: str = "limit_guest"
+    let summary: str = ""
+    let bp_id: u64 = 0u64
+    let bp_kind: str = ""
+    let bp_addr: str = ""
+    let bp_reason: str = ""
+
+    while true {
+        // Execute breakpoints apply before executing at the current pc.
+        let exec_i: i64 = -1i64
+        let bi: u64 = 0u64
+        while bi < bps.len() {
+            if bps[bi].kind == "exec" {
+                let a: u32 = parse_hex_u32(bps[bi].addr) ?? 0xFFFFFFFFu32
+                if a == core.pc {
+                    exec_i = bi.to_i64()
+                    break
+                }
+            }
+            bi += 1u64
+        }
+        if exec_i >= 0i64 {
+            let b: Breakpoint = bps[exec_i.to_u64()]
+            stopped = "breakpoint"
+            bp_id = b.id
+            bp_kind = "exec"
+            bp_addr = hex32(core.pc)
+            bp_reason = "exec breakpoint at ${hex32(core.pc)}"
+            summary = "Hit exec breakpoint id ${b.id} at ${hex32(core.pc)}."
+            break
+        }
+        if cond is RunCond.Pc { let a = match cond { RunCond.Pc { addr } => addr, _ => 0u32 }
+            if core.pc == a {
+                stopped = "condition"
+                summary = "Reached condition pc=${hex32(a)}."
+                break
+            }
+        }
+        let done: u64 = core.insn_count - start_insn
+        if done >= limit_steps {
+            stopped = "limit_guest"
+            summary = "Reached the guest limit of $limit_steps steps at ${hex32(core.pc)}."
+            break
+        }
+        if (attempts & 1023u64) == 0u64 {
+            let now_ns: u64 = std.perf.now_ns()
+            if now_ns >= started_ns && now_ns - started_ns > RUN_WALL_LIMIT_NS {
+                stopped = "limit_wall"
+                summary = "Reached the 30 s wall-time limit at ${hex32(core.pc)}."
+                break
+            }
+        }
+        attempts = attempts + 1u64
+        let sr: cpu.StepResult = cpu.step(mut core, mut wb, mut cache)
+        match sr.exception {
+            .Some(ex) => {
+                if exceptions.len() < RESULT_LIST_CAP {
+                    exceptions.push(exception_info(ex, sr.next_pc))
+                } else {
+                    exceptions_omitted += 1u64
+                }
+            }
+            .None => {}
+        }
+        if sr.status == cpu.StepStatus.Ok {
+            // handled below
+        } else if sr.status == cpu.StepStatus.Gap {
+            let form: str = isa.form_id(sr.base)
+            let pc_str: str = hex32(sr.pc)
+            stopped = "unimplemented"
+            summary = "Instruction form '$form' at $pc_str is not implemented yet (emulator gap); stopped without changing state."
+            errors.push(ErrorInfo { kind: "unimplemented", pc: pc_str, raw: "", form: form, address: "", message: "CPU Outcome.Gap: known form '$form' is not implemented in this step-2 build" })
+            break
+        } else if sr.status == cpu.StepStatus.UnknownInstruction {
+            let pc_str: str = hex32(sr.pc)
+            let raw_str: str = hex64_u64(sr.raw)
+            stopped = "unknown_instruction"
+            summary = "Unknown instruction at $pc_str (raw $raw_str); stopped without changing state."
+            errors.push(ErrorInfo { kind: "unknown_instruction", pc: pc_str, raw: raw_str, form: "", address: "", message: "no instruction matches the 6-byte decode window at this address" })
+            break
+        } else if sr.status == cpu.StepStatus.Truncated {
+            let pc_str: str = hex32(sr.pc)
+            let raw_str: str = hex64_u64(sr.raw)
+            stopped = "fault"
+            summary = "Truncated instruction at $pc_str (raw $raw_str): the decode window ran past mapped memory."
+            errors.push(ErrorInfo { kind: "truncated", pc: pc_str, raw: raw_str, form: "", address: "", message: "instruction fetch ended at the edge of mapped memory" })
+            break
+        } else {
+            let pc_str: str = hex32(sr.pc)
+            stopped = "fault"
+            summary = "Fault kind ${sr.fault_kind} at $pc_str near address ${hex32(sr.fault_addr)}."
+            errors.push(ErrorInfo { kind: "fault", pc: pc_str, raw: "", form: "", address: hex32(sr.fault_addr), message: "instruction-detected fault kind ${sr.fault_kind} at address ${hex32(sr.fault_addr)}" })
+            break
+        }
+
+        // --until fault also stops on an unknown memory access.
+        if cond is RunCond.Fault && wb.bus.unknown_count > unknown_start {
+            let first: str = unknown_first(wb.bus)
+            let u: cpu.UnknownAccess = wb.bus.unknown[0]
+            let upc: str = hex32(u.pc)
+            stopped = "fault"
+            summary = "Unknown memory access at $upc: $first."
+            errors.push(ErrorInfo { kind: "fault", pc: upc, raw: "", form: "", address: hex32(u.addr), message: "unknown memory access (outside RAM and XIP at step 2b): $first" })
+            break
+        }
+
+        if wb.hit.found {
+            if wb.hit.id == 0u64 {
+                stopped = "condition"
+                summary = "Reached write condition at ${hex32(wb.hit.addr)} (wrote ${wb.hit.width} bytes value ${hex32(wb.hit.value)}) at pc ${hex32(wb.hit.pc)}."
+            } else {
+                stopped = "breakpoint"
+                bp_id = wb.hit.id
+                bp_kind = wb.hit.kind.clone()
+                bp_addr = hex32(wb.hit.addr)
+                let action: str = if wb.hit.is_write { "write" } else { "read" }
+                if wb.hit.is_write {
+                    bp_reason = "${action} breakpoint at ${bp_addr}: wrote ${wb.hit.width} bytes value ${hex32(wb.hit.value)} at pc ${hex32(wb.hit.pc)}"
+                } else {
+                    bp_reason = "${action} breakpoint at ${bp_addr}: read ${wb.hit.width} bytes at pc ${hex32(wb.hit.pc)}"
+                }
+                summary = "Hit ${bp_kind} breakpoint id ${bp_id} at ${bp_addr} (pc ${hex32(wb.hit.pc)})."
+            }
+            break
+        }
+    }
+
+    let pi: u64 = 0u64
+    while pi < core.exceptions.len() {
+        if exceptions.len() < RESULT_LIST_CAP {
+            exceptions.push(pending_exception_info_op(core.exceptions[pi]))
+        } else {
+            exceptions_omitted += 1u64
+        }
+        pi += 1u64
+    }
+    let steps: u64 = core.insn_count - start_insn
+    RunLoopResult {
+        stopped: stopped,
+        summary: summary,
+        errors: errors,
+        exceptions: exceptions,
+        exceptions_omitted: exceptions_omitted,
+        steps: steps,
+        bp_id: bp_id,
+        bp_kind: bp_kind,
+        bp_addr: bp_addr,
+        bp_reason: bp_reason,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// open
+
+pub fn looks_like_elf_op(file: str, bytes: [u8]) -> bool {
+    if file.ends_with(".elf") || file.ends_with(".elf32") {
+        return true
+    }
+    bytes.len() >= 4u64 && bytes[0] == 0x7Fu8 && bytes[1] == 69u8 && bytes[2] == 76u8 && bytes[3] == 70u8
+}
+
+pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_open_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    fs_make_dir_all(dir, "session directory")?
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let file_bytes: Vec<u8> = fs_read(opts.firmware, "firmware")?
+    let kind: str = if opts.raw { "raw" } else if looks_like_elf_op(opts.firmware, file_bytes.view_of()) { "elf" } else if opts.firmware.ends_with(".fwsc") { "fwsc" } else { "" }
+    if kind == "elf" {
+        fail OpError.Fail {
+            code: 3u8,
+            message: "ELF firmware loading is not supported yet (step 5 adds ELF32/DWARF); use a .fwsc package or --raw --entry HEX",
+        }
+    }
+    if kind.is_empty() {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "cannot tell the file kind of '${opts.firmware}': expected a .fwsc package or .elf, or pass --raw --entry HEX",
+        }
+    }
+    let program: LoadedProgram = if opts.raw {
+        let raw_entry: u32 = if opts.has_entry { opts.entry } else { RAW_DEFAULT_ENTRY }
+        try { program_from_raw(file_bytes.view_of(), raw_entry)? } catch { e => {
+            fail OpError.Fail { code: 2u8, message: "${e.message()}; use --entry with an address in RAM (0x01C00000..0x01C80000) or XIP (0x02000000..0x02100000)" }
+        } }
+    } else {
+        try { program_from_fwsc(file_bytes.view_of())? } catch { e => {
+            fail OpError.Fail { code: 1u8, message: "invalid .fwsc package '${opts.firmware}': $e" }
+        } }
+    }
+    let entry: u32 = if opts.raw {
+        program.entry
+    } else if opts.has_entry {
+        opts.entry
+    } else {
+        program.entry
+    }
+    let fw_hash: str = sha256_hex(file_bytes.view_of())
+    let fw_len: u64 = file_bytes.len()
+
+    reset_session_dir(dir)?
+    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
+    let st: MachineState = MachineState {
+        core: core,
+        bus: program.bus,
+        flash: program.flash,
+        profile: profile_id(opts.profile),
+        halt_code: 0u8,
+        halt_pc: entry,
+    }
+    let bytes: Vec<u8> = encode_state(st)
+    let hash: str = state_bytes_hash(bytes.view_of())
+    save_state(root, name, bytes.view_of())?
+    let meta: SessionMeta = SessionMeta {
+        session: name.clone(),
+        emulator: EMULATOR_VERSION.clone(),
+        state_version: STATE_VERSION.to_u64(),
+        firmware: FirmwareInfo {
+            path: opts.firmware.clone(),
+            hash: fw_hash.clone(),
+            kind: kind.clone(),
+            entry: hex32(entry),
+            bytes: fw_len,
+        },
+        profile: opts.profile.clone(),
+        options: SessionOptions { raw: opts.raw, entry: hex32(entry) },
+        breakpoints: Vec.new<Breakpoint>(),
+        next_breakpoint_id: 1u64,
+    }
+    save_meta(root, name, meta)?
+    let line: str = log_line(0u64, "open", "firmware=${opts.firmware} kind=${kind} entry=${hex32(entry)} profile=${opts.profile}")
+    append_log(root, name, line)?
+
+    let next = Vec.new<str>()
+    next.push("run --until fault")
+    next.push("state")
+    next.push("disassemble")
+    OpenResult {
+        session: name.clone(),
+        dir: dir.clone(),
+        firmware: opts.firmware.clone(),
+        firmware_hash: fw_hash.clone(),
+        kind: kind.clone(),
+        entry: hex32(entry),
+        profile: opts.profile.clone(),
+        core: 0u64,
+        pc: hex32(entry),
+        cycle: 0u64,
+        ms: 0.0,
+        state_hash: hash.clone(),
+        firmware_bytes: fw_len,
+        breakpoints: 0u64,
+        next: next,
+    }
+}
+
+pub fn op_close(root: str, opts: SimpleOptions) -> CloseResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let hash: str = state_bytes_hash(data.state_raw.view_of())
+    let cycle: u64 = data.state.core.insn_count
+    save_state(root, name, data.state_raw.view_of())?
+    save_meta(root, name, data.meta)?
+    let line: str = log_line(cycle, "close", "")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("open <FILE>")
+    CloseResult {
+        session: name.clone(),
+        dir: dir.clone(),
+        closed: true,
+        cycle: cycle,
+        state_hash: hash.clone(),
+        note: "session files kept at ${dir}; remove the directory to delete the session".clone(),
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run
+
+fn run_next_suggestions(stopped: str, pc: str, cond: RunCond, bp_addr: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if stopped == "limit_guest" || stopped == "limit_wall" {
+        out.push("state")
+        out.push("disassemble --at ${pc}")
+        out.push("run --steps <larger limit>")
+    } else if stopped == "breakpoint" {
+        out.push("state")
+        out.push("disassemble --at ${pc}")
+        out.push("step")
+    } else if stopped == "condition" {
+        out.push("state")
+        out.push("disassemble --at ${pc}")
+        if cond is RunCond.Write { let a = match cond { RunCond.Write { addr } => addr, _ => 0u32 }
+            out.push("memory --addr ${hex32(a)} --len 16".clone())
+        }
+    } else if stopped == "fault" {
+        out.push("state")
+        out.push("disassemble --at ${pc}")
+    } else if stopped == "unknown_instruction" {
+        out.push("disassemble --at ${pc}")
+        out.push("state")
+    } else {
+        out.push("disassemble --at ${pc}")
+        out.push("state")
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let core: cpu.Cpu = data.state.core
+    let bus: cpu.RamBus = data.state.bus
+    let flash: Vec<u8> = data.state.flash
+    let profile: u8 = data.state.profile
+
+    let has_s: bool = opts.steps.is_some()
+    let has_m: bool = opts.ms.is_some()
+    let steps_v: u64 = match opts.steps { .Some(v) => v, .None => 0u64 }
+    let ms_v: u64 = match opts.ms { .Some(v) => v, .None => 0u64 }
+    let ms_steps: u64 = ms_v * CYCLES_PER_MS
+    let limit_steps: u64 = if has_s && has_m {
+        if steps_v < ms_steps { steps_v } else { ms_steps }
+    } else if has_s {
+        steps_v
+    } else if has_m {
+        ms_steps
+    } else {
+        OP_DEFAULT_STEPS
+    }
+
+    let watches = Vec.new<Watch>()
+    let bi: u64 = 0u64
+    while bi < meta.breakpoints.len() {
+        let b: Breakpoint = meta.breakpoints[bi].clone()
+        if b.kind != "exec" {
+            let a: u32 = parse_hex_u32(b.addr) ?? 0u32
+            watches.push(Watch {
+                id: b.id,
+                kind: b.kind.clone(),
+                is_write: b.kind == "write",
+                addr: a,
+            })
+        }
+        bi += 1u64
+    }
+    if opts.cond is RunCond.Write {
+        let a: u32 = match opts.cond { RunCond.Write { addr } => addr, _ => 0u32 }
+        watches.push(Watch {
+            id: 0u64,
+            kind: "condition",
+            is_write: true,
+            addr: a,
+        })
+    }
+
+    let wb: WatchBus = watch_bus_new(move bus, move watches)
+    let unknown_start: u64 = wb.bus.unknown_count
+    let lr: RunLoopResult = run_loop(mut core, mut wb, meta.breakpoints, opts.cond, limit_steps, unknown_start)
+    let stopped: str = lr.stopped.clone()
+    let pc_u32: u32 = core.pc
+    let pc_str: str = hex32(pc_u32)
+    let cycle: u64 = core.insn_count
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let unknown_count: u64 = wb.bus.unknown_count
+    let unknown_first_str: str = unknown_first(wb.bus)
+    let hit_addr: str = lr.bp_addr.clone()
+
+    let bp_opt: Option<BreakpointHit> = .None
+    if lr.bp_id != 0u64 {
+        let i: u64 = 0u64
+        while i < meta.breakpoints.len() {
+            if meta.breakpoints[i].id == lr.bp_id {
+                let b: Breakpoint = meta.breakpoints[i].clone()
+                let nh: u64 = b.hits + 1u64
+                meta.breakpoints[i].hits = nh
+                bp_opt = .Some(BreakpointHit {
+                    id: lr.bp_id,
+                    kind: lr.bp_kind.clone(),
+                    addr: lr.bp_addr.clone(),
+                    hits: nh,
+                    reason: lr.bp_reason.clone(),
+                    pc: pc_str.clone(),
+                })
+                break
+            }
+            i += 1u64
+        }
+    }
+
+    let new_state: MachineState = MachineState {
+        core: core,
+        bus: wb.bus,
+        flash: flash,
+        profile: profile,
+        halt_code: halt_code_for_stopped(stopped),
+        halt_pc: pc_u32,
+    }
+    let bytes: Vec<u8> = encode_state(new_state)
+    let hash: str = state_bytes_hash(bytes.view_of())
+    save_state(root, name, bytes.view_of())?
+    save_meta(root, name, meta)?
+    let detail: str = "until=${opts.cond_text} steps=${lr.steps} stopped=${stopped}"
+    let line: str = log_line(cycle, "run", detail)
+    append_log(root, name, line)?
+
+    let next: Vec<str> = run_next_suggestions(stopped, pc_str, opts.cond, hit_addr)
+    let gap: bool = stopped == "unimplemented"
+    RunOpResult {
+        session: name.clone(),
+        stopped: stopped,
+        summary: lr.summary,
+        core: 0u64,
+        pc: pc_str,
+        cycle: cycle,
+        ms: ms,
+        state_hash: hash,
+        profile: meta.profile,
+        steps: lr.steps,
+        gap: gap,
+        unknown_accesses: UnknownSummary { count: unknown_count, first: unknown_first_str },
+        exceptions: lr.exceptions,
+        exceptions_omitted: lr.exceptions_omitted,
+        errors: lr.errors,
+        breakpoint: bp_opt,
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// step
+
+fn decode_at_bus(mut bus: cpu.RamBus, pc: u32) -> Option<isa.Decoded> {
+    let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
+    let dec: isa.Decoded = try { isa.decode_window(parts.2)? } catch { isa.DecodeError { .. } => {
+        return .None
+    } }
+    .Some(dec)
+}
+
+fn step_next_suggestions(stopped: str, pc: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if stopped == "complete" || stopped == "limit_guest" {
+        out.push("state")
+        out.push("disassemble --at ${pc}")
+        out.push("step --count 4")
+    } else {
+        out.push("state")
+        out.push("disassemble --at ${pc}")
+    }
+    out
+}
+
+@overflow(wrap)
+pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let core: cpu.Cpu = data.state.core
+    let bus: cpu.RamBus = data.state.bus
+    let flash: Vec<u8> = data.state.flash
+    let profile: u8 = data.state.profile
+
+    let start_insn: u64 = core.insn_count
+    let from_pc_u32: u32 = core.pc
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let exceptions = Vec.new<ExceptionInfo>()
+    let exceptions_omitted: u64 = 0u64
+    let errors = Vec.new<ErrorInfo>()
+    let stopped: str = "complete"
+    let summary: str = ""
+    let target_pc: u32 = 0u32
+    let mode: str = ""
+
+    if opts.out {
+        if core.rets == 0u32 {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "cannot step --out: return address register rets is 0; use step --count or run --until pc=HEX",
+            }
+        }
+        target_pc = core.rets
+        mode = "until"
+    } else if opts.over {
+        match decode_at_bus(mut bus, core.pc) {
+            .Some(dec) => {
+                let id: str = isa.form_id(dec.base)
+                let next: u32 = core.pc.wrapping_add(dec.length.to_u32())
+                if isa.block_then_field(dec.form).is_some() {
+                    let then_u: u32 = match isa.block_then_units(dec) { .Some(v) => v.to_u32(), .None => 0u32 }
+                    let else_u: u32 = match isa.block_else_units(dec) { .Some(v) => v.to_u32(), .None => 0u32 }
+                    let then_end: u32 = groups.control.scan_block_end(mut bus, next, then_u)
+                    let else_end: u32 = groups.control.scan_block_end(mut bus, then_end, else_u)
+                    target_pc = else_end
+                    mode = "if"
+                } else if id == "rep" || id == "rep.i" {
+                    let body: u32 = match isa.body_length(dec) { .Some(v) => v.to_u32(), .None => 0u32 }
+                    target_pc = next.wrapping_add(body)
+                    mode = "rep"
+                } else if id.starts_with("call") || dec.group == cpu.GROUP_JUMPS
+                    || dec.group == cpu.GROUP_RETURNS || dec.group == cpu.GROUP_BRANCHES {
+                    target_pc = next
+                    mode = "until"
+                }
+            }
+            .None => {}
+        }
+    }
+    let planned: bool = !mode.is_empty()
+
+    let units: u64 = 0u64
+    while true {
+        if !planned {
+            if units >= opts.count {
+                break
+            }
+        } else {
+            if units >= STEP_OVER_LIMIT {
+                stopped = "limit_guest"
+                if opts.out {
+                    summary = "Step out ran $STEP_OVER_LIMIT units without reaching ${hex32(target_pc)}; stopped at ${hex32(core.pc)}."
+                } else {
+                    summary = "Step over ran $STEP_OVER_LIMIT units without reaching ${hex32(target_pc)}; stopped at ${hex32(core.pc)}."
+                }
+                break
+            }
+            if units > 0u64 {
+                let at_target: bool = core.pc == target_pc
+                let done: bool = if mode == "rep" {
+                    at_target && core.rep_end == 0u32
+                } else {
+                    at_target
+                }
+                if done {
+                    break
+                }
+            }
+        }
+        let sr: cpu.StepResult = cpu.step(mut core, mut bus, mut cache)
+        units += 1u64
+        match sr.exception {
+            .Some(ex) => {
+                if exceptions.len() < RESULT_LIST_CAP {
+                    exceptions.push(exception_info(ex, sr.next_pc))
+                } else {
+                    exceptions_omitted += 1u64
+                }
+            }
+            .None => {}
+        }
+        if sr.status == cpu.StepStatus.Ok {
+            // continue
+        } else if sr.status == cpu.StepStatus.Gap {
+            let form: str = isa.form_id(sr.base)
+            let pc_str: str = hex32(sr.pc)
+            stopped = "unimplemented"
+            summary = "Instruction form '$form' at $pc_str is not implemented yet (emulator gap); stopped without changing state."
+            errors.push(ErrorInfo { kind: "unimplemented", pc: pc_str, raw: "", form: form, address: "", message: "CPU Outcome.Gap: known form '$form' is not implemented in this step-2 build" })
+            break
+        } else if sr.status == cpu.StepStatus.UnknownInstruction {
+            let pc_str: str = hex32(sr.pc)
+            let raw_str: str = hex64_u64(sr.raw)
+            stopped = "unknown_instruction"
+            summary = "Unknown instruction at $pc_str (raw $raw_str); stopped without changing state."
+            errors.push(ErrorInfo { kind: "unknown_instruction", pc: pc_str, raw: raw_str, form: "", address: "", message: "no instruction matches the 6-byte decode window at this address" })
+            break
+        } else if sr.status == cpu.StepStatus.Truncated {
+            let pc_str: str = hex32(sr.pc)
+            let raw_str: str = hex64_u64(sr.raw)
+            stopped = "fault"
+            summary = "Truncated instruction at $pc_str (raw $raw_str): the decode window ran past mapped memory."
+            errors.push(ErrorInfo { kind: "truncated", pc: pc_str, raw: raw_str, form: "", address: "", message: "instruction fetch ended at the edge of mapped memory" })
+            break
+        } else {
+            let pc_str: str = hex32(sr.pc)
+            stopped = "fault"
+            summary = "Fault kind ${sr.fault_kind} at $pc_str near address ${hex32(sr.fault_addr)}."
+            errors.push(ErrorInfo { kind: "fault", pc: pc_str, raw: "", form: "", address: hex32(sr.fault_addr), message: "instruction-detected fault kind ${sr.fault_kind} at address ${hex32(sr.fault_addr)}" })
+            break
+        }
+    }
+
+    let pi: u64 = 0u64
+    while pi < core.exceptions.len() {
+        if exceptions.len() < RESULT_LIST_CAP {
+            exceptions.push(pending_exception_info_op(core.exceptions[pi]))
+        } else {
+            exceptions_omitted += 1u64
+        }
+        pi += 1u64
+    }
+    let steps: u64 = units
+    let retired: u64 = core.insn_count - start_insn
+    let pc_u32: u32 = core.pc
+    let pc_str: str = hex32(pc_u32)
+    let cycle: u64 = core.insn_count
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let unknown_count: u64 = bus.unknown_count
+    let unknown_first_str: str = unknown_first(bus)
+    let nd: (str, str) = next_disasm_at(mut bus, pc_u32)
+    let local_summary: str = if stopped == "complete" {
+        "Stepped $retired unit(s) to $pc_str."
+    } else {
+        summary
+    }
+
+    let new_state: MachineState = MachineState {
+        core: core,
+        bus: bus,
+        flash: flash,
+        profile: profile,
+        halt_code: halt_code_for_stopped(stopped),
+        halt_pc: pc_u32,
+    }
+    let bytes: Vec<u8> = encode_state(new_state)
+    let hash: str = state_bytes_hash(bytes.view_of())
+    save_state(root, name, bytes.view_of())?
+    save_meta(root, name, meta)?
+    let detail: str = "count=${opts.count} over=${opts.over} out=${opts.out} steps=$steps retired=$retired stopped=${stopped}"
+    let line: str = log_line(cycle, "step", detail)
+    append_log(root, name, line)?
+
+    let gap: bool = stopped == "unimplemented"
+    let next: Vec<str> = step_next_suggestions(stopped, pc_str)
+    StepOpResult {
+        session: name.clone(),
+        stopped: stopped,
+        summary: local_summary,
+        core: 0u64,
+        from_pc: hex32(from_pc_u32),
+        pc: pc_str,
+        steps: steps,
+        requested: opts.count,
+        cycle: cycle,
+        ms: ms,
+        state_hash: hash,
+        profile: meta.profile,
+        gap: gap,
+        next_disasm: nd.0,
+        next_form: nd.1,
+        exceptions: exceptions,
+        exceptions_omitted: exceptions_omitted,
+        errors: errors,
+        unknown_accesses: UnknownSummary { count: unknown_count, first: unknown_first_str },
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// state
+
+fn pending_info_list(list: [cpu.PendingException]) -> (Vec<PendingExceptionInfo>, u64) {
+    let out = Vec.new<PendingExceptionInfo>()
+    let omitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < list.len() {
+        let e: cpu.PendingException = list[i]
+        if out.len() < RESULT_LIST_CAP {
+            let addr: str = if e.kind == cpu.EXC_MISALIGNED_16 || e.kind == cpu.EXC_MISALIGNED_32 {
+                hex32(e.addr)
+            } else {
+                ""
+            }
+            out.push(PendingExceptionInfo {
+                due_insn: e.due_insn.to_u64(),
+                kind: e.kind,
+                name: exception_name(e.kind),
+                culprit_pc: hex32(e.pc),
+                reason: exception_reason(e),
+                addr: addr,
+            })
+        } else {
+            omitted += 1u64
+        }
+        i += 1u64
+    }
+    (out, omitted)
+}
+
+fn cap_breakpoints(list: [Breakpoint], cap: u64) -> Vec<Breakpoint> {
+    let out = Vec.new<Breakpoint>()
+    let i: u64 = 0u64
+    while i < list.len() && i < cap {
+        out.push(list[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let core: cpu.Cpu = data.state.core
+    let bus: cpu.RamBus = data.state.bus
+    let raw: Vec<u8> = data.state_raw
+
+    let hash: str = state_bytes_hash(raw.view_of())
+    let pc_str: str = hex32(core.pc)
+    let cycle: u64 = core.insn_count
+    let next_disasm: Vec<DisasmItem> = state_next_disasm(mut bus, core.pc)
+    let pinfo: (Vec<PendingExceptionInfo>, u64) = pending_info_list(core.exceptions.view_of())
+    let pending: Vec<PendingExceptionInfo> = pinfo.0
+    let pending_omitted: u64 = pinfo.1
+    let bps_total: u64 = meta.breakpoints.len()
+    let bps_shown: Vec<Breakpoint> = cap_breakpoints(meta.breakpoints.view_of(), RESULT_LIST_CAP)
+    let mode: str = if core.user { "user" } else { "supervisor" }
+    let flags: str = hex_u8(core.flags & 15u8)
+
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let line: str = log_line(cycle, "state", "")
+    append_log(root, name, line)?
+
+    let next = Vec.new<str>()
+    next.push("disassemble")
+    next.push("memory --addr ${pc_str} --len 16".clone())
+    next.push("step")
+
+    StateOpResult {
+        session: name.clone(),
+        core: 0u64,
+        mode: mode,
+        pc: pc_str,
+        r0: hex32(core.regs[0]),
+        r1: hex32(core.regs[1]),
+        r2: hex32(core.regs[2]),
+        r3: hex32(core.regs[3]),
+        r4: hex32(core.regs[4]),
+        r5: hex32(core.regs[5]),
+        r6: hex32(core.regs[6]),
+        r7: hex32(core.regs[7]),
+        r8: hex32(core.regs[8]),
+        r9: hex32(core.regs[9]),
+        r10: hex32(core.regs[10]),
+        r11: hex32(core.regs[11]),
+        r12: hex32(core.regs[12]),
+        r13: hex32(core.regs[13]),
+        r14: hex32(core.regs[14]),
+        r15: hex32(core.regs[15]),
+        sp: hex32(core.sp),
+        ssp: hex32(core.ssp),
+        usp: hex32(core.usp),
+        rets: hex32(core.rets),
+        flags: flags,
+        n: core.flag_n(),
+        z: core.flag_z(),
+        c: core.flag_c(),
+        v: core.flag_v(),
+        icfg: hex32(core.get_sr(cpu.SR_ICFG)),
+        ie: core.ie,
+        user: core.user,
+        insn_count: cycle,
+        cycle: cycle,
+        ms: cycle.to_f64() / 240000.0,
+        profile: meta.profile,
+        firmware: meta.firmware,
+        breakpoints: bps_shown,
+        breakpoints_total: bps_total,
+        pending_exceptions: pending,
+        pending_exceptions_omitted: pending_omitted,
+        next_disasm: next_disasm,
+        state_hash: hash,
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// memory
+
+@overflow(wrap)
+fn read_mapped(bus: cpu.RamBus, addr: u32, len: u64) -> Option<Vec<u8>> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < len {
+        let a: u32 = addr.wrapping_add(i.to_u32())
+        match bus_read_byte(bus, a) {
+            .Some(b) => { out.push(b) }
+            .None => { return .None }
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+fn mem_matches_at(bytes: [u8], pos: u64, pattern: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < pattern.len() {
+        if bytes[pos + i] != pattern[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@overflow(wrap)
+fn scan_segment(
+    bytes: [u8],
+    base: u32,
+    pattern: [u8],
+    cap: u64,
+    mut matches: Vec<MemoryMatch>,
+) -> u64 {
+    let total: u64 = 0u64
+    let plen: u64 = pattern.len()
+    if plen == 0u64 || plen > bytes.len() {
+        return 0u64
+    }
+    let last: u64 = bytes.len() - plen
+    let i: u64 = 0u64
+    while i <= last {
+        if mem_matches_at(bytes, i, pattern) {
+            total += 1u64
+            if matches.len() < cap {
+                matches.push(MemoryMatch {
+                    addr: hex32(base.wrapping_add(i.to_u32())),
+                    bytes: hex_bytes(pattern),
+                })
+            }
+        }
+        i += 1u64
+    }
+    total
+}
+
+fn memory_range_error(bus: cpu.RamBus, action: str, addr: u32, len: u64) -> OpError {
+    let ram_end: u32 = bus.ram_base.wrapping_add(bus.ram.len().to_u32())
+    let xip_end: u32 = bus.xip_base.wrapping_add(bus.xip.len().to_u32())
+    OpError.Fail {
+        code: 2u8,
+        message: "cannot $action $len bytes at ${hex32(addr)}: step 2b maps RAM ${hex32(bus.ram_base)}..${hex32(ram_end)} and XIP ${hex32(bus.xip_base)}..${hex32(xip_end)}",
+    }
+}
+
+@overflow(wrap)
+pub fn op_memory(root: str, opts: MemoryOptions) -> MemoryOpResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let core: cpu.Cpu = data.state.core
+    let bus: cpu.RamBus = data.state.bus
+    let flash: Vec<u8> = data.state.flash
+    let profile: u8 = data.state.profile
+    let raw: Vec<u8> = data.state_raw
+    let cycle: u64 = core.insn_count
+    let ms: f64 = cycle.to_f64() / 240000.0
+
+    if opts.has_search {
+        let matches = Vec.new<MemoryMatch>()
+        let pattern: [u8] = opts.search.view_of()
+        let total: u64 = scan_segment(bus.ram.view_of(), bus.ram_base, pattern, MEMORY_SEARCH_CAP, mut matches)
+            + scan_segment(bus.xip.view_of(), bus.xip_base, pattern, MEMORY_SEARCH_CAP, mut matches)
+        let truncated: bool = total > matches.len()
+        let note: str = if truncated {
+            "showing first ${matches.len()} of $total matches; narrow the search".clone()
+        } else {
+            ""
+        }
+        let hash: str = state_bytes_hash(raw.view_of())
+        save_state(root, name, raw.view_of())?
+        save_meta(root, name, meta)?
+        let line: str = log_line(cycle, "memory", "search pattern=${hex_bytes(pattern)} matches=$total")
+        append_log(root, name, line)?
+        let next = Vec.new<str>()
+        if matches.len() > 0u64 {
+            next.push("memory --addr ${matches[0].addr} --len 16".clone())
+        }
+        next.push("state")
+        next.push("disassemble")
+        return MemoryOpResult {
+            session: name.clone(),
+            mode: "search",
+            addr: "",
+            bytes: "",
+            length: matches.len(),
+            total: total,
+            inline_length: 0u64,
+            path: "",
+            note: note,
+            pattern: hex_bytes(pattern),
+            truncated: truncated,
+            matches: matches,
+            cycle: cycle,
+            ms: ms,
+            profile: meta.profile,
+            state_hash: hash,
+            next: next,
+        }
+    }
+
+    if opts.write_addr.is_some() {
+        let waddr: u32 = match opts.write_addr { .Some(a) => a, .None => 0u32 }
+        let payload = Vec.new<u8>()
+        if opts.has_data {
+            let i: u64 = 0u64
+            while i < opts.data.len() {
+                payload.push(opts.data[i])
+                i += 1u64
+            }
+        } else {
+            let v: u64 = match opts.value { .Some(x) => x, .None => 0u64 }
+            let w: u64 = opts.width
+            let maxv: u64 = if w == 1u64 { 0xFFu64 } else if w == 2u64 { 0xFFFFu64 } else { 0xFFFFFFFFu64 }
+            if v > maxv {
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "value $v does not fit --width $w (max $maxv)",
+                }
+            }
+            let i: u64 = 0u64
+            while i < w {
+                payload.push(((v >> (8u64 * i)) & 0xFFu64).to_u8())
+                i += 1u64
+            }
+        }
+        let n: u64 = payload.len()
+        let ro: u32 = waddr.wrapping_sub(bus.ram_base)
+        let fits: bool = ro.to_u64() < bus.ram.len() && n <= bus.ram.len() - ro.to_u64()
+        if !fits {
+            let ram_end: u32 = bus.ram_base.wrapping_add(bus.ram.len().to_u32())
+            fail OpError.Fail {
+                code: 2u8,
+                message: "cannot write $n bytes at ${hex32(waddr)}: step 2b only writes RAM (${hex32(bus.ram_base)}..${hex32(ram_end)}); XIP/flash and MMIO are read-only until the chip memory map lands",
+            }
+        }
+        let base_off: u64 = ro.to_u64()
+        let i: u64 = 0u64
+        while i < n {
+            bus.ram[base_off + i] = payload[i]
+            bus.code_writes = bus.code_writes + 1u64
+            i += 1u64
+        }
+        let pc_u32: u32 = core.pc
+        let new_state: MachineState = MachineState {
+            core: core,
+            bus: bus,
+            flash: flash,
+            profile: profile,
+            halt_code: HALT_RUNNING,
+            halt_pc: pc_u32,
+        }
+        let bytes: Vec<u8> = encode_state(new_state)
+        let hash: str = state_bytes_hash(bytes.view_of())
+        save_state(root, name, bytes.view_of())?
+        save_meta(root, name, meta)?
+        let line: str = log_line(cycle, "memory", "write addr=${hex32(waddr)} bytes=${hex_bytes(payload.view_of())}")
+        append_log(root, name, line)?
+        let next = Vec.new<str>()
+        next.push("memory --addr ${hex32(waddr)} --len ${n}".clone())
+        next.push("state")
+        next.push("run --until write=${hex32(waddr)}".clone())
+        return MemoryOpResult {
+            session: name.clone(),
+            mode: "write",
+            addr: hex32(waddr),
+            bytes: hex_bytes(payload.view_of()),
+            length: n,
+            total: n,
+            inline_length: n,
+            path: "",
+            note: "",
+            pattern: "",
+            truncated: false,
+            matches: Vec.new<MemoryMatch>(),
+            cycle: cycle,
+            ms: ms,
+            profile: meta.profile,
+            state_hash: hash,
+            next: next,
+        }
+    }
+
+    // Read (default): addr defaults to pc, len to 16.
+    let raddr: u32 = match opts.addr { .Some(a) => a, .None => core.pc }
+    let rlen: u64 = match opts.len { .Some(l) => l, .None => MEMORY_DEFAULT_LEN }
+    let bytes_opt: Option<Vec<u8>> = read_mapped(bus, raddr, rlen)
+    let read_bytes: Vec<u8> = match bytes_opt {
+        .Some(v) => v,
+        .None => {
+            fail memory_range_error(bus, "read", raddr, rlen)
+        }
+    }
+    let inline_len: u64 = if rlen > MEMORY_INLINE_CAP { MEMORY_INLINE_CAP } else { rlen }
+    let inline_bytes: [u8] = read_bytes.view_of()[0..inline_len]
+    let mut_path: str = ""
+    let mut_note: str = ""
+    let truncated: bool = rlen > MEMORY_INLINE_CAP
+    if truncated {
+        let odir: str = out_dir(root, name)?
+        let fname: str = "memory-${hex_width(raddr.to_u64(), 8u64)}.bin"
+        let out_path: str = sjoin(odir, fname)
+        fs_write_atomic(out_path, read_bytes.view_of(), "memory read output")?
+        mut_path = out_path.clone()
+        let note_text: str = "showing first $MEMORY_INLINE_CAP of $rlen bytes; full bytes in $out_path"
+        mut_note = note_text.clone()
+    }
+    let hash: str = state_bytes_hash(raw.view_of())
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let line: str = log_line(cycle, "memory", "read addr=${hex32(raddr)} len=$rlen")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("memory --write ${hex32(raddr)} --bytes ${hex_bytes(inline_bytes)}".clone())
+    next.push("disassemble --at ${hex32(raddr)}".clone())
+    next.push("state")
+    MemoryOpResult {
+        session: name.clone(),
+        mode: "read",
+        addr: hex32(raddr),
+        bytes: hex_bytes(inline_bytes),
+        length: rlen,
+        total: rlen,
+        inline_length: inline_len,
+        path: mut_path,
+        note: mut_note,
+        pattern: "",
+        truncated: truncated,
+        matches: Vec.new<MemoryMatch>(),
+        cycle: cycle,
+        ms: ms,
+        profile: meta.profile,
+        state_hash: hash,
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// disassemble
+
+pub fn op_disassemble(root: str, opts: DisassembleOptions) -> DisassembleOpResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let core: cpu.Cpu = data.state.core
+    let bus: cpu.RamBus = data.state.bus
+    let raw: Vec<u8> = data.state_raw
+    let at: u32 = match opts.at { .Some(a) => a, .None => core.pc }
+    if !bus_has_byte(bus, at) {
+        let ram_end: u32 = bus.ram_base.wrapping_add(bus.ram.len().to_u32())
+        let xip_end: u32 = bus.xip_base.wrapping_add(bus.xip.len().to_u32())
+        fail OpError.Fail {
+            code: 2u8,
+            message: "cannot disassemble at ${hex32(at)}: address is outside RAM ${hex32(bus.ram_base)}..${hex32(ram_end)} and XIP ${hex32(bus.xip_base)}..${hex32(xip_end)}",
+        }
+    }
+    let seq: (Vec<DisasmItem>, str) = disasm_sequence(mut bus, at, opts.count)
+    let note: str = if opts.count_given > DISASM_MAX_COUNT {
+        "count ${opts.count_given} capped to ${DISASM_MAX_COUNT}".clone()
+    } else {
+        ""
+    }
+    let cycle: u64 = core.insn_count
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let hash: str = state_bytes_hash(raw.view_of())
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let line: str = log_line(cycle, "disassemble", "at=${hex32(at)} count=${opts.count}")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("state")
+    next.push("memory --addr ${hex32(at)} --len 16".clone())
+    next.push("run --until pc=${hex32(at)}".clone())
+    DisassembleOpResult {
+        session: name.clone(),
+        at: hex32(at),
+        count: opts.count,
+        items: seq.0,
+        note: note,
+        error: seq.1,
+        cycle: cycle,
+        ms: ms,
+        profile: meta.profile,
+        state_hash: hash,
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// breakpoint
+
+fn existing_bp_summary(bps: [Breakpoint]) -> str {
+    if bps.len() == 0u64 {
+        return "no breakpoints are set"
+    }
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < bps.len() {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        s.push("id ${bps[i].id} ${bps[i].kind}@${bps[i].addr}")
+        i += 1u64
+    }
+    s
+}
+
+pub fn op_breakpoint(root: str, opts: BreakpointOptions) -> BreakpointOpResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let core: cpu.Cpu = data.state.core
+    let raw: Vec<u8> = data.state_raw
+    let cycle: u64 = core.insn_count
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let action: str = "list"
+    let removed: u64 = 0u64
+    let note: str = ""
+
+    if opts.clear {
+        action = "clear"
+        removed = meta.breakpoints.len()
+        meta.breakpoints = Vec.new<Breakpoint>()
+        if removed == 0u64 {
+            note = "no breakpoints to clear"
+        }
+    } else if !opts.adds.is_empty() {
+        action = "add"
+        let ai: u64 = 0u64
+        while ai < opts.adds.len() {
+            let spec: str = opts.adds[ai]
+            let colon: u64 = spec.find(":") ?? spec.len()
+            if colon >= spec.len() {
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "invalid breakpoint '$spec'; expected exec:HEX, write:HEX or read:HEX (e.g. exec:0x02000120)",
+                }
+            }
+            let raw_kind: str = spec[0..colon]
+            let kind: str = if raw_kind == "execute" { "exec" } else { raw_kind.clone() }
+            if kind != "exec" && kind != "write" && kind != "read" {
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "unknown breakpoint kind '$raw_kind' in '$spec'; try exec:HEX, write:HEX or read:HEX",
+                }
+            }
+            let rest: str = spec[colon + 1u64..spec.len()]
+            let addr: u32 = match parse_hex_u32(rest) {
+                .Some(a) => a,
+                .None => {
+                    fail OpError.Fail {
+                        code: 2u8,
+                        message: "invalid breakpoint address '$rest' in '$spec': expected a 32-bit hex address such as 0x02000120",
+                    }
+                }
+            }
+            let canon: str = hex32(addr)
+            let mut_dup: bool = false
+            let di: u64 = 0u64
+            while di < meta.breakpoints.len() {
+                if meta.breakpoints[di].kind == kind && meta.breakpoints[di].addr == canon {
+                    mut_dup = true
+                    break
+                }
+                di += 1u64
+            }
+            if mut_dup {
+                if !note.is_empty() {
+                    note.push("; ")
+                }
+                note.push("breakpoint $kind@$canon already exists")
+            } else {
+                let id: u64 = meta.next_breakpoint_id
+                meta.next_breakpoint_id = id + 1u64
+                meta.breakpoints.push(Breakpoint {
+                    id: id,
+                    kind: kind.clone(),
+                    addr: canon.clone(),
+                    hits: 0u64,
+                })
+                if !note.is_empty() {
+                    note.push("; ")
+                }
+                note.push("added id $id $kind@$canon")
+            }
+            ai += 1u64
+        }
+        if meta.breakpoints.len() == 0u64 {
+            note = "no breakpoints set; add one with --add exec:HEX"
+        }
+    } else if !opts.removes.is_empty() {
+        action = "remove"
+        let ri: u64 = 0u64
+        while ri < opts.removes.len() {
+            let spec: str = opts.removes[ri]
+            let is_addr: bool = spec.starts_with("0x") || spec.starts_with("0X")
+            let target_id: u64 = 0u64
+            let target_addr: str = ""
+            let want_addr: bool = is_addr
+            if is_addr {
+                match parse_hex_u32(spec) {
+                    .Some(a) => { target_addr = hex32(a) }
+                    .None => {
+                        fail OpError.Fail {
+                            code: 2u8,
+                            message: "invalid --remove address '$spec': expected a 32-bit hex address such as 0x02000120",
+                        }
+                    }
+                }
+            } else {
+                match parse_u64_dec(spec) {
+                    .Some(id) => { target_id = id }
+                    .None => {
+                        // Allow a bare 8-digit hex address too, if it parses.
+                        match parse_hex_u32(spec) {
+                            .Some(a) => {
+                                want_addr = true
+                                target_addr = hex32(a)
+                            }
+                            .None => {
+                                fail OpError.Fail {
+                                    code: 2u8,
+                                    message: "invalid --remove '$spec': expected a numeric breakpoint id (e.g. 1) or a hex address (e.g. 0x02000120)",
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let kept = Vec.new<Breakpoint>()
+            let before: u64 = meta.breakpoints.len()
+            let k: u64 = 0u64
+            while k < meta.breakpoints.len() {
+                let b: Breakpoint = meta.breakpoints[k].clone()
+                let hit: bool = if want_addr { b.addr == target_addr } else { b.id == target_id }
+                if hit {
+                    removed += 1u64
+                } else {
+                    kept.push(b)
+                }
+                k += 1u64
+            }
+            if kept.len() == before {
+                note = "no breakpoint matches '$spec'; existing: ${existing_bp_summary(meta.breakpoints.view_of())}".clone()
+            }
+            meta.breakpoints = kept
+            ri += 1u64
+        }
+        if removed == 0u64 {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "no breakpoint matches the --remove argument; existing: ${existing_bp_summary(meta.breakpoints.view_of())}",
+            }
+        }
+    }
+
+    let hash: str = state_bytes_hash(raw.view_of())
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let line: str = log_line(cycle, "breakpoint", "action=${action} removed=$removed count=${meta.breakpoints.len()}")
+    append_log(root, name, line)?
+
+    let next = Vec.new<str>()
+    if action == "add" {
+        next.push("run --until breakpoint")
+        next.push("breakpoint --list")
+    } else if action == "list" {
+        next.push("breakpoint --add write:0x01c00100")
+        next.push("run --until fault")
+    } else {
+        next.push("breakpoint --list")
+        next.push("run")
+    }
+    let total_bps: u64 = meta.breakpoints.len()
+    let shown_bps: Vec<Breakpoint> = cap_breakpoints(meta.breakpoints.view_of(), RESULT_LIST_CAP)
+    let mut_note2: str = note
+    if total_bps > RESULT_LIST_CAP {
+        if !mut_note2.is_empty() {
+            mut_note2.push("; ")
+        }
+        mut_note2.push("showing first $RESULT_LIST_CAP of $total_bps breakpoints")
+    }
+    BreakpointOpResult {
+        session: name.clone(),
+        action: action,
+        breakpoints: shown_bps,
+        total: total_bps,
+        removed: removed,
+        note: mut_note2,
+        cycle: cycle,
+        ms: ms,
+        profile: meta.profile,
+        state_hash: hash,
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Help text.
+
+pub const OPEN_USAGE: str = "usage: fm1 open <FIRMWARE> [options]\n  FIRMWARE             .fwsc package or raw flat binary (--raw); .elf is not supported yet\n  --session NAME       session to create or overwrite (alias: --name)\n  --raw                treat FIRMWARE as a flat binary loaded at --entry\n  --entry HEX          boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240 timing profile (step 2b supports compat-240)\n  --json               print one JSON object\n  --help, -h           show this help\nCreates .fm1/<NAME>/{session.json,state.bin,log} and logs the open.\n"
+
+pub const RUN_OP_USAGE: str = "usage: fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --until COND         stop condition: ms, pc=HEX, fault, write=HEX, breakpoint\n                       fault stops on CPU Fault/UnknownInstruction/Gap and on an unknown memory access\n  --steps N, --max-steps N     guest instruction limit for this call (default 1000000)\n  --ms N, --max-ms N   guest millisecond limit at 240 MHz (N * 240000 steps)\n  --json               print one JSON result\n  --help, -h           show this help\nBreakpoints always apply. A Gap stops with stopped=unimplemented, gap=true, exit 3.\nExit codes: 0 goal/limit reached, 1 firmware failed, 2 bad usage, 3 emulator gap.\n"
+
+pub const STEP_USAGE: str = "usage: fm1 step [--session S] [--count N] [--over] [--out] [--json]\n  --count N            instruction units to execute (default 1; pairs/if/rep are one unit)\n  --over               execute calls/if/rep/branches until their next pc returns (bounded)\n  --out                run until pc reaches the current return address rets (bounded)\n  --json               print one JSON result\n  --help, -h           show this help\n--back is not supported yet (rewind arrives in step 5).\n"
+
+pub const STATE_USAGE: str = "usage: fm1 state [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nRead-only: registers, stacks, flags, exceptions, breakpoints, firmware and next disassembly.\n"
+
+pub const MEMORY_USAGE: str = "usage: fm1 memory [--session S] [options]\n  --addr HEX           read address (default current pc)\n  --len N              bytes to read (default 16; inline cap 256, larger writes to out/)\n  --write HEX          write address (RAM only at step 2b)\n  --bytes HEX          bytes to write, e.g. deadbeef or 'de ad be ef'\n  --value N --width 1|2|4   write a little-endian integer value\n  --search HEX         search RAM + XIP for a byte pattern\n  --json               print one JSON result\n  --help, -h           show this help\nReads and searches never change state_hash; writes log the edit with the cycle.\n"
+
+pub const DISASSEMBLE_USAGE: str = "usage: fm1 disassemble [--session S] [--at HEX] [--count N] [--json]  (alias: disasm)\n  --at HEX             start address (default current pc)\n  --count N            units to decode (default 8, max 96)\n  --json               print one JSON result\n  --help, -h           show this help\nDecodes with the pi32v2 table; a pair is one unit with both halves and the .p/# marker.\nNo symbol support yet.\n"
+
+pub const BREAKPOINT_USAGE: str = "usage: fm1 breakpoint [--session S] [--add SPEC ...] [--remove ID|ADDR ...] [--list] [--clear] [--json]\n  --add SPEC           exec:HEX, write:HEX or read:HEX (e.g. exec:0x02000120)\n  --remove ID|ADDR     remove by numeric id or hex address\n  --list               list breakpoints (default action)\n  --clear              remove every breakpoint\n  --json               print one JSON object\n  --help, -h           show this help\nExec breakpoints stop before executing at that pc; read/write breakpoints stop after the access.\n"
+
+pub const CLOSE_USAGE: str = "usage: fm1 close [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nAppends a close entry to the session log; session files stay on disk.\n"
+
+// ---------------------------------------------------------------------------
+// Human-readable output.
+
+pub fn human_open(r: OpenResult) -> str {
+    let s: str = "session ${r.session} at ${r.dir}\n"
+    s.push("firmware: ${r.firmware} (${r.kind}, ${r.firmware_bytes} bytes, sha256 ${r.firmware_hash})\n")
+    s.push("entry: ${r.entry}, profile: ${r.profile}, cycle: ${r.cycle}\n")
+    s.push("state_hash: ${r.state_hash}\n")
+    s.push("next: ${r.next[0]}; ${r.next[1]}; ${r.next[2]}\n")
+    s
+}
+
+pub fn human_run(r: RunOpResult) -> str {
+    let s: str = "stopped: ${r.stopped} (core ${r.core}) at ${r.pc}\n"
+    s.push("summary: ${r.summary}\n")
+    s.push("session: ${r.session}, profile: ${r.profile}\n")
+    s.push("cycle: ${r.cycle} (${r.ms} ms at 240 MHz), steps this call: ${r.steps}\n")
+    s.push("state_hash: ${r.state_hash}\n")
+    if r.breakpoint is .Some(bp) {
+        s.push("breakpoint: id ${bp.id} ${bp.kind} at ${bp.addr} (${bp.hits} hits) - ${bp.reason}\n")
+    }
+    s.push("exceptions: ${r.exceptions.len()}\n")
+    let i: u64 = 0u64
+    while i < r.exceptions.len() {
+        let ex: ExceptionInfo = r.exceptions[i]
+        if ex.reported_pc.is_empty() {
+            s.push("  - ${ex.name}: ${ex.reason} (culprit ${ex.culprit_pc})\n")
+        } else {
+            s.push("  - ${ex.name}: ${ex.reason} (culprit ${ex.culprit_pc}, reported ${ex.reported_pc})\n")
+        }
+        i += 1u64
+    }
+    s.push("errors: ${r.errors.len()}\n")
+    let j: u64 = 0u64
+    while j < r.errors.len() {
+        let er: ErrorInfo = r.errors[j]
+        s.push("  - ${er.kind} at ${er.pc}: ${er.message}\n")
+        j += 1u64
+    }
+    s.push("unknown_accesses: ${r.unknown_accesses.count}")
+    if !r.unknown_accesses.first.is_empty() {
+        s.push(" (first: ${r.unknown_accesses.first})")
+    }
+    s.push("\n")
+    s.push("next:")
+    let k: u64 = 0u64
+    while k < r.next.len() {
+        s.push(" ${r.next[k]};")
+        k += 1u64
+    }
+    s.push("\n")
+    s
+}
+
+pub fn human_step(r: StepOpResult) -> str {
+    let s: str = "stepped: ${r.stopped} ${r.from_pc} -> ${r.pc} (${r.steps} units retired, requested ${r.requested})\n"
+    s.push("summary: ${r.summary}\n")
+    s.push("session: ${r.session}, profile: ${r.profile}, cycle: ${r.cycle}\n")
+    s.push("next: ${r.next_disasm}\n")
+    s.push("state_hash: ${r.state_hash}\n")
+    s.push("exceptions: ${r.exceptions.len()}, errors: ${r.errors.len()}, unknown_accesses: ${r.unknown_accesses.count}\n")
+    let j: u64 = 0u64
+    while j < r.errors.len() {
+        let er: ErrorInfo = r.errors[j]
+        s.push("  - ${er.kind} at ${er.pc}: ${er.message}\n")
+        j += 1u64
+    }
+    s
+}
+
+pub fn human_state(r: StateOpResult) -> str {
+    let s: str = "session ${r.session} core ${r.core} mode ${r.mode} pc ${r.pc}\n"
+    s.push("flags: ${r.flags} n=${r.n} z=${r.z} c=${r.c} v=${r.v}  ie=${r.ie} user=${r.user} icfg=${r.icfg}\n")
+    s.push("sp=${r.sp} ssp=${r.ssp} usp=${r.usp} rets=${r.rets}\n")
+    s.push("r0=${r.r0} r1=${r.r1} r2=${r.r2} r3=${r.r3}\n")
+    s.push("r4=${r.r4} r5=${r.r5} r6=${r.r6} r7=${r.r7}\n")
+    s.push("r8=${r.r8} r9=${r.r9} r10=${r.r10} r11=${r.r11}\n")
+    s.push("r12=${r.r12} r13=${r.r13} r14=${r.r14} r15=${r.r15}\n")
+    s.push("cycle: ${r.cycle} (${r.ms} ms), insn_count: ${r.insn_count}, profile: ${r.profile}\n")
+    s.push("firmware: ${r.firmware.path} (${r.firmware.kind}, ${r.firmware.entry}, sha256 ${r.firmware.hash})\n")
+    s.push("breakpoints: ${r.breakpoints.len()}, pending_exceptions: ${r.pending_exceptions.len()}\n")
+    let i: u64 = 0u64
+    while i < r.breakpoints.len() {
+        let b: Breakpoint = r.breakpoints[i]
+        s.push("  bp ${b.id}: ${b.kind} ${b.addr} hits=${b.hits}\n")
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < r.pending_exceptions.len() {
+        let e: PendingExceptionInfo = r.pending_exceptions[j]
+        s.push("  pending: ${e.name} due ${e.due_insn} culprit ${e.culprit_pc} ${e.reason}\n")
+        j += 1u64
+    }
+    s.push("next disassembly:\n")
+    let k: u64 = 0u64
+    while k < r.next_disasm.len() {
+        s.push("  ${format_disasm_item(r.next_disasm[k])}\n")
+        k += 1u64
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn human_memory(r: MemoryOpResult) -> str {
+    if r.mode == "search" {
+        let s: str = "search ${r.pattern}: ${r.total} match(es), showing ${r.matches.len()}${if r.truncated { " (truncated)" } else { "" }}\n"
+        let i: u64 = 0u64
+        while i < r.matches.len() {
+            s.push("  ${r.matches[i].addr}: ${r.matches[i].bytes}\n")
+            i += 1u64
+        }
+        if !r.note.is_empty() {
+            s.push("note: ${r.note}\n")
+        }
+        s.push("state_hash: ${r.state_hash}\n")
+        return s
+    }
+    if r.mode == "write" {
+        let s: str = "wrote ${r.length} byte(s) at ${r.addr}: ${r.bytes}\n"
+        s.push("state_hash: ${r.state_hash}\n")
+        return s
+    }
+    let s: str = "${r.addr}: ${r.bytes}\n"
+    if !r.note.is_empty() {
+        s.push("note: ${r.note}\n")
+    }
+    if !r.path.is_empty() {
+        s.push("path: ${r.path}\n")
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn human_disassemble(r: DisassembleOpResult) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < r.items.len() {
+        s.push("${format_disasm_item(r.items[i])}\n")
+        i += 1u64
+    }
+    if !r.error.is_empty() {
+        s.push("error: ${r.error}\n")
+    }
+    if !r.note.is_empty() {
+        s.push("note: ${r.note}\n")
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn human_breakpoint(r: BreakpointOpResult) -> str {
+    let s: str = "breakpoints (${r.action}): ${r.breakpoints.len()}\n"
+    if !r.note.is_empty() {
+        s.push("note: ${r.note}\n")
+    }
+    let i: u64 = 0u64
+    while i < r.breakpoints.len() {
+        let b: Breakpoint = r.breakpoints[i]
+        s.push("  id ${b.id}: ${b.kind} ${b.addr} hits=${b.hits}\n")
+        i += 1u64
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn human_close(r: CloseResult) -> str {
+    let s: str = "closed session ${r.session} at ${r.dir} (cycle ${r.cycle})\n"
+    s.push("note: ${r.note}\n")
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+// ---------------------------------------------------------------------------
+// CLI entry points.
+
+pub fn open_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_open_args(args) {
+        OpenParse.Help => {
+            let _ = say(OPEN_USAGE)
+            0u8
+        }
+        OpenParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 open: $message")
+            std.sys.Stdio.eprintln(OPEN_USAGE)
+            2u8
+        }
+        OpenParse.Go { options } => {
+            let json: bool = options.json
+            let res: OpenResult = try { op_open(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 open: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<OpenResult>(res)
+            } else {
+                let _ = say(human_open(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn run_op_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_run_op_args(args) {
+        RunOpParse.Help => {
+            let _ = say(RUN_OP_USAGE)
+            0u8
+        }
+        RunOpParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 run: $message")
+            std.sys.Stdio.eprintln(RUN_OP_USAGE)
+            2u8
+        }
+        RunOpParse.Go { options } => {
+            let json: bool = options.json
+            let res: RunOpResult = try { op_run(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 run: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<RunOpResult>(res)
+            } else {
+                let _ = say(human_run(res))
+            }
+            exit_code_for_stopped(res.stopped)
+        }
+    }
+}
+
+pub fn step_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_step_args(args) {
+        StepParse.Help => {
+            let _ = say(STEP_USAGE)
+            0u8
+        }
+        StepParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 step: $message")
+            std.sys.Stdio.eprintln(STEP_USAGE)
+            2u8
+        }
+        StepParse.Go { options } => {
+            let json: bool = options.json
+            let res: StepOpResult = try { op_step(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 step: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<StepOpResult>(res)
+            } else {
+                let _ = say(human_step(res))
+            }
+            exit_code_for_stopped(res.stopped)
+        }
+    }
+}
+
+pub fn state_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_state_args(args) {
+        SimpleParse.Help => {
+            let _ = say(STATE_USAGE)
+            0u8
+        }
+        SimpleParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 state: $message")
+            std.sys.Stdio.eprintln(STATE_USAGE)
+            2u8
+        }
+        SimpleParse.Go { options } => {
+            let json: bool = options.json
+            let res: StateOpResult = try { op_state(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 state: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<StateOpResult>(res)
+            } else {
+                let _ = say(human_state(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn memory_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_memory_args(args) {
+        MemoryParse.Help => {
+            let _ = say(MEMORY_USAGE)
+            0u8
+        }
+        MemoryParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 memory: $message")
+            std.sys.Stdio.eprintln(MEMORY_USAGE)
+            2u8
+        }
+        MemoryParse.Go { options } => {
+            let json: bool = options.json
+            let res: MemoryOpResult = try { op_memory(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 memory: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<MemoryOpResult>(res)
+            } else {
+                let _ = say(human_memory(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn disassemble_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_disassemble_args(args) {
+        DisassembleParse.Help => {
+            let _ = say(DISASSEMBLE_USAGE)
+            0u8
+        }
+        DisassembleParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 disassemble: $message")
+            std.sys.Stdio.eprintln(DISASSEMBLE_USAGE)
+            2u8
+        }
+        DisassembleParse.Go { options } => {
+            let json: bool = options.json
+            let res: DisassembleOpResult = try { op_disassemble(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 disassemble: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<DisassembleOpResult>(res)
+            } else {
+                let _ = say(human_disassemble(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn breakpoint_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_breakpoint_args(args) {
+        BreakpointParse.Help => {
+            let _ = say(BREAKPOINT_USAGE)
+            0u8
+        }
+        BreakpointParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 breakpoint: $message")
+            std.sys.Stdio.eprintln(BREAKPOINT_USAGE)
+            2u8
+        }
+        BreakpointParse.Go { options } => {
+            let json: bool = options.json
+            let res: BreakpointOpResult = try { op_breakpoint(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 breakpoint: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<BreakpointOpResult>(res)
+            } else {
+                let _ = say(human_breakpoint(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn close_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_close_args(args) {
+        SimpleParse.Help => {
+            let _ = say(CLOSE_USAGE)
+            0u8
+        }
+        SimpleParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 close: $message")
+            std.sys.Stdio.eprintln(CLOSE_USAGE)
+            2u8
+        }
+        SimpleParse.Go { options } => {
+            let json: bool = options.json
+            let res: CloseResult = try { op_close(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 close: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<CloseResult>(res)
+            } else {
+                let _ = say(human_close(res))
+            }
+            0u8
+        }
+    }
+}

@@ -3,7 +3,7 @@
 
 namespace emulator
 
-pub const RUN_USAGE: str = "usage: fm1 run <FILE> [options]\n  FILE                  .fwsc package, an ELF (reported unsupported at step 2), or a flat binary with --raw\n  --json                print only one JSON result\n  --steps N             stop after N guest instructions (default 1000000; overrides --ms)\n  --ms N                guest milliseconds at 240 MHz (N * 240000 steps)\n  --raw                 treat FILE as a flat binary loaded at --entry\n  --entry HEX           boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240  timing profile (only compat-240 at step 2)\n  --until fault|failure accepted for compatibility; step 2 already stops on fault/unknown/gap\n  --quiet               suppress the human summary (JSON is still printed with --json)\n  --help, -h            show this help\nExit codes: 0 reached goal/limit normally, 1 firmware failed (fault/unknown/truncated),\n            2 bad usage, 3 emulator gap (unimplemented instruction or unsupported file).\n"
+pub const RUN_USAGE: str = "usage: fm1 run <FILE> [options]\n  FILE                  .fwsc package, an ELF (reported unsupported at step 2), or a flat binary with --raw\n  --json                print only one JSON result\n  --steps N             stop after N guest instructions (default 1000000; overrides --ms)\n  --ms N                guest milliseconds at 240 MHz (N * 240000 steps)\n  --raw                 treat FILE as a flat binary loaded at --entry\n  --entry HEX           boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240  timing profile (only compat-240 at step 2)\n  --until fault|failure accepted for compatibility; step 2 already stops on fault/unknown/gap\n  --quiet               suppress the human summary (JSON is still printed with --json)\n  --help, -h            show this help\nSession mode (no FILE): fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json] [--help]\n  --until COND          ms, pc=HEX, fault, write=HEX, breakpoint; breakpoints always apply\n  --steps/--max-steps N guest step limit for this call (default 1000000)\n  --ms/--max-ms N       guest ms limit at 240 MHz (N * 240000 steps)\n  With no --session, uses the only session under .fm1/; errors list sessions otherwise.\nExit codes: 0 reached goal/limit normally, 1 firmware failed (fault/unknown/truncated),\n            2 bad usage, 3 emulator gap (unimplemented instruction or unsupported file).\n"
 
 pub const PROFILE_COMPAT_240: str = "compat-240"
 pub const PROFILE_DEVICE: str = "device"
@@ -881,3 +881,225 @@ pub fn run_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         RunParse.Run { options } => execute_cli(options),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Canonical machine state v1 decoder (round-trips append_state).
+
+pub struct MachineState {
+    pub core: cpu.Cpu
+    pub bus: cpu.RamBus
+    pub flash: Vec<u8>
+    pub profile: u8
+    pub halt_code: u8
+    pub halt_pc: u32
+}
+
+pub enum StateDecodeError {
+    TooShort { len: u64, need: u64 }
+    BadMagic
+    UnsupportedVersion { version: u8, expected: u8 }
+    UnsupportedProfile { profile: u8 }
+    Truncated { section: str, at: u64, need: u64, len: u64 }
+    TooLarge { section: str, length: u64, limit: u64 }
+    BadByte { field: str, value: u8 }
+    BadCore { reason: str }
+    Core1Unsupported
+    CycleMismatch { header: u64, core: u64 }
+    Trailing { extra: u64, at: u64 }
+}
+
+const STATE_SECTION_LIMIT: u64 = 64u64 * 1024u64 * 1024u64
+
+pub fn StateDecodeError.message(e: StateDecodeError) -> str {
+    match e {
+        StateDecodeError.TooShort { len, need } => {
+            "state is too short: $len bytes, need at least $need"
+        }
+        StateDecodeError.BadMagic => {
+            "not an FM1SNAP canonical state (bad magic); expected bytes 'FM1SNAP\\0'"
+        }
+        StateDecodeError.UnsupportedVersion { version, expected } => {
+            "state format version $version is not supported by this emulator (expected version $expected); rebuild the session with 'fm1 replay <log>' or start a new session"
+        }
+        StateDecodeError.UnsupportedProfile { profile } => {
+            "state profile code $profile is unknown (expected 0 compat-240 or 1 device)"
+        }
+        StateDecodeError.Truncated { section, at, need, len } => {
+            "truncated state in $section at byte $at: need $need bytes, state is $len bytes"
+        }
+        StateDecodeError.TooLarge { section, length, limit } => {
+            "state $section length $length is too large (limit $limit bytes)"
+        }
+        StateDecodeError.BadByte { field, value } => {
+            "invalid $field byte $value in state (expected 0 or 1)"
+        }
+        StateDecodeError.BadCore { reason } => {
+            "invalid CPU core section in state: $reason"
+        }
+        StateDecodeError.Core1Unsupported => {
+            "state has core1_present=1, but step 2b models core 0 only; rebuild from a single-core session"
+        }
+        StateDecodeError.CycleMismatch { header, core } => {
+            "state header cycle $header does not match core insn_count $core; the snapshot is inconsistent"
+        }
+        StateDecodeError.Trailing { extra, at } => {
+            "state has $extra trailing bytes after the core section at byte $at"
+        }
+    }
+}
+
+impl std.Show for StateDecodeError {
+    fn show(e: StateDecodeError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+priv fn ds_u8(bytes: [u8], at: u64, section: str) -> u8 fails { StateDecodeError } {
+    if at >= bytes.len() {
+        fail StateDecodeError.Truncated { section: section.clone(), at: at, need: 1u64, len: bytes.len() }
+    }
+    bytes[at]
+}
+
+@overflow(wrap)
+priv fn ds_u32(bytes: [u8], at: u64, section: str) -> u32 fails { StateDecodeError } {
+    if at + 4u64 > bytes.len() {
+        fail StateDecodeError.Truncated { section: section.clone(), at: at, need: 4u64, len: bytes.len() }
+    }
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+@overflow(wrap)
+priv fn ds_u64(bytes: [u8], at: u64, section: str) -> u64 fails { StateDecodeError } {
+    if at + 8u64 > bytes.len() {
+        fail StateDecodeError.Truncated { section: section.clone(), at: at, need: 8u64, len: bytes.len() }
+    }
+    ds_u32(bytes, at, section)?.to_u64() | (ds_u32(bytes, at + 4u64, section)?.to_u64() << 32u64)
+}
+
+@overflow(wrap)
+priv fn ds_take(
+    bytes: [u8],
+    at: u64,
+    count: u64,
+    section: str,
+) -> Vec<u8> fails { StateDecodeError } {
+    let len: u64 = bytes.len()
+    if at > len || count > len - at {
+        fail StateDecodeError.Truncated { section: section.clone(), at: at, need: count, len: len }
+    }
+    bytes[at..at + count].to_vec()
+}
+
+/// Decode canonical machine state v1 (header, memory, core 0, core1_present).
+@overflow(wrap)
+pub fn decode_state(bytes: [u8]) -> MachineState fails { StateDecodeError } {
+    let len: u64 = bytes.len()
+    if len < 8u64 {
+        fail StateDecodeError.TooShort { len: len, need: 8u64 }
+    }
+    let magic: [u8; 8] = [70u8, 77u8, 49u8, 83u8, 78u8, 65u8, 80u8, 0u8]
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        if bytes[mi] != magic[mi] {
+            fail StateDecodeError.BadMagic
+        }
+        mi += 1u64
+    }
+    let at: u64 = 8u64
+    let version: u8 = ds_u8(bytes, at, "header")?
+    at += 1u64
+    if version != STATE_VERSION {
+        fail StateDecodeError.UnsupportedVersion { version: version, expected: STATE_VERSION }
+    }
+    let profile: u8 = ds_u8(bytes, at, "header")?
+    at += 1u64
+    if profile > 1u8 {
+        fail StateDecodeError.UnsupportedProfile { profile: profile }
+    }
+    let ram_base: u32 = ds_u32(bytes, at, "header")?
+    at += 4u64
+    let xip_base: u32 = ds_u32(bytes, at, "header")?
+    at += 4u64
+    let cycle: u64 = ds_u64(bytes, at, "header")?
+    at += 8u64
+    let halt_code: u8 = ds_u8(bytes, at, "header")?
+    at += 1u64
+    let halt_pc: u32 = ds_u32(bytes, at, "header")?
+    at += 4u64
+
+    let ram_len: u32 = ds_u32(bytes, at, "memory")?
+    at += 4u64
+    if ram_len.to_u64() > STATE_SECTION_LIMIT {
+        fail StateDecodeError.TooLarge { section: "ram", length: ram_len.to_u64(), limit: STATE_SECTION_LIMIT }
+    }
+    let ram: Vec<u8> = ds_take(bytes, at, ram_len.to_u64(), "memory")?
+    at += ram_len.to_u64()
+    let xip_len: u32 = ds_u32(bytes, at, "memory")?
+    at += 4u64
+    if xip_len.to_u64() > STATE_SECTION_LIMIT {
+        fail StateDecodeError.TooLarge { section: "xip", length: xip_len.to_u64(), limit: STATE_SECTION_LIMIT }
+    }
+    let xip: Vec<u8> = ds_take(bytes, at, xip_len.to_u64(), "memory")?
+    at += xip_len.to_u64()
+    let flash_len: u32 = ds_u32(bytes, at, "memory")?
+    at += 4u64
+    if flash_len.to_u64() > STATE_SECTION_LIMIT {
+        fail StateDecodeError.TooLarge { section: "flash", length: flash_len.to_u64(), limit: STATE_SECTION_LIMIT }
+    }
+    let flash: Vec<u8> = ds_take(bytes, at, flash_len.to_u64(), "memory")?
+    at += flash_len.to_u64()
+
+    let core_decoded: cpu.CoreDecoded = try { cpu.decode_core(bytes, at)? } catch { e => {
+        fail StateDecodeError.BadCore { reason: e.message() }
+    } }
+    at = core_decoded.next
+    let core1_present: u8 = ds_u8(bytes, at, "core1")?
+    at += 1u64
+    if core1_present == 1u8 {
+        fail StateDecodeError.Core1Unsupported
+    } else if core1_present != 0u8 {
+        fail StateDecodeError.BadByte { field: "core1_present", value: core1_present }
+    }
+    if at != len {
+        fail StateDecodeError.Trailing { extra: len - at, at: at }
+    }
+    if cycle != core_decoded.cpu.insn_count {
+        fail StateDecodeError.CycleMismatch { header: cycle, core: core_decoded.cpu.insn_count }
+    }
+    let bus: cpu.RamBus = cpu.RamBus {
+        ram_base: ram_base,
+        ram: ram,
+        xip_base: xip_base,
+        xip: xip,
+        last_pc: core_decoded.cpu.pc,
+        unknown: Vec.new<cpu.UnknownAccess>(),
+        unknown_count: 0u64,
+        raised: Vec.new<cpu.RaisedException>(),
+        idle_count: 0u64,
+        code_writes: 0u64,
+    }
+    MachineState {
+        core: core_decoded.cpu,
+        bus: bus,
+        flash: flash,
+        profile: profile,
+        halt_code: halt_code,
+        halt_pc: halt_pc,
+    }
+}
+
+pub fn encode_state(st: MachineState) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    append_state(mut out, st.core, st.bus, st.flash.view_of(), st.profile, st.halt_code, st.halt_pc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn state_bytes_hash(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+

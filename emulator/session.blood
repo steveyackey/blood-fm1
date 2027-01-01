@@ -1,0 +1,372 @@
+// Session files for the agent API: .fm1/<name>/{session.json,state.bin,log}.
+//
+// Every command validates the session name, takes an exclusive lock, loads
+// session.json + canonical state.bin, does its work, writes both atomically
+// and appends a text line to log. snapshots/ and out/ are created lazily by
+// the operations that need them (memory file output creates out/).
+
+namespace emulator
+
+pub const SESSION_ROOT: str = ".fm1"
+pub const EMULATOR_VERSION: str = "0.1.0"
+
+/// Uniform command failure with an exit code: 1 firmware failed, 2 bad usage
+/// (including bad/unknown sessions and refused state), 3 emulator gap.
+pub enum OpError {
+    Fail { code: u8, message: str }
+}
+
+pub fn OpError.message(e: OpError) -> str {
+    match e {
+        OpError.Fail { message, .. } => message.clone()
+    }
+}
+
+pub fn OpError.code(e: OpError) -> u8 {
+    match e {
+        OpError.Fail { code, .. } => code
+    }
+}
+
+impl std.Show for OpError {
+    fn show(e: OpError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+pub fn sjoin(a: str, b: str) -> str {
+    std.path.join_in(std.path.host_flavor(), a, b)
+}
+
+@derive(std.Json)
+pub struct FirmwareInfo {
+    pub path: str
+    pub hash: str
+    pub kind: str
+    pub entry: str
+    pub bytes: u64
+}
+
+@derive(std.Json)
+pub struct SessionOptions {
+    pub raw: bool
+    pub entry: str
+}
+
+@derive(std.Json)
+pub struct Breakpoint {
+    pub id: u64
+    pub kind: str
+    pub addr: str
+    pub hits: u64
+}
+
+@derive(std.Json)
+pub struct SessionMeta {
+    pub session: str
+    pub emulator: str
+    pub state_version: u64
+    pub firmware: FirmwareInfo
+    pub profile: str
+    pub options: SessionOptions
+    pub breakpoints: Vec<Breakpoint>
+    pub next_breakpoint_id: u64
+}
+
+pub struct SessionData {
+    pub name: str
+    pub dir: str
+    pub meta: SessionMeta
+    pub state: MachineState
+    pub state_raw: Vec<u8>
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem wrappers that turn IoError into a teaching OpError.
+
+pub fn fs_read(path: str, what: str) -> Vec<u8> needs { std.sys.Fs } fails { OpError } {
+    try { std.sys.Fs.read(path)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "cannot read $what '$path': $e" }
+    } }
+}
+
+pub fn fs_write_atomic(path: str, bytes: [u8], what: str) needs { std.sys.Fs } fails { OpError } {
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "cannot write $what '$path': $e" }
+    } }
+}
+
+pub fn fs_make_dir_all(path: str, what: str) needs { std.sys.Fs } fails { OpError } {
+    try { std.sys.Fs.make_dir_all(path)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "cannot create $what '$path': $e" }
+    } }
+}
+
+pub fn fs_remove_tree_if_exists(path: str) needs { std.sys.Fs } fails { OpError } {
+    if std.sys.Fs.exists(path) ?? false {
+        try { std.sys.Fs.remove_tree(path)? } catch { e => {
+            fail OpError.Fail { code: 2u8, message: "cannot remove '$path': $e" }
+        } }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names, paths and session selection.
+
+pub fn valid_session_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+pub fn invalid_name_message(name: str) -> str {
+    "invalid session name '$name'; use 1-64 characters from A-Z, a-z, 0-9, '-' or '_' (no slashes, dots or '..')"
+}
+
+pub fn session_dir(root: str, name: str) -> str {
+    sjoin(root, name)
+}
+
+pub fn list_sessions(root: str) -> Vec<str> needs { std.sys.Fs } fails { OpError } {
+    let out = Vec.new<str>()
+    if !(std.sys.Fs.exists(root) ?? false) {
+        return out
+    }
+    let entries = try { std.sys.Fs.list(root)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "cannot list sessions under '$root': $e" }
+    } }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        let is_dir: bool = match e.kind {
+            std.sys.FileKind.Dir => true,
+            _ => false,
+        }
+        if is_dir && valid_session_name(e.name) {
+            let dir: str = session_dir(root, e.name)
+            if std.sys.Fs.exists(sjoin(dir, "session.json")) ?? false {
+                out.push(e.name.clone())
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn join_names(names: Vec<str>) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < names.len() {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        s.push(names[i])
+        i += 1u64
+    }
+    s
+}
+
+pub fn resolve_session(root: str, explicit: Option<str>) -> str needs { std.sys.Fs } fails { OpError } {
+    match explicit {
+        .Some(name) => {
+            if !valid_session_name(name) {
+                fail OpError.Fail { code: 2u8, message: invalid_name_message(name) }
+            }
+            let dir: str = session_dir(root, name)
+            let have: bool = (std.sys.Fs.exists(sjoin(dir, "session.json")) ?? false)
+                || (std.sys.Fs.exists(sjoin(dir, "state.bin")) ?? false)
+            if !have {
+                let names: Vec<str> = list_sessions(root)?
+                if names.is_empty() {
+                    fail OpError.Fail {
+                        code: 2u8,
+                        message: "unknown session '$name'; no sessions exist under '$root' yet (create one with 'fm1 open FILE --session $name')",
+                    }
+                }
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "unknown session '$name'; existing sessions: ${join_names(names)}",
+                }
+            }
+            name.clone()
+        }
+        .None => {
+            let names: Vec<str> = list_sessions(root)?
+            if names.len() == 1u64 {
+                names[0].clone()
+            } else if names.is_empty() {
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "no sessions exist under '$root'; create one with 'fm1 open FILE --session NAME'",
+                }
+            } else {
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "multiple sessions exist (${join_names(names)}); pass --session NAME to pick one",
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_open_session(root: str, explicit: Option<str>) -> str needs { std.sys.Fs } fails { OpError } {
+    match explicit {
+        .Some(name) => {
+            if !valid_session_name(name) {
+                fail OpError.Fail { code: 2u8, message: invalid_name_message(name) }
+            }
+            name.clone()
+        }
+        .None => {
+            let names: Vec<str> = list_sessions(root)?
+            if names.len() == 1u64 {
+                names[0].clone()
+            } else if names.len() == 0u64 {
+                "default"
+            } else {
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "multiple sessions exist (${join_names(names)}); pass --session NAME (open overwrites that session)",
+                }
+            }
+        }
+    }
+}
+
+pub fn session_lock_path(dir: str) -> str {
+    sjoin(dir, "session.json")
+}
+
+pub fn lock_session(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { OpError } {
+    let p: str = session_lock_path(dir)
+    try { std.sys.Fs.lock_path(p)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "cannot lock session at '$p': $e" }
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// Meta and state load/save.
+
+pub fn reset_session_dir(dir: str) needs { std.sys.Fs } fails { OpError } {
+    fs_make_dir_all(dir, "session directory")?
+    let names: [str; 5] = ["session.json", "state.bin", "log", "snapshots", "out"]
+    for i in 0..5u64 {
+        fs_remove_tree_if_exists(sjoin(dir, names[i]))?
+    }
+}
+
+pub fn load_session_data(root: str, name: str) -> SessionData needs { std.sys.Fs } fails { OpError } {
+    let dir: str = session_dir(root, name)
+    let meta_path: str = sjoin(dir, "session.json")
+    let meta_bytes: Vec<u8> = fs_read(meta_path, "session metadata")?
+    let meta_text: str = try { std.Vec.to_str(meta_bytes)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "session '$name': session.json is not valid UTF-8: $e" }
+    } }
+    let meta: SessionMeta = try { std.json.decode<SessionMeta>(meta_text)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "session '$name': cannot parse session.json: $e" }
+    } }
+    if meta.emulator != EMULATOR_VERSION {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name' was written by emulator version '${meta.emulator}'; this is '${EMULATOR_VERSION}'. Refusing it: rebuild it from the log with 'fm1 replay <log>' or start a new session with 'fm1 open'",
+        }
+    }
+    if meta.state_version != STATE_VERSION.to_u64() {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name' uses state format version ${meta.state_version}; this emulator supports 1. Rebuild it from the log with 'fm1 replay <log>' or start a new session with 'fm1 open'",
+        }
+    }
+    if meta.profile != PROFILE_COMPAT_240 {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name' profile '${meta.profile}' is not supported at step 2b (only compat-240)",
+        }
+    }
+    let state_path: str = sjoin(dir, "state.bin")
+    let state_raw: Vec<u8> = fs_read(state_path, "session state.bin")?
+    let st: MachineState = try { decode_state(state_raw.view_of())? } catch { e => {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name': invalid state.bin: ${e.message()}; rebuild with 'fm1 replay <log>' or start a new session",
+        }
+    } }
+    if st.profile != profile_id(meta.profile) {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name': session.json profile '${meta.profile}' does not match the profile in state.bin",
+        }
+    }
+    SessionData {
+        name: name.clone(),
+        dir: dir,
+        meta: meta,
+        state: st,
+        state_raw: state_raw,
+    }
+}
+
+pub fn save_meta(root: str, name: str, meta: SessionMeta) needs { std.sys.Fs } fails { OpError } {
+    let dir: str = session_dir(root, name)
+    let text: str = std.json.encode<SessionMeta>(meta)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    fs_write_atomic(sjoin(dir, "session.json"), bytes.view_of(), "session metadata")?
+}
+
+pub fn save_state(root: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails { OpError } {
+    let dir: str = session_dir(root, name)
+    fs_write_atomic(sjoin(dir, "state.bin"), bytes, "session state.bin")?
+}
+
+pub fn append_log(root: str, name: str, line: str) needs { std.sys.Fs } fails { OpError } {
+    let dir: str = session_dir(root, name)
+    let path: str = sjoin(dir, "log")
+    let out = std.bytes.Bytes.new()
+    if std.sys.Fs.exists(path) ?? false {
+        let old: Vec<u8> = fs_read(path, "session log")?
+        out.push_bytes(old.view_of())
+    }
+    out.push_str(line)
+    out.push_byte(10u8)
+    let vec: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    fs_write_atomic(path, vec.view_of(), "session log")?
+}
+
+pub fn log_line(cycle: u64, op: str, detail: str) -> str {
+    if detail.is_empty() {
+        "cycle=$cycle op=$op"
+    } else {
+        "cycle=$cycle op=$op $detail"
+    }
+}
+
+pub fn out_dir(root: str, name: str) -> str needs { std.sys.Fs } fails { OpError } {
+    let dir: str = sjoin(session_dir(root, name), "out")
+    fs_make_dir_all(dir, "session out directory")?
+    dir
+}
+
+pub fn snapshots_dir(root: str, name: str) -> str needs { std.sys.Fs } fails { OpError } {
+    let dir: str = sjoin(session_dir(root, name), "snapshots")
+    fs_make_dir_all(dir, "session snapshots directory")?
+    dir
+}

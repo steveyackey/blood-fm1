@@ -950,3 +950,84 @@ test "misaligned store writes aligned word and idle sets flag" {
     assert bus.idle_count == 1u64
     assert !r1.idle
 }
+
+// ---------------------------------------------------------------------------
+// Canonical core section decode round-trip and rejection.
+
+test "canonical core decode round trips bytes and hash" {
+    let cpu: Cpu = sample_cpu()
+    let bytes: Vec<u8> = state_bytes(cpu)
+    let dec: CoreDecoded = decode_core(bytes.view_of(), 0u64)?
+    assert dec.next == bytes.len()
+    let again: Vec<u8> = state_bytes(dec.cpu)
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        assert bytes[i] == again[i]
+        i += 1u64
+    }
+    assert state_hash(dec.cpu) == state_hash(cpu)
+    assert dec.cpu.pc == cpu.pc
+    assert dec.cpu.get_r(15u64) == 0xDEADBEEFu32
+    assert dec.cpu.flags == 0x0Au8
+    assert dec.cpu.irq_levels.len() == 2u64
+    assert dec.cpu.pred_skips.len() == 1u64
+    assert dec.cpu.exceptions.len() == 1u64
+    assert dec.cpu.exceptions[0].due_insn == 12350u32
+    assert dec.cpu.emu_msg == 5u32
+
+    // Pair fields decode too when pair_pending is set.
+    let p: Cpu = sample_cpu()
+    p.pair_pending = true
+    p.pair_vals[2] = 0x11223344u32
+    p.pair_masks[2] = 0xFFu32
+    let pb: Vec<u8> = state_bytes(p)
+    let pd: CoreDecoded = decode_core(pb.view_of(), 0u64)?
+    assert pd.cpu.pair_pending
+    assert pd.cpu.pair_vals[2] == 0x11223344u32
+    assert pd.cpu.pair_masks[2] == 0xFFu32
+    let pb2: Vec<u8> = state_bytes(pd.cpu)
+    assert pb2.len() == pb.len()
+    assert state_hash(pd.cpu) == state_hash(p)
+}
+
+test "canonical core decode rejects truncation and bad fields" {
+    let cpu: Cpu = sample_cpu()
+    let bytes: Vec<u8> = state_bytes(cpu)
+    match try { decode_core(bytes.view_of()[0..10u64], 0u64)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("truncated") }
+    }
+    match try { decode_core(bytes.view_of()[0..bytes.len() - 1u64], 0u64)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            let m: str = e.message()
+            assert m.contains("truncated") || m.contains("exceptions")
+        }
+    }
+    let bad_user: Vec<u8> = bytes.view_of().to_vec()
+    bad_user[114u64] = 2u8
+    match try { decode_core(bad_user.view_of(), 0u64)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("user") }
+    }
+    let bad_flags: Vec<u8> = bytes.view_of().to_vec()
+    bad_flags[85u64] = 0x80u8
+    match try { decode_core(bad_flags.view_of(), 0u64)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("flags") }
+    }
+    let huge_irq: Vec<u8> = bytes.view_of().to_vec()
+    huge_irq[121u64] = 0xFFu8
+    huge_irq[122u64] = 0xFFu8
+    huge_irq[123u64] = 0xFFu8
+    huge_irq[124u64] = 0xFFu8
+    match try { decode_core(huge_irq.view_of(), 0u64)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("irq_levels") }
+    }
+    // Offset beyond the buffer is truncated, not a panic.
+    match try { decode_core(bytes.view_of(), bytes.len() + 1u64)? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("truncated") }
+    }
+}

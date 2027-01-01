@@ -1,6 +1,45 @@
 namespace emulator
 
-pub const USAGE: str = "FM-1 emulator\nusage: fm1 <command> [args]\ncommands:\n  run <FILE> [--json] [--steps N] [--ms N] [--entry HEX] [--raw] [--profile compat-240] [--quiet] [--help]\n         run a .fwsc package or raw binary on core 0 and print the state hash\n  fw build <ENTRY> [--out DIR] [--toolchain DIR] [--blood BIN] [--opt LEVEL] [--quiet] [--help]\n         build a Blood firmware entry with the pi32v2 LLVM toolchain into an ELF and raw binary\n  fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n         download and verify catalogue .fwsc packages into a cache outside the repo\n"
+pub const USAGE: str = "FM-1 emulator\nusage: fm1 <command> [args]\ncommands:\n  run <FILE> [--json] [--steps N] [--ms N] [--entry HEX] [--raw] [--profile compat-240] [--quiet] [--help]\n         run a .fwsc package or raw binary on core 0 and print the state hash\n  open <FIRMWARE> [--session NAME] [--raw] [--entry HEX] [--profile compat-240] [--json] [--help]\n         load a firmware into a session under .fm1/<NAME>/\n  run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json] [--help]\n         run a session (no FILE) until a condition/limit/breakpoint (COND: ms, pc=HEX, fault, write=HEX, breakpoint)\n  step [--session S] [--count N] [--over] [--out] [--json] [--help]\n         execute instruction units in a session\n  state [--session S] [--json] [--help]\n         print registers, flags, stacks, exceptions, breakpoints and next disassembly\n  memory [--session S] [--addr HEX] [--len N] [--write HEX --bytes HEX|--value N --width 1|2|4] [--search HEX] [--json] [--help]\n         read, write or search RAM/XIP memory\n  disassemble [--session S] [--at HEX] [--count N] [--json] [--help]   (alias: disasm)\n         decode pi32v2 instructions from a session\n  breakpoint [--session S] [--add SPEC] [--remove ID|ADDR] [--list] [--clear] [--json] [--help]\n         manage exec/read/write breakpoints (SPEC: exec:HEX, write:HEX, read:HEX)\n  close [--session S] [--json] [--help]\n         append a close entry to the session log\n  fw build <ENTRY> [--out DIR] [--toolchain DIR] [--blood BIN] [--opt LEVEL] [--quiet] [--help]\n         build a Blood firmware entry with the pi32v2 LLVM toolchain into an ELF and raw binary\n  fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n         download and verify catalogue .fwsc packages into a cache outside the repo\n"
+
+fn args_have_session(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--session" || a.starts_with("--session=") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn args_look_like_file_run(args: [str]) -> bool {
+    if args_have_session(args) {
+        return false
+    }
+    // A bare --help keeps the legacy file-run help (which also mentions session run).
+    if args.len() == 1u64 && (args[0] == "--help" || args[0] == "-h") {
+        return true
+    }
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    let after_dd: bool = false
+    while i < n {
+        let a: str = args[i]
+        if !after_dd && a == "--" {
+            after_dd = true
+            i += 1u64
+        } else if !after_dd && (a == "--steps" || a == "--ms" || a == "--entry" || a == "--profile" || a == "--until") {
+            i += 2u64
+        } else if !after_dd && a.starts_with("-") {
+            i += 1u64
+        } else {
+            return true
+        }
+    }
+    false
+}
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
@@ -20,7 +59,31 @@ pub fn main() -> u8 {
         }
         if first == "run" {
             let rest = args.slice(1u64, args.len())
-            return run_run(rest)
+            if args_look_like_file_run(rest) {
+                return run_run(rest)
+            }
+            return run_op_run(rest)
+        }
+        if first == "open" {
+            return open_run(args.slice(1u64, args.len()))
+        }
+        if first == "step" {
+            return step_run(args.slice(1u64, args.len()))
+        }
+        if first == "state" {
+            return state_run(args.slice(1u64, args.len()))
+        }
+        if first == "memory" {
+            return memory_run(args.slice(1u64, args.len()))
+        }
+        if first == "disassemble" || first == "disasm" {
+            return disassemble_run(args.slice(1u64, args.len()))
+        }
+        if first == "breakpoint" {
+            return breakpoint_run(args.slice(1u64, args.len()))
+        }
+        if first == "close" {
+            return close_run(args.slice(1u64, args.len()))
         }
         if first == "fw" {
             let rest = args.slice(1u64, args.len())

@@ -1,0 +1,931 @@
+namespace emulator
+
+// Agent API step 2b tests: canonical state decode, sessions, and the seven
+// operations. Each test that touches files uses its own TempDir.
+
+fn at_path(t_path: str, leaf: str) -> str {
+    std.path.join(t_path, leaf)
+}
+
+fn write_hex_file(path: str, hex: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = parse_hex_bytes(hex) ?? Vec.new<u8>()
+    std.sys.Fs.write_atomic(path, v.view_of())?
+}
+
+fn open_opts(file: str, session: str, raw: bool, entry: u32) -> OpenOptions {
+    OpenOptions {
+        firmware: file.clone(),
+        session: .Some(session.clone()),
+        raw: raw,
+        has_entry: true,
+        entry: entry,
+        profile: PROFILE_COMPAT_240.clone(),
+        json: true,
+    }
+}
+
+fn simple_opts(session: Option<str>) -> SimpleOptions {
+    SimpleOptions { session: session.clone(), json: true }
+}
+
+fn run_opts(session: str, cond: RunCond, cond_text: str, steps: u64) -> RunOpOptions {
+    RunOpOptions {
+        session: .Some(session.clone()),
+        json: true,
+        cond: cond,
+        cond_text: cond_text.clone(),
+        steps: .Some(steps),
+        ms: .None,
+    }
+}
+
+fn step_opts(session: str, count: u64, over: bool, out: bool) -> StepOptions {
+    StepOptions {
+        session: .Some(session.clone()),
+        json: true,
+        count: count,
+        has_count: count != 1u64,
+        over: over,
+        out: out,
+    }
+}
+
+fn memory_base_opts(session: str) -> MemoryOptions {
+    MemoryOptions {
+        session: .Some(session.clone()),
+        json: true,
+        addr: .None,
+        len: .None,
+        write_addr: .None,
+        data: Vec.new<u8>(),
+        has_data: false,
+        value: .None,
+        width: 0u64,
+        has_width: false,
+        search: Vec.new<u8>(),
+        has_search: false,
+    }
+}
+
+fn mem_read_opts(session: str, addr: u32, len: u64) -> MemoryOptions {
+    let o: MemoryOptions = memory_base_opts(session)
+    o.addr = .Some(addr)
+    o.len = .Some(len)
+    o
+}
+
+fn mem_write_bytes_opts(session: str, addr: u32, hex: str) -> MemoryOptions {
+    let o: MemoryOptions = memory_base_opts(session)
+    o.write_addr = .Some(addr)
+    o.data = parse_hex_bytes(hex) ?? Vec.new<u8>()
+    o.has_data = true
+    o
+}
+
+fn mem_search_opts(session: str, hex: str) -> MemoryOptions {
+    let o: MemoryOptions = memory_base_opts(session)
+    o.search = parse_hex_bytes(hex) ?? Vec.new<u8>()
+    o.has_search = true
+    o
+}
+
+fn dis_opts(session: str, at: Option<u32>, count: u64) -> DisassembleOptions {
+    DisassembleOptions {
+        session: .Some(session.clone()),
+        json: true,
+        at: at,
+        count: count,
+        count_given: 0u64,
+    }
+}
+
+fn bp_opts(session: str) -> BreakpointOptions {
+    BreakpointOptions {
+        session: .Some(session.clone()),
+        json: true,
+        adds: Vec.new<str>(),
+        removes: Vec.new<str>(),
+        list: false,
+        clear: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical state v1 decode/round-trip.
+
+test "machine state decode round trips bytes and hash" {
+    let entry: u32 = 0x02000120u32
+    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
+    core.set_r(3u64, 0x12345678u32)
+    core.insn_count = 42u64
+    core.flags = 0x0Au8
+    core.irq_levels.push(2u8)
+    core.exceptions.push(cpu.PendingException {
+        due_insn: 45u32,
+        kind: cpu.EXC_MISALIGNED_32,
+        addr: 0x01c00001u32,
+        value: 0u32,
+        pc: entry,
+    })
+    let bus: cpu.RamBus = cpu.RamBus.with_ram_size(0x1000u64)
+    bus.ram[7] = 0xABu8
+    bus.xip.push(0x19u8)
+    bus.xip.push(0x1cu8)
+    let flash: Vec<u8> = Vec.filled<u8>(8u64, 0x5Au8)
+    let bytes: Vec<u8> = state_bytes(core, bus, flash.view_of(), 0u8, 3u8, entry)
+    let st: MachineState = decode_state(bytes.view_of())?
+    assert st.profile == 0u8
+    assert st.halt_code == 3u8
+    assert st.halt_pc == entry
+    assert st.core.pc == entry
+    assert st.core.get_r(3u64) == 0x12345678u32
+    assert st.core.insn_count == 42u64
+    assert st.core.flags == 0x0Au8
+    assert st.core.irq_levels.len() == 1u64
+    assert st.core.exceptions.len() == 1u64
+    assert st.bus.ram.len() == 0x1000u64
+    assert st.bus.ram[7] == 0xABu8
+    assert st.bus.xip.len() == 2u64
+    assert st.bus.xip[1] == 0x1cu8
+    assert st.flash.len() == 8u64 && st.flash[3] == 0x5Au8
+    let again: Vec<u8> = encode_state(st)
+    assert again.len() == bytes.len()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        assert again[i] == bytes[i]
+        i += 1u64
+    }
+    assert state_bytes_hash(again.view_of()) == state_bytes_hash(bytes.view_of())
+}
+
+test "machine state decode rejects magic version truncation and mismatch" {
+    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, 0x02000000u32)
+    let bus: cpu.RamBus = cpu.RamBus.with_ram_size(0x40u64)
+    let flash: Vec<u8> = Vec.new<u8>()
+    let bytes: Vec<u8> = state_bytes(core, bus, flash.view_of(), 0u8, 0u8, core.pc)
+
+    let bad_magic: Vec<u8> = bytes.view_of().to_vec()
+    bad_magic[0] = 0u8
+    match try { decode_state(bad_magic.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("magic") }
+    }
+    let bad_ver: Vec<u8> = bytes.view_of().to_vec()
+    bad_ver[8] = 99u8
+    match try { decode_state(bad_ver.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            let m: str = e.message()
+            assert m.contains("version 99")
+            assert m.contains("fm1 replay")
+        }
+    }
+    match try { decode_state(bytes.view_of()[0..20u64])? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("truncated") || e.message().contains("too short") }
+    }
+    // Header cycle at offset 18 is a u64; change it so it disagrees with core insn_count.
+    let bad_cycle: Vec<u8> = bytes.view_of().to_vec()
+    bad_cycle[18] = 5u8
+    match try { decode_state(bad_cycle.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("cycle") }
+    }
+    // Bump core1_present at the last byte.
+    let core1: Vec<u8> = bytes.view_of().to_vec()
+    core1[core1.len() - 1u64] = 1u8
+    match try { decode_state(core1.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("core1") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing teaching.
+
+test "agent argument parsers teach bad input" {
+    match parse_run_op_args(["--until", "foo"]) {
+        RunOpParse.Usage { message } => {
+            assert message.contains("unknown --until condition 'foo'")
+            assert message.contains("pc=HEX")
+            assert message.contains("write=HEX")
+        }
+        _ => { assert false }
+    }
+    match parse_run_op_args(["--until", "pc=zz"]) {
+        RunOpParse.Usage { message } => { assert message.contains("invalid --until pc address") }
+        _ => { assert false }
+    }
+    match parse_run_op_args(["--until", "write=nothex"]) {
+        RunOpParse.Usage { message } => { assert message.contains("invalid --until write address") }
+        _ => { assert false }
+    }
+    match parse_run_op_args(["--steps", "-1"]) {
+        RunOpParse.Usage { message } => { assert message.contains("invalid --steps") }
+        _ => { assert false }
+    }
+    match parse_run_op_args(["--session"]) {
+        RunOpParse.Usage { message } => { assert message.contains("--session needs") }
+        _ => { assert false }
+    }
+    match parse_run_op_args(["file.bin"]) {
+        RunOpParse.Usage { message } => { assert message.contains("takes no FILE") }
+        _ => { assert false }
+    }
+    match parse_run_op_args(["--until=pc=0x02000120", "--max-steps=7", "--max-ms=2", "--json"]) {
+        RunOpParse.Go { options } => {
+            assert options.steps is .Some(7u64)
+            assert options.ms is .Some(2u64)
+            assert options.json
+        }
+        _ => { assert false }
+    }
+    match parse_step_args(["--back"]) {
+        StepParse.Usage { message } => { assert message.contains("not supported yet") }
+        _ => { assert false }
+    }
+    match parse_step_args(["--count", "0"]) {
+        StepParse.Usage { message } => { assert message.contains("at least 1") }
+        _ => { assert false }
+    }
+    match parse_step_args(["--over", "--out"]) {
+        StepParse.Usage { message } => { assert message.contains("mutually exclusive") }
+        _ => { assert false }
+    }
+    match parse_memory_args(["--write", "0x01c00100", "--value", "300", "--width", "1", "--json"]) {
+        MemoryParse.Go { options } => {
+            assert options.has_data == false
+            assert options.width == 1u64
+            assert options.value is .Some(300u64)
+        }
+        _ => { assert false }
+    }
+    match parse_memory_args(["--write", "0x01c00100", "--value", "3"]) {
+        MemoryParse.Usage { message } => { assert message.contains("--width") }
+        _ => { assert false }
+    }
+    match parse_memory_args(["--write", "0x01c00100", "--bytes", "zz"]) {
+        MemoryParse.Usage { message } => { assert message.contains("even number of hex") }
+        _ => { assert false }
+    }
+    match parse_memory_args(["--search", "dead", "--addr", "0x01c00000"]) {
+        MemoryParse.Usage { message } => { assert message.contains("cannot be combined") }
+        _ => { assert false }
+    }
+    match parse_disassemble_args(["--at", "zz"]) {
+        DisassembleParse.Usage { message } => { assert message.contains("invalid --at") }
+        _ => { assert false }
+    }
+    match parse_breakpoint_args(["--add", "exec:0x1", "--list"]) {
+        BreakpointParse.Usage { message } => { assert message.contains("--list alone") }
+        _ => { assert false }
+    }
+    match parse_open_args(["--entry", "zz", "a.fwsc"]) {
+        OpenParse.Usage { message } => { assert message.contains("invalid --entry") }
+        _ => { assert false }
+    }
+    match parse_open_args(["--profile", "device", "a.fwsc"]) {
+        OpenParse.Usage { message } => { assert message.contains("only compat-240") }
+        _ => { assert false }
+    }
+    match parse_open_args(["--session", "a", "--name", "b", "a.fwsc"]) {
+        OpenParse.Usage { message } => { assert message.contains("aliases") }
+        _ => { assert false }
+    }
+    match parse_open_args(["a.fwsc", "--bogus"]) {
+        OpenParse.Usage { message } => { assert message.contains("unknown option") }
+        _ => { assert false }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// open / state / memory / disassemble and read-only hash stability.
+
+test "open state memory disassemble keep read-only hash" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1agent")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = at_path(t.path(), ".fm1")
+        let bin: str = at_path(t.path(), "loop.bin")
+        write_hex_file(bin, "191cf05e")?
+
+        let opened: OpenResult = op_open(root, open_opts(bin, "s1", true, 0x02000000u32))?
+        assert opened.session == "s1"
+        assert opened.kind == "raw"
+        assert opened.entry == "0x02000000"
+        assert opened.pc == "0x02000000"
+        assert opened.cycle == 0u64
+        assert opened.state_hash.len() == 64u64
+        assert opened.firmware_hash.len() == 64u64
+        assert std.enc.is_lower_hex(opened.state_hash)
+        assert (std.sys.Fs.exists(at_path(t.path(), ".fm1/s1/session.json")) ?? false)
+        assert (std.sys.Fs.exists(at_path(t.path(), ".fm1/s1/state.bin")) ?? false)
+        assert (std.sys.Fs.exists(at_path(t.path(), ".fm1/s1/log")) ?? false)
+        assert !(std.sys.Fs.exists(at_path(t.path(), ".fm1/s1/snapshots")) ?? false)
+
+        let st: StateOpResult = op_state(root, simple_opts(.Some("s1")))?
+        assert st.session == "s1"
+        assert st.core == 0u64
+        assert st.pc == "0x02000000"
+        assert st.r0 == "0x01c7fe08"
+        assert st.r1 == "0x02000000"
+        assert st.mode == "user"
+        assert st.user && !st.ie
+        assert st.flags == "0x00"
+        assert !st.n && !st.z && !st.c && !st.v
+        assert st.sp == "0x01c0a7b8"
+        assert st.ssp == "0x01c09800"
+        assert st.usp == "0x01c01114"
+        assert st.rets == "0x01c02dee"
+        assert st.icfg == "0x02050500"
+        assert st.insn_count == 0u64 && st.cycle == 0u64
+        assert st.profile == "compat-240"
+        assert st.firmware.path == bin
+        assert st.firmware.kind == "raw"
+        assert st.firmware.entry == "0x02000000"
+        assert st.firmware.bytes == 4u64
+        assert st.pending_exceptions.len() == 0u64
+        assert st.breakpoints.len() == 0u64
+        assert st.next_disasm.len() >= 1u64
+        assert st.next_disasm[0].addr == "0x02000000"
+        assert st.next_disasm[0].text == "r1 = r1 + r1"
+        let h0: str = opened.state_hash.clone()
+        assert st.state_hash == h0
+
+        // One session can be picked without --session.
+        let st_auto: StateOpResult = op_state(root, simple_opts(.None))?
+        assert st_auto.session == "s1"
+        assert st_auto.state_hash == h0
+
+        let rd: MemoryOpResult = op_memory(root, mem_read_opts("s1", 0x02000000u32, 4u64))?
+        assert rd.mode == "read"
+        assert rd.addr == "0x02000000"
+        assert rd.bytes == "19 1c f0 5e"
+        assert rd.length == 4u64
+        assert rd.state_hash == h0
+
+        let dis: DisassembleOpResult = op_disassemble(root, dis_opts("s1", .Some(0x02000000u32), 2u64))?
+        assert dis.items.len() == 2u64
+        assert dis.items[0].addr == "0x02000000"
+        assert dis.items[0].length == 2u64
+        assert dis.items[0].bytes == "19 1c"
+        assert dis.items[0].text == "r1 = r1 + r1"
+        assert dis.items[0].form == "add.rrr"
+        assert !dis.items[0].pair
+        assert dis.items[1].addr == "0x02000002"
+        assert dis.items[1].bytes == "f0 5e"
+        assert dis.items[1].text == "if (r0 != 0) goto -4"
+        assert dis.state_hash == h0
+
+        let wr: MemoryOpResult = op_memory(root, mem_write_bytes_opts("s1", 0x01c00100u32, "deadbeef"))?
+        assert wr.mode == "write"
+        assert wr.addr == "0x01c00100"
+        assert wr.bytes == "de ad be ef"
+        assert wr.length == 4u64
+        assert wr.state_hash != h0
+
+        let back: MemoryOpResult = op_memory(root, mem_read_opts("s1", 0x01c00100u32, 4u64))?
+        assert back.bytes == "de ad be ef"
+        assert back.state_hash == wr.state_hash
+
+        let search: MemoryOpResult = op_memory(root, mem_search_opts("s1", "deadbeef"))?
+        assert search.mode == "search"
+        assert search.total >= 1u64
+        assert search.truncated == false
+        assert search.matches.len() >= 1u64
+        assert search.matches[0].addr == "0x01c00100"
+        assert search.pattern == "de ad be ef"
+        assert search.state_hash == wr.state_hash
+
+        // Reading more than the inline cap writes the full bytes to out/ lazily.
+        let big: MemoryOpResult = op_memory(root, mem_read_opts("s1", 0x01c00200u32, 300u64))?
+        assert big.truncated
+        assert big.inline_length == 256u64
+        assert !big.path.is_empty()
+        assert big.note.contains("full bytes in")
+        assert (std.sys.Fs.exists(big.path) ?? false)
+        let big_file = std.sys.Fs.read(big.path)?
+        assert big_file.len() == 300u64
+        assert (std.sys.Fs.exists(at_path(t.path(), ".fm1/s1/out")) ?? false)
+        assert big.state_hash == wr.state_hash
+
+        let st2: StateOpResult = op_state(root, simple_opts(.Some("s1")))?
+        assert st2.state_hash == wr.state_hash
+        let dis2: DisassembleOpResult = op_disassemble(root, dis_opts("s1", .None, 4u64))?
+        assert dis2.state_hash == wr.state_hash
+
+        let log_text: str = std.sys.Fs.read_text(at_path(t.path(), ".fm1/s1/log"))?
+        assert log_text.contains("op=open")
+        assert log_text.contains("op=state")
+        assert log_text.contains("op=memory")
+        assert log_text.contains("op=memory write")
+        assert log_text.contains("op=disassemble")
+        assert log_text.contains("cycle=")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run, conditions, breakpoints, faults, gaps, chunked state equality.
+
+test "run limit pc chunking and condition" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1run")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = at_path(t.path(), ".fm1")
+        let bin: str = at_path(t.path(), "loop.bin")
+        write_hex_file(bin, "191cf05e")?
+
+        let _a = op_open(root, open_opts(bin, "whole", true, 0x02000000u32))?
+        let whole: RunOpResult = op_run(root, run_opts("whole", RunCond.Limit, "limit", 1000u64))?
+        assert whole.stopped == "limit_guest"
+        assert whole.steps == 1000u64
+        assert whole.cycle == 1000u64
+        assert whole.profile == "compat-240"
+        assert whole.gap == false
+        assert whole.errors.len() == 0u64
+        assert whole.exceptions.len() == 0u64
+        assert whole.unknown_accesses.count == 0u64
+        assert exit_code_for_stopped(whole.stopped) == 0u8
+        assert whole.pc == "0x02000000"
+        assert whole.state_hash.len() == 64u64
+
+        let _b = op_open(root, open_opts(bin, "chunk", true, 0x02000000u32))?
+        let c1: RunOpResult = op_run(root, run_opts("chunk", RunCond.Limit, "limit", 300u64))?
+        assert c1.steps == 300u64 && c1.cycle == 300u64
+        let c2: RunOpResult = op_run(root, run_opts("chunk", RunCond.Limit, "limit", 700u64))?
+        assert c2.steps == 700u64 && c2.cycle == 1000u64
+        assert c2.state_hash == whole.state_hash
+        assert c2.pc == whole.pc
+
+        // Ten calls of 100 also equal 1000 in one call.
+        let _c = op_open(root, open_opts(bin, "chunk10", true, 0x02000000u32))?
+        let k: u64 = 0u64
+        let last_hash: str = ""
+        while k < 10u64 {
+            let r: RunOpResult = op_run(root, run_opts("chunk10", RunCond.Limit, "limit", 100u64))?
+            assert r.steps == 100u64
+            last_hash = r.state_hash.clone()
+            k += 1u64
+        }
+        assert last_hash == whole.state_hash
+
+        // run until pc=HEX: stop before executing the target instruction.
+        let _d = op_open(root, open_opts(bin, "pc", true, 0x02000000u32))?
+        let p1: RunOpResult = op_run(root, run_opts("pc", RunCond.Limit, "limit", 1u64))?
+        assert p1.pc == "0x02000002" && p1.steps == 1u64
+        let p2: RunOpResult = op_run(root, run_opts("pc", RunCond.Pc { addr: 0x02000000u32 }, "pc=0x02000000", 10u64))?
+        assert p2.stopped == "condition"
+        assert p2.steps == 1u64
+        assert p2.pc == "0x02000000"
+        assert p2.summary.contains("0x02000000")
+        assert exit_code_for_stopped(p2.stopped) == 0u8
+
+        // --ms sets guest ms = steps / 240.
+        let _e = op_open(root, open_opts(bin, "ms", true, 0x02000000u32))?
+        let mut_opts: RunOpOptions = RunOpOptions {
+            session: .Some("ms"),
+            json: true,
+            cond: RunCond.Ms,
+            cond_text: "ms",
+            steps: .None,
+            ms: .Some(2u64),
+        }
+        let mr: RunOpResult = op_run(root, mut_opts)?
+        assert mr.stopped == "limit_guest"
+        assert mr.steps == 480000u64
+        assert mr.cycle == 480000u64
+    }
+}
+
+test "breakpoint exec write read and simple hits" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1bp")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = at_path(t.path(), ".fm1")
+        let loop_bin: str = at_path(t.path(), "loop.bin")
+        let store_bin: str = at_path(t.path(), "store.bin")
+        let load_bin: str = at_path(t.path(), "load.bin")
+        write_hex_file(loop_bin, "191cf05e")?
+        write_hex_file(store_bin, "8160f05e")?
+        write_hex_file(load_bin, "0160f05e")?
+
+        // Exec breakpoint.
+        let _a = op_open(root, open_opts(loop_bin, "ex", true, 0x02000000u32))?
+        let add = bp_opts("ex")
+        add.adds.push("exec:0x02000002")
+        let added: BreakpointOpResult = op_breakpoint(root, add)?
+        assert added.action == "add"
+        assert added.breakpoints.len() == 1u64
+        assert added.breakpoints[0].id == 1u64
+        assert added.breakpoints[0].kind == "exec"
+        assert added.breakpoints[0].addr == "0x02000002"
+        assert added.breakpoints[0].hits == 0u64
+        let now_hash: str = added.state_hash.clone()
+
+        let listed: BreakpointOpResult = op_breakpoint(root, bp_opts("ex"))?
+        assert listed.action == "list"
+        assert listed.breakpoints.len() == 1u64
+        assert listed.state_hash == now_hash
+
+        let r: RunOpResult = op_run(root, run_opts("ex", RunCond.Breakpoint, "breakpoint", 10u64))?
+        assert r.stopped == "breakpoint"
+        assert r.steps == 1u64
+        assert r.pc == "0x02000002"
+        let hit_bp: BreakpointHit = match r.breakpoint { .Some(b) => b, .None => { assert false; BreakpointHit { id:0u64, kind:"", addr:"", hits:0u64, reason:"", pc:"" } } }
+        assert hit_bp.id == 1u64
+        assert hit_bp.kind == "exec"
+        assert hit_bp.addr == "0x02000002"
+        assert hit_bp.hits == 1u64
+        assert hit_bp.reason.contains("exec breakpoint")
+        assert r.summary.contains("breakpoint id 1")
+
+        let listed2: BreakpointOpResult = op_breakpoint(root, bp_opts("ex"))?
+        assert listed2.breakpoints[0].hits == 1u64
+
+        let rem = bp_opts("ex")
+        rem.removes.push("0x02000002")
+        let removed: BreakpointOpResult = op_breakpoint(root, rem)?
+        assert removed.action == "remove"
+        assert removed.removed == 1u64
+        assert removed.breakpoints.len() == 0u64
+
+        // Write breakpoint hits after the store.
+        let _b = op_open(root, open_opts(store_bin, "wr", true, 0x02000000u32))?
+        let wadd = bp_opts("wr")
+        wadd.adds.push("write:0x01c7fe08")
+        let wb: BreakpointOpResult = op_breakpoint(root, wadd)?
+        assert wb.breakpoints[0].kind == "write"
+        let wrun: RunOpResult = op_run(root, run_opts("wr", RunCond.Breakpoint, "breakpoint", 10u64))?
+        assert wrun.stopped == "breakpoint"
+        assert wrun.steps == 1u64
+        assert wrun.pc == "0x02000002"
+        let wbp: BreakpointHit = match wrun.breakpoint { .Some(b) => b, .None => { assert false; BreakpointHit { id:0u64, kind:"", addr:"", hits:0u64, reason:"", pc:"" } } }
+        assert wbp.kind == "write"
+        assert wbp.addr == "0x01c7fe08"
+        assert wbp.reason.contains("wrote 4 bytes")
+        assert wbp.hits == 1u64
+        let memw: MemoryOpResult = op_memory(root, mem_read_opts("wr", 0x01c7fe08u32, 4u64))?
+        assert memw.bytes == "00 00 00 02"
+        assert memw.state_hash == wrun.state_hash
+
+        // Read breakpoint hits after the load.
+        let _c = op_open(root, open_opts(load_bin, "rd", true, 0x02000000u32))?
+        let radd = bp_opts("rd")
+        radd.adds.push("read:0x01c7fe08")
+        let _rb: BreakpointOpResult = op_breakpoint(root, radd)?
+        let rrun: RunOpResult = op_run(root, run_opts("rd", RunCond.Breakpoint, "breakpoint", 10u64))?
+        assert rrun.stopped == "breakpoint"
+        assert rrun.steps == 1u64
+        let rbp: BreakpointHit = match rrun.breakpoint { .Some(b) => b, .None => { assert false; BreakpointHit { id:0u64, kind:"", addr:"", hits:0u64, reason:"", pc:"" } } }
+        assert rbp.kind == "read"
+        assert rbp.reason.contains("read 4 bytes")
+
+        // --until write=HEX stops as condition.
+        let _d = op_open(root, open_opts(store_bin, "wc", true, 0x02000000u32))?
+        let wcr: RunOpResult = op_run(root, run_opts("wc", RunCond.Write { addr: 0x01c7fe08u32 }, "write=0x01c7fe08", 10u64))?
+        assert wcr.stopped == "condition"
+        assert wcr.steps == 1u64
+        assert wcr.summary.contains("write condition")
+        assert wcr.breakpoint is .None
+    }
+}
+
+test "run stops on unknown access fault gap and unknown instruction" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1fault")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = at_path(t.path(), ".fm1")
+        let unk_bin: str = at_path(t.path(), "unk.bin")
+        let gap_bin: str = at_path(t.path(), "gap.bin")
+        let bad_bin: str = at_path(t.path(), "bad.bin")
+        write_hex_file(unk_bin, "40200160f05e")?
+        write_hex_file(gap_bin, "70ec0000")?
+        write_hex_file(bad_bin, "0400")?
+
+        let _a = op_open(root, open_opts(unk_bin, "unk", true, 0x02000000u32))?
+        let ur: RunOpResult = op_run(root, run_opts("unk", RunCond.Fault, "fault", 10u64))?
+        assert ur.stopped == "fault"
+        assert ur.gap == false
+        assert exit_code_for_stopped(ur.stopped) == 1u8
+        assert ur.errors.len() == 1u64
+        assert ur.errors[0].kind == "fault"
+        assert ur.errors[0].message.contains("unknown memory access")
+        assert ur.errors[0].address == "0x00000000"
+        assert ur.unknown_accesses.count == 1u64
+        assert ur.unknown_accesses.first.contains("read 0x00000000")
+        assert ur.summary.contains("Unknown memory access")
+        // Without --until fault, unknown access is only recorded and execution continues.
+        let _b = op_open(root, open_opts(unk_bin, "unk2", true, 0x02000000u32))?
+        let cont: RunOpResult = op_run(root, run_opts("unk2", RunCond.Limit, "limit", 2u64))?
+        assert cont.stopped == "limit_guest"
+        assert cont.errors.len() == 0u64
+        assert cont.unknown_accesses.count == 1u64
+
+        let _c = op_open(root, open_opts(gap_bin, "gap", true, 0x02000000u32))?
+        let gr: RunOpResult = op_run(root, run_opts("gap", RunCond.Fault, "fault", 10u64))?
+        assert gr.stopped == "unimplemented"
+        assert gr.gap == true
+        assert exit_code_for_stopped(gr.stopped) == 3u8
+        assert gr.errors.len() == 1u64
+        assert gr.errors[0].kind == "unimplemented"
+        assert gr.errors[0].form == "mul.mem2.hh.i.u"
+        assert gr.steps == 0u64
+
+        let _d = op_open(root, open_opts(bad_bin, "bad", true, 0x02000000u32))?
+        let br: RunOpResult = op_run(root, run_opts("bad", RunCond.Fault, "fault", 10u64))?
+        assert br.stopped == "unknown_instruction"
+        assert br.gap == false
+        assert exit_code_for_stopped(br.stopped) == 1u8
+        assert br.errors.len() == 1u64
+        assert br.errors[0].kind == "unknown_instruction"
+        assert br.steps == 0u64
+    }
+}
+
+test "step count and over" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1step")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = at_path(t.path(), ".fm1")
+        let loop_bin: str = at_path(t.path(), "loop.bin")
+        let if_bin: str = at_path(t.path(), "if.bin")
+        write_hex_file(loop_bin, "191cf05e")?
+        write_hex_file(if_bin, "10e80011422142224327")?
+
+        let opened: OpenResult = op_open(root, open_opts(loop_bin, "st", true, 0x02000000u32))?
+        let s1: StepOpResult = op_step(root, step_opts("st", 3u64, false, false))?
+        assert s1.stopped == "complete"
+        assert s1.steps == 3u64
+        assert s1.requested == 3u64
+        assert s1.from_pc == "0x02000000"
+        assert s1.pc == "0x02000002"
+        assert s1.cycle == 3u64
+        assert s1.next_disasm.contains("goto -4")
+        assert s1.next_form == "bnez"
+        assert s1.state_hash != opened.state_hash
+        assert exit_code_for_stopped(s1.stopped) == 0u8
+
+        let s2: StepOpResult = op_step(root, step_opts("st", 1u64, false, false))?
+        assert s2.steps == 1u64
+        assert s2.from_pc == "0x02000002"
+        assert s2.pc == "0x02000000"
+        assert s2.cycle == 4u64
+        assert s2.next_form == "add.rrr"
+
+        // --over on an if block runs the whole unit block (opener + else).
+        let _o = op_open(root, open_opts(if_bin, "ifover", true, 0x02000000u32))?
+        let so: StepOpResult = op_step(root, step_opts("ifover", 1u64, true, false))?
+        assert so.stopped == "complete"
+        assert so.steps == 2u64
+        assert so.pc == "0x02000008"
+        let st: StateOpResult = op_state(root, simple_opts(.Some("ifover")))?
+        assert st.r2 == "0x00000002"
+        assert st.r3 == "0x00000000"
+        assert st.cycle == 2u64
+
+        // --out runs until pc reaches the current return address (rets).
+        let out_bin: str = at_path(t.path(), "out.bin")
+        write_hex_file(out_bin, "0000")?
+        let _out_s = op_open(root, open_opts(out_bin, "outstep", true, 0x01c02decu32))?
+        let so2: StepOpResult = op_step(root, step_opts("outstep", 1u64, false, true))?
+        assert so2.stopped == "complete"
+        assert so2.steps == 1u64
+        assert so2.from_pc == "0x01c02dec"
+        assert so2.pc == "0x01c02dee"
+        assert so2.next_form == "nop"
+
+        // Pair disassembly is one unit with both halves.
+        let pair_bin: str = at_path(t.path(), "pair.bin")
+        write_hex_file(pair_bin, "70dc2060")?
+        let _p = op_open(root, open_opts(pair_bin, "pair", true, 0x02000000u32))?
+        let pd: DisassembleOpResult = op_disassemble(root, dis_opts("pair", .Some(0x02000000u32), 1u64))?
+        assert pd.items.len() == 1u64
+        assert pd.items[0].pair
+        assert pd.items[0].length == 4u64
+        assert pd.items[0].bytes == "70 dc 20 60"
+        assert pd.items[0].text.contains(";")
+        let ps: StepOpResult = op_step(root, step_opts("pair", 1u64, false, false))?
+        assert ps.steps == 1u64
+        assert ps.cycle == 1u64
+        assert ps.stopped == "complete"
+    }
+}
+
+fn write_text_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, v.view_of())?
+}
+
+test "session errors state rejection locks and close" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1err")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = at_path(t.path(), ".fm1")
+        let bin: str = at_path(t.path(), "loop.bin")
+        write_hex_file(bin, "191cf05e")?
+
+        assert valid_session_name("s1")
+        assert valid_session_name("debug-1_a")
+        assert !valid_session_name("")
+        assert !valid_session_name("../evil")
+        assert !valid_session_name("a/b")
+        assert !valid_session_name("a.b")
+        assert !valid_session_name("has space")
+
+        // Bad names teach valid characters; no sessions teaches open.
+        match try { op_state(root, simple_opts(.Some("../evil")))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.code() == 2u8
+                let m: str = e.message()
+                assert m.contains("invalid session name")
+                assert m.contains("A-Z")
+            }
+        }
+        match try { op_state(root, simple_opts(.None))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                let m: str = e.message()
+                assert m.contains("no sessions exist")
+                assert m.contains("fm1 open")
+            }
+        }
+
+        let opened: OpenResult = op_open(root, open_opts(bin, "s1", true, 0x02000000u32))?
+        // state.bin on disk decodes and re-encodes to identical bytes/hash.
+        let state_path: str = at_path(t.path(), ".fm1/s1/state.bin")
+        let raw: Vec<u8> = std.sys.Fs.read(state_path)?
+        let dec: MachineState = decode_state(raw.view_of())?
+        let re: Vec<u8> = encode_state(dec)
+        assert re.len() == raw.len()
+        let ri: u64 = 0u64
+        while ri < raw.len() {
+            assert re[ri] == raw[ri]
+            ri += 1u64
+        }
+        assert state_bytes_hash(re.view_of()) == opened.state_hash
+
+        // Unknown session lists the ones that exist.
+        match try { op_state(root, simple_opts(.Some("s9")))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                let m: str = e.message()
+                assert m.contains("unknown session 's9'")
+                assert m.contains("s1")
+            }
+        }
+
+        // Several sessions require --session and list them.
+        let _s2 = op_open(root, open_opts(bin, "s2", true, 0x02000000u32))?
+        match try { op_state(root, simple_opts(.None))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                let m: str = e.message()
+                assert m.contains("multiple sessions")
+                assert m.contains("s1")
+                assert m.contains("s2")
+                assert m.contains("--session")
+            }
+        }
+
+        // ELF is an explicit emulator gap.
+        let elf: str = at_path(t.path(), "app.elf")
+        write_hex_file(elf, "7f454c46")?
+        match try { op_open(root, open_opts(elf, "elfs", false, 0u32))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.code() == 3u8
+                assert e.message().contains("ELF firmware loading is not supported yet")
+            }
+        }
+        match try { op_open(root, open_opts(at_path(t.path(), "nope.bin"), "nofile", true, 0x02000000u32))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.code() == 2u8
+                assert e.message().contains("cannot read firmware")
+            }
+        }
+
+        // Corrupt / foreign state.bin is refused with a clear error.
+        let _c = op_open(root, open_opts(bin, "corrupt", true, 0x02000000u32))?
+        let csp: str = at_path(t.path(), ".fm1/corrupt/state.bin")
+        let raw0: Vec<u8> = std.sys.Fs.read(csp)?
+        let bad_magic: Vec<u8> = raw0.view_of().to_vec()
+        bad_magic[0] = 0u8
+        std.sys.Fs.write_atomic(csp, bad_magic.view_of())?
+        match try { op_state(root, simple_opts(.Some("corrupt")))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("magic") }
+        }
+
+        let _c2 = op_open(root, open_opts(bin, "corrupt", true, 0x02000000u32))?
+        let raw1: Vec<u8> = std.sys.Fs.read(csp)?
+        let bad_ver: Vec<u8> = raw1.view_of().to_vec()
+        bad_ver[8] = 9u8
+        std.sys.Fs.write_atomic(csp, bad_ver.view_of())?
+        match try { op_state(root, simple_opts(.Some("corrupt")))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                let m: str = e.message()
+                assert m.contains("version 9")
+                assert m.contains("fm1 replay")
+            }
+        }
+
+        let _c3 = op_open(root, open_opts(bin, "corrupt", true, 0x02000000u32))?
+        let raw2: Vec<u8> = std.sys.Fs.read(csp)?
+        let short: Vec<u8> = raw2.view_of()[0..18u64].to_vec()
+        std.sys.Fs.write_atomic(csp, short.view_of())?
+        match try { op_state(root, simple_opts(.Some("corrupt")))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                let m: str = e.message()
+                assert m.contains("truncated") || m.contains("too short")
+            }
+        }
+
+        let _c4 = op_open(root, open_opts(bin, "corrupt", true, 0x02000000u32))?
+        let mp: str = at_path(t.path(), ".fm1/corrupt/session.json")
+        let mt: str = std.sys.Fs.read_text(mp)?
+        let mt2: str = std.text.replace(mt, "\"emulator\":\"0.1.0\"", "\"emulator\":\"0.0.0\"")
+        write_text_file(mp, mt2)?
+        match try { op_state(root, simple_opts(.Some("corrupt")))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                let m: str = e.message()
+                assert m.contains("emulator version '0.0.0'")
+                assert m.contains("fm1 replay")
+            }
+        }
+
+        let _s3 = op_open(root, open_opts(bin, "s3", true, 0x02000000u32))?
+
+        // Non-RAM / out-of-range writes and unmapped reads/disassembly teach.
+        match try { op_memory(root, mem_write_bytes_opts("s3", 0x02000000u32, "deadbeef"))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.code() == 2u8
+                assert e.message().contains("only writes RAM")
+            }
+        }
+        match try { op_memory(root, mem_write_bytes_opts("s3", 0x01c7fffeu32, "deadbeef"))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("only writes RAM") }
+        }
+        match try { op_memory(root, mem_read_opts("s3", 0x10000000u32, 4u64))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("maps RAM") }
+        }
+        match try { op_disassemble(root, dis_opts("s3", .Some(0x10000000u32), 1u64))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("outside RAM") }
+        }
+
+        // Breakpoint bad specs teach and removal errors list existing ones.
+        let bp1: BreakpointOptions = bp_opts("s3")
+        bp1.adds.push("bogus")
+        match try { op_breakpoint(root, bp1)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("expected exec:HEX") }
+        }
+        let bp2: BreakpointOptions = bp_opts("s3")
+        bp2.adds.push("foo:0x02000000")
+        match try { op_breakpoint(root, bp2)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("unknown breakpoint kind") }
+        }
+        let bp3: BreakpointOptions = bp_opts("s3")
+        bp3.adds.push("exec:0x02000000")
+        let _okbp: BreakpointOpResult = op_breakpoint(root, bp3)?
+        let bp4: BreakpointOptions = bp_opts("s3")
+        bp4.removes.push("99")
+        match try { op_breakpoint(root, bp4)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                let m: str = e.message()
+                assert m.contains("no breakpoint matches")
+                assert m.contains("exec@0x02000000")
+            }
+        }
+        let bp5: BreakpointOptions = bp_opts("s3")
+        bp5.clear = true
+        let cleared: BreakpointOpResult = op_breakpoint(root, bp5)?
+        assert cleared.action == "clear"
+        assert cleared.removed == 1u64
+        assert cleared.breakpoints.len() == 0u64
+
+        // Sequential lock acquire/release works.
+        let dir: str = session_dir(root, "s3")
+        let lk = lock_session(dir)?
+        std.sys.Fs.Lock.release(move lk)
+        let lk2 = lock_session(dir)?
+        std.sys.Fs.Lock.release(move lk2)
+
+        let cl: CloseResult = op_close(root, simple_opts(.Some("s3")))?
+        assert cl.closed
+        assert cl.session == "s3"
+        let log_text: str = std.sys.Fs.read_text(at_path(t.path(), ".fm1/s3/log"))?
+        assert log_text.contains("op=close")
+        assert log_text.contains("op=breakpoint")
+    }
+}
