@@ -43,26 +43,20 @@ pub trait Bus {
 }
 
 /// Direct-mapped decode cache. Excluded from `Cpu`, the snapshot and the hash;
-/// every hit verifies the fetched six-byte window, so a RAM code write can
-/// never reuse stale decoded data.
-@derive(Copy)
-priv struct CacheEntry {
-    pub valid: bool
-    pub pc: u32
-    pub win: u64
-    pub dec: isa.Decoded
-}
-
+/// every hit verifies the fetched window, so a RAM code write can never reuse
+/// stale decoded data. `keys` packs the 48-bit window with the cached length in
+/// the top bits (0 = empty), keeping the probe to two scalar loads.
 pub struct DecodeCache {
-    priv entries: Vec<CacheEntry>
+    priv entries: Vec<isa.Decoded>
+    priv pcs: Vec<u32>
+    priv keys: Vec<u64>
     pub hits: u64
     pub misses: u64
 }
 
-pub const DECODE_CACHE_LINES: u64 = 256
+pub const DECODE_CACHE_LINES: u64 = 2048
 
 pub fn DecodeCache.new() -> DecodeCache {
-    let entries = Vec.new<CacheEntry>()
     let dummy = isa.Decoded {
         form: 0u16,
         base: 0u16,
@@ -72,19 +66,20 @@ pub fn DecodeCache.new() -> DecodeCache {
         count: 0u8,
         raw: [0u32; 8],
     }
-    let i: u64 = 0u64
-    while i < DECODE_CACHE_LINES {
-        entries.push(CacheEntry { valid: false, pc: 0u32, win: 0u64, dec: dummy })
-        i = i + 1u64
+    DecodeCache {
+        entries: Vec.filled<isa.Decoded>(DECODE_CACHE_LINES, dummy),
+        pcs: Vec.filled<u32>(DECODE_CACHE_LINES, 0u32),
+        keys: Vec.filled<u64>(DECODE_CACHE_LINES, 0u64),
+        hits: 0u64,
+        misses: 0u64,
     }
-    DecodeCache { entries: entries, hits: 0u64, misses: 0u64 }
 }
 
 pub fn DecodeCache.clear(mut cache: DecodeCache) {
     let i: u64 = 0u64
-    let n: u64 = cache.entries.len()
+    let n: u64 = cache.keys.len()
     while i < n {
-        cache.entries[i].valid = false
+        cache.keys[i] = 0u64
         i = i + 1u64
     }
     cache.hits = 0u64
@@ -108,19 +103,38 @@ pub fn fetch_window<B: Bus>(mut bus: B, pc: u32) -> (u32, u32, u64) {
     (lo, hi, win)
 }
 
-priv fn decode_one<B: Bus>(mut bus: B, mut cache: DecodeCache, pc: u32) -> isa.Decoded fails { isa.DecodeError } {
-    let parts: (u32, u32, u64) = fetch_window(mut bus, pc)
-    let win: u64 = parts.2
+priv fn decode_one<B: Bus>(mut bus: B, mut cache: DecodeCache, pc: u32) -> u64 fails { isa.DecodeError } {
+    // Every table form mask is within the low 32 bits, and forms shorter than
+    // six bytes only read bits 0..31. Verify just those bits on a hit so a
+    // 2/4-byte instruction fetches one word instead of two. Returns the cache
+    // line index so callers can borrow the decoded instruction in place.
+    let lo: u32 = bus.fetch32(pc)
     let idx: u64 = (pc >> 1u32).to_u64() & (DECODE_CACHE_LINES - 1u64)
-    let hit: CacheEntry = cache.entries[idx]
-    if hit.valid && hit.pc == pc && hit.win == win {
-        cache.hits = cache.hits + 1u64
-        return hit.dec
+    let key: u64 = cache.keys[idx]
+    let ln: u8 = (key >> 48u64).to_u8()
+    if ln != 0u8 && cache.pcs[idx] == pc {
+        if ln <= 4u8 {
+            if lo.to_u64() == (key & 0xFFFFFFFFu64) {
+                cache.hits = cache.hits + 1u64
+                return idx
+            }
+        } else {
+            let hi: u32 = bus.fetch32(pc.wrapping_add(4u32))
+            let win: u64 = (lo.to_u64() | (hi.to_u64() << 32u64)) & 0xFFFFFFFFFFFFu64
+            if win == (key & 0xFFFFFFFFFFFFu64) {
+                cache.hits = cache.hits + 1u64
+                return idx
+            }
+        }
     }
+    let hi: u32 = bus.fetch32(pc.wrapping_add(4u32))
+    let win: u64 = lo.to_u64() | (hi.to_u64() << 32u64)
     let dec: isa.Decoded = isa.decode_window(win)?
     cache.misses = cache.misses + 1u64
-    cache.entries[idx] = CacheEntry { valid: true, pc: pc, win: win, dec: dec }
-    dec
+    cache.entries[idx] = dec
+    cache.pcs[idx] = pc
+    cache.keys[idx] = (win & 0xFFFFFFFFFFFFu64) | (dec.length.to_u64() << 48u64)
+    idx
 }
 
 fn decode_failure(pc: u32, raw_pc: u32, e: isa.DecodeError) -> StepResult {
@@ -187,27 +201,84 @@ fn fault_result(pc: u32, dec: isa.Decoded, kind: u8, addr: u32) -> StepResult {
     }
 }
 
-/// Execute one decoded instruction through its group module.
-pub fn execute_form<B: Bus>(mut cpu: Cpu, mut bus: B, dec: isa.Decoded) -> Outcome {
-    let g: u8 = isa.form_group(dec.base)
-    let id: str = isa.form_id(dec.base)
-    let mul_owned: bool = g == GROUP_MULTIPLY
-        || (g == GROUP_ARITHMETIC && (id.starts_with("mul.") || id.starts_with("div.") || id.starts_with("madd") || id.starts_with("msub")))
-        || (g == GROUP_DSP && (id.starts_with("mul") || id.starts_with("madd") || id.starts_with("msub") || id.starts_with("sum") || id.starts_with("sad4") || id.starts_with("add4")))
-    if g == GROUP_FPU || id.starts_with("copex") {
-        groups.fpu.exec(mut cpu, mut bus, dec)
-    } else if mul_owned {
-        groups.mul.exec(mut cpu, mut bus, dec)
-    } else if g == GROUP_DSP {
-        groups.dsp.exec(mut cpu, mut bus, dec)
-    } else if g == GROUP_MEMORY || g == GROUP_STACK {
-        groups.mem.exec(mut cpu, mut bus, dec)
-    } else if g == GROUP_BRANCHES || g == GROUP_JUMPS || g == GROUP_RETURNS || g == GROUP_CONTROL || g == GROUP_CACHE {
-        groups.control.exec(mut cpu, mut bus, dec)
-    } else if g == GROUP_ARITHMETIC || g == GROUP_BITOPS || g == GROUP_CONSTANTS || g == GROUP_LOGIC || g == GROUP_MOVES || g == GROUP_SHIFTS {
-        groups.alu.exec(mut cpu, mut bus, dec)
+// Inline hot-form helpers: stack word load, 12-bit add RMW, unsigned rr blt.
+@overflow(wrap)
+@inline(always)
+priv fn hot_ld_w_sp<B: Bus>(mut st: Cpu, mut bus: B, dec: isa.Decoded) -> Outcome {
+    let r: u64 = dec.raw[0].to_u64() & 15u64
+    let off: u32 = dec.raw[1] << 2u32
+    let v: u32 = st.load32(mut bus, st.sp.wrapping_add(off))
+    st.write_r(r, v)
+    Outcome.Continue
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hot_rmw_add_s12<B: Bus>(mut st: Cpu, mut bus: B, dec: isa.Decoded) -> Outcome {
+    let r: u64 = dec.raw[0].to_u64() & 15u64
+    let nraw: u32 = dec.raw[1] & 0x3Fu32
+    let n: u32 = if (nraw & 0x20u32) != 0u32 {
+        (nraw | 0xFFFFFFC0u32) << 2u32
     } else {
-        Outcome.Gap { form: isa.form_id(dec.base) }
+        nraw << 2u32
+    }
+    let mraw: u32 = dec.raw[2] & 0xFFFu32
+    let m: u32 = if (mraw & 0x800u32) != 0u32 {
+        mraw | 0xFFFFF000u32
+    } else {
+        mraw
+    }
+    let addr: u32 = st.get_r(r).wrapping_add(n)
+    let old: u32 = st.load32(mut bus, addr)
+    st.store32(mut bus, addr, old.wrapping_add(m))
+    Outcome.Continue
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hot_blt_rr(st: Cpu, dec: isa.Decoded) -> Outcome {
+    let r: u64 = dec.raw[0].to_u64() & 15u64
+    let s: u64 = dec.raw[1].to_u64() & 15u64
+    if st.get_r(r) < st.get_r(s) {
+        let nraw: u32 = dec.raw[2] & 0x1FFu32
+        let off: u32 = if (nraw & 0x100u32) != 0u32 {
+            (nraw | 0xFFFFFE00u32) << 1u32
+        } else {
+            nraw << 1u32
+        }
+        return Outcome.Branch { target: st.pc.wrapping_add(dec.length.to_u32()).wrapping_add(off) }
+    }
+    Outcome.Continue
+}
+
+/// Execute one decoded instruction through its group module.
+@inline(always)
+pub fn execute_form<B: Bus>(mut cpu: Cpu, mut bus: B, dec: isa.Decoded) -> Outcome {
+    let fid: u16 = dec.base
+    if fid == F_LD_W_SP {
+        return hot_ld_w_sp(mut cpu, mut bus, dec)
+    }
+    if fid == F_RMW_ADD_S12 {
+        return hot_rmw_add_s12(mut cpu, mut bus, dec)
+    }
+    if fid == F_BLT_RR {
+        return hot_blt_rr(cpu, dec)
+    }
+    let route: u8 = route_of(fid)
+    if route == 5u8 {
+        groups.alu.exec(mut cpu, mut bus, dec)
+    } else if route == 4u8 {
+        groups.control.exec(mut cpu, mut bus, dec)
+    } else if route == 3u8 {
+        groups.mem.exec(mut cpu, mut bus, dec)
+    } else if route == 0u8 {
+        groups.fpu.exec(mut cpu, mut bus, dec)
+    } else if route == 1u8 {
+        groups.mul.exec(mut cpu, mut bus, dec)
+    } else if route == 2u8 {
+        groups.dsp.exec(mut cpu, mut bus, dec)
+    } else {
+        Outcome.Gap { form: dec.base }
     }
 }
 
@@ -216,19 +287,21 @@ pub fn execute_form<B: Bus>(mut cpu: Cpu, mut bus: B, dec: isa.Decoded) -> Outco
 pub fn step<B: Bus>(mut cpu: Cpu, mut bus: B, mut cache: DecodeCache) -> StepResult {
     let pc: u32 = cpu.pc
     bus.set_pc(pc)
-    let head: isa.Decoded = try { decode_one(mut bus, mut cache, pc)? } catch { e => {
+    let head_idx: u64 = try { decode_one(mut bus, mut cache, pc)? } catch { e => {
         return decode_failure(pc, pc, e)
     } }
-    let is_pair: bool = isa.form_is_pair(head.form)
+    let is_pair: bool = (cache.entries[head_idx].flags & isa.FLAG_PAIR) != 0u8
     if is_pair {
+        let head: isa.Decoded = cache.entries[head_idx]
         let partner_pc: u32 = pc.wrapping_add(head.length.to_u32())
         bus.set_pc(partner_pc)
-        let partner: isa.Decoded = try { decode_one(mut bus, mut cache, partner_pc)? } catch { e => {
+        let partner_idx: u64 = try { decode_one(mut bus, mut cache, partner_pc)? } catch { e => {
             return decode_failure(pc, partner_pc, e)
         } }
+        let partner = cache.entries[partner_idx]
         return step_pair(mut cpu, mut bus, head, partner, pc, partner_pc)
     }
-    cpu.clear_write_log()
+    let head = cache.entries[head_idx]
     let outcome: Outcome = execute_form(mut cpu, mut bus, head)
     match outcome {
         .Gap { .. } => gap_result_for(mut cpu, pc, head),
@@ -236,32 +309,32 @@ pub fn step<B: Bus>(mut cpu: Cpu, mut bus: B, mut cache: DecodeCache) -> StepRes
         .Branch { target } => {
             let fallthrough: u32 = pc.wrapping_add(head.length.to_u32())
             groups.control.finish_step(mut cpu, pc, fallthrough, true, target)
-            single_ok(mut cpu, mut bus, head, pc, false, .None)
+            single_ok(mut cpu, mut bus, head, pc, false)
         }
         .Idle => {
             let fallthrough: u32 = pc.wrapping_add(head.length.to_u32())
             groups.control.finish_step(mut cpu, pc, fallthrough, false, fallthrough)
-            single_ok(mut cpu, mut bus, head, pc, true, .None)
+            single_ok(mut cpu, mut bus, head, pc, true)
         }
         .Continue => {
             let fallthrough: u32 = pc.wrapping_add(head.length.to_u32())
             groups.control.finish_step(mut cpu, pc, fallthrough, false, fallthrough)
-            single_ok(mut cpu, mut bus, head, pc, false, .None)
+            single_ok(mut cpu, mut bus, head, pc, false)
         }
     }
 }
 
 @overflow(wrap)
+@inline(always)
 priv fn single_ok<B: Bus>(
     mut cpu: Cpu,
     mut bus: B,
     dec: isa.Decoded,
     pc: u32,
     idle: bool,
-    prior_exception: Option<PendingException>,
 ) -> StepResult {
-    let exc: Option<PendingException> = prior_exception
-    if exc.is_none() {
+    let exc: Option<PendingException> = .None
+    if cpu.exceptions.len() != 0u64 {
         let taken: Option<PendingException> = cpu.take_exception(cpu.pc)
         if taken is .Some(e) {
             bus.raise_exception(exception_emu_mask(e.kind), e.pc, cpu.pc)
@@ -286,7 +359,6 @@ priv fn single_ok<B: Bus>(
         idle: idle,
         exception: exc,
     }
-    cpu.clear_write_log()
     result
 }
 
@@ -412,10 +484,12 @@ priv fn step_pair<B: Bus>(
     }
     groups.control.finish_step(mut cpu, pc, fallthrough, jumped, next_pc)
     let exc: Option<PendingException> = .None
-    let taken: Option<PendingException> = cpu.take_exception(cpu.pc)
-    if taken is .Some(e) {
-        bus.raise_exception(exception_emu_mask(e.kind), e.pc, cpu.pc)
-        exc = .Some(e)
+    if cpu.exceptions.len() != 0u64 {
+        let taken: Option<PendingException> = cpu.take_exception(cpu.pc)
+        if taken is .Some(e) {
+            bus.raise_exception(exception_emu_mask(e.kind), e.pc, cpu.pc)
+            exc = .Some(e)
+        }
     }
     let result = StepResult {
         status: StepStatus.Ok,

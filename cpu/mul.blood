@@ -15,15 +15,17 @@ namespace groups.mul
 // ---------------------------------------------------------------------------
 // Decoded field helpers.
 
+@inline(always)
 priv fn fval(dec: isa.Decoded, name: u8) -> i64 {
-    match isa.field_named(dec, name) {
-        .Some(f) => f.value,
+    match cpu.fast_field_value(dec, name) {
+        .Some(f) => f,
         .None => 0i64,
     }
 }
 
+@inline(always)
 priv fn fraw(dec: isa.Decoded, name: u8) -> u32 {
-    match isa.field_raw_named(dec, name) {
+    match cpu.fast_field_raw(dec, name) {
         .Some(v) => v,
         .None => 0u32,
     }
@@ -31,21 +33,25 @@ priv fn fraw(dec: isa.Decoded, name: u8) -> u32 {
 
 /// Register/operand index of a field. For pair fields this is the raw pair
 /// number (0..7); callers convert it with cpu.get_pair64 / write_pair64.
+@inline(always)
 priv fn freg(dec: isa.Decoded, name: u8) -> u64 {
     (fval(dec, name) & 15i64).to_u64()
 }
 
 /// `.l` (raw 0) or `.h` (raw 1) selector.
+@inline(always)
 priv fn is_high(dec: isa.Decoded, name: u8) -> bool {
     fraw(dec, name) != 0u32
 }
 
 /// Mode enum `(usat)`, `(ssat)`, `(usat,x2)`, `(ssat,x2)`: bit 0 signed,
 /// bit 1 doubled.
+@inline(always)
 priv fn mode_signed(dec: isa.Decoded, name: u8) -> bool {
     (fraw(dec, name) & 1u32) != 0u32
 }
 
+@inline(always)
 priv fn mode_x2(dec: isa.Decoded, name: u8) -> bool {
     (fraw(dec, name) & 2u32) != 0u32
 }
@@ -756,7 +762,7 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
     if id == "mul.mem2.hh.i.u" || id == "mul.mem2.hh.i.s"
         || id == "madd.mem2.hh.i.u" || id == "madd.mem2.hh.i.s"
         || id == "msub.mem2.hh.i.u" || id == "msub.mem2.hh.i.s" {
-        return cpu.Outcome.Gap { form: id }
+        return cpu.Outcome.Gap { form: dec.base }
     }
 
     // Memory-operand multiplies.
@@ -837,5 +843,5 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
         return do_mul_imm(mut st, dec, true, acc_of(id))
     }
 
-    cpu.Outcome.Gap { form: id }
+    cpu.Outcome.Gap { form: dec.base }
 }

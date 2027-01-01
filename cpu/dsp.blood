@@ -10,36 +10,43 @@ namespace groups.dsp
 // ---------------------------------------------------------------------------
 // Field and value helpers.
 
+@inline(always)
 priv fn f_reg(dec: isa.Decoded, name: u8) -> u64 {
-    match isa.field_named(dec, name) {
-        .Some(f) => {
-            if f.kind == isa.KIND_PAIR {
-                (f.value.to_u64() & 7u64) * 2u64
+    match cpu.fast_field_value(dec, name) {
+        .Some(v) => {
+            let is_pair_kind: bool = match cpu.fast_field_kind(dec, name) {
+                .Some(k) => k == isa.KIND_PAIR,
+                .None => false,
+            }
+            if is_pair_kind {
+                (v.to_u64() & 7u64) * 2u64
             } else {
-                f.value.to_u64()
+                v.to_u64()
             }
         }
         .None => 0u64
     }
 }
 
+@inline(always)
 priv fn f_imm(dec: isa.Decoded, name: u8) -> i64 {
-    match isa.field_named(dec, name) {
-        .Some(f) => f.value,
+    match cpu.fast_field_value(dec, name) {
+        .Some(f) => f,
         .None => 0i64
     }
 }
 
+@inline(always)
 priv fn f_enum(dec: isa.Decoded, name: u8) -> u32 {
-    match isa.field_named(dec, name) {
-        .Some(f) => f.value.to_u32(),
+    match cpu.fast_field_value(dec, name) {
+        .Some(f) => f.to_u32(),
         .None => 0u32
     }
 }
 
 priv fn f_pair_regs(dec: isa.Decoded, name: u8) -> (u64, u64) {
-    let raw: u64 = match isa.field_named(dec, name) {
-        .Some(f) => f.value.to_u64(),
+    let raw: u64 = match cpu.fast_field_value(dec, name) {
+        .Some(f) => f.to_u64(),
         .None => 0u64
     }
     let pair: u64 = raw >> 2u64
@@ -930,5 +937,5 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
         return cpu.Outcome.Continue
     }
 
-    cpu.Outcome.Gap { form: id }
+    cpu.Outcome.Gap { form: dec.base }
 }

@@ -16,7 +16,9 @@ v1 (`STATE_VERSION = 1`; the Machine snapshot header adds magic/version/memory).
 | `alu.blood` | `groups.alu`: arithmetic (non-mul/div), bitops, constants, logic, moves, shifts |
 | `mem.blood` | `RamBus` (step-2 flat 512 KiB RAM + optional XIP + unknown log), alignment helpers, `groups.mem` foundation loads/stores |
 | `mul.blood`, `dsp.blood`, `fpu.blood` | Group stubs (`groups.mul`, `groups.dsp`, `groups.fpu`) |
-| `softfloat.blood` | Bit-exact float stub (`cpu.softfloat`; integer only, never host f32) |
+| `softfloat.blood` | Bit-exact binary32/16 float helpers (`cpu.softfloat`; integer only, never host f32) |
+| `fields.blood`, `forminfo.blood` | Generated fast field/dispatch tables derived from `isa/generated_table.blood` (integer form routing) |
+| `replay.blood`, `replay_tests.blood` | Hardware replay runner, fixture tests, owner classification (`replay_report.md`) |
 | `state_tests.blood` | Foundation tests (state, hash, bus, step, blocks, rep, pairs, traps) |
 | `fixture*.blood` | Owned by the replay-fixture agent; not part of this foundation |
 
@@ -148,8 +150,8 @@ Cpu fields (sp, sreg, rep_*, pred_skips) directly through methods.
 - `Outcome.Branch { target }` — absolute target; framework sets pc and applies
   `if` jump-out / `rep` own-exit rules. Branch forms must compute target from
   `st.pc + dec.length + offset`; calls set `rets` (`st.set_sr(SR_RETS, next_pc)`).
-- `Outcome.Gap { form: isa.form_id(dec.base) }` — **return before mutating any
-  state**; caller reports the form id and stops.
+- `Outcome.Gap { form: dec.base }` (u16 base form index) — **return before mutating
+  any state**; the framework reports the decoded form id and stops.
 - `Outcome.Fault { kind, addr }` — instruction-detected fault.
 
 ### Implemented forms (step 2)

@@ -102,6 +102,7 @@ pub struct PredSkip {
 }
 
 /// Result of executing one decoded instruction (a pair counts as one unit).
+@derive(Copy)
 pub enum Outcome {
     /// Normal fall-through: framework advances pc by the consumed bytes.
     Continue
@@ -110,7 +111,7 @@ pub enum Outcome {
     /// Branch/call/return taken: framework sets pc to `target`.
     Branch { target: u32 }
     /// Known form not yet implemented by a group module.
-    Gap { form: str }
+    Gap { form: u16 }
     /// Instruction-detectable fault (e.g. illegal instruction).
     Fault { kind: u8, addr: u32 }
 }

@@ -3,11 +3,9 @@
 
 namespace groups.fpu
 
+@inline(always)
 priv fn reg_field(dec: isa.Decoded, name: u8) -> Option<u64> {
-    match isa.field_named(dec, name) {
-        .Some(f) => .Some(f.value.to_u64()),
-        .None => .None,
-    }
+    cpu.fast_reg_field(dec, name)
 }
 
 priv fn round_mode(id: str) -> Option<u32> {
@@ -34,11 +32,11 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
     }
     let r: u64 = match reg_field(dec, 'r') {
         .Some(v) => v,
-        .None => { return cpu.Outcome.Gap { form: id } }
+        .None => { return cpu.Outcome.Gap { form: dec.base } }
     }
     let s: u64 = match reg_field(dec, 's') {
         .Some(v) => v,
-        .None => { return cpu.Outcome.Gap { form: id } }
+        .None => { return cpu.Outcome.Gap { form: dec.base } }
     }
     let a: u32 = st.get_r(s)
     if id == "fcmp.rr" {
@@ -50,7 +48,7 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
     if id.starts_with("ftoi.") {
         let mode: u32 = match round_mode(id) {
             .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
+            .None => { return cpu.Outcome.Gap { form: dec.base } }
         }
         let v: u32 = cpu.softfloat.ftoi(a, mode)
         st.write_r(r, v)
@@ -59,7 +57,7 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
     if id.starts_with("ftou.") {
         let mode: u32 = match round_mode(id) {
             .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
+            .None => { return cpu.Outcome.Gap { form: dec.base } }
         }
         let v: u32 = cpu.softfloat.ftou(a, mode)
         st.write_r(r, v)
@@ -85,7 +83,7 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
     if id.starts_with("ftof.") {
         let mode: u32 = match round_mode(id) {
             .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
+            .None => { return cpu.Outcome.Gap { form: dec.base } }
         }
         st.write_r(r, cpu.softfloat.ftof(a, mode))
         return cpu.Outcome.Continue
@@ -93,7 +91,7 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
     if id == "add.f.rrr" || id == "sub.f.rrr" || id == "mul.f.rrr" || id == "div.f.rrr" || id == "fmin.rrr" || id == "fmax.rrr" || id == "madd.f.rrr" || id == "msub.f.rrr" {
         let t: u64 = match reg_field(dec, 't') {
             .Some(v) => v,
-            .None => { return cpu.Outcome.Gap { form: id } }
+            .None => { return cpu.Outcome.Gap { form: dec.base } }
         }
         let b: u32 = st.get_r(t)
         if id == "add.f.rrr" {
@@ -121,7 +119,7 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
         }
         return cpu.Outcome.Continue
     }
-    cpu.Outcome.Gap { form: id }
+    cpu.Outcome.Gap { form: dec.base }
 }
 
 /// copex.ppi entry point (also callable from the DSP group dispatcher for the
@@ -130,19 +128,19 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
 pub fn copex_exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
     let id: str = isa.form_id(dec.base)
     if !id.starts_with("copex") {
-        return cpu.Outcome.Gap { form: id }
+        return cpu.Outcome.Gap { form: dec.base }
     }
     let r: u64 = match reg_field(dec, 'r') {
         .Some(v) => v,
-        .None => { return cpu.Outcome.Gap { form: id } }
+        .None => { return cpu.Outcome.Gap { form: dec.base } }
     }
     let s: u64 = match reg_field(dec, 's') {
         .Some(v) => v,
-        .None => { return cpu.Outcome.Gap { form: id } }
+        .None => { return cpu.Outcome.Gap { form: dec.base } }
     }
     let n: u32 = match reg_field(dec, 'n') {
         .Some(v) => v.to_u32(),
-        .None => { return cpu.Outcome.Gap { form: id } }
+        .None => { return cpu.Outcome.Gap { form: dec.base } }
     }
     let x: u32 = st.get_r(cpu.pair_lo_index(s))
     let y: u32 = st.get_r(cpu.pair_hi_index(s))
