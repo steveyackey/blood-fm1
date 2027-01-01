@@ -1,0 +1,917 @@
+// MCP front (B) for the FM-1 agent operations: JSON-RPC 2.0 over stdio.
+//
+// Seven tools mirror the CLI operations with the same names and JSON results:
+// open, run, step, state, memory, disassemble, breakpoint. Every call names
+// its session; there is no default-session magic. Reads keep the state hash.
+
+namespace emulator
+
+pub const MCP_USAGE: str = "usage: fm1 mcp [--session-root DIR] [--help]\nServe the FM-1 agent operations as MCP tools over stdio (newline-delimited JSON-RPC).\n  --session-root DIR   directory holding sessions (default .fm1)\n  --help, -h           show this help\nTools: open, run, step, state, memory, disassemble, breakpoint; every call names its session.\nProtocols: 2025-06-18, 2025-11-25, 2026-07-28.\n"
+
+pub struct ToolReply {
+    pub text: str
+    pub is_error: bool
+}
+
+priv struct ArgError {
+    priv message: str
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing for the server process.
+
+pub enum McpArgsParse {
+    Help
+    Usage { message: str }
+    Go { root: str }
+}
+
+pub fn mcp_parse_args(args: [str]) -> McpArgsParse {
+    let root: str = SESSION_ROOT.clone()
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return McpArgsParse.Help
+        } else if a == "--session-root" || a.starts_with("--session-root=") {
+            let v: str = ""
+            if a == "--session-root" {
+                if i + 1u64 >= n {
+                    return McpArgsParse.Usage {
+                        message: "--session-root needs a directory such as .fm1",
+                    }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[15..a.len()]
+            }
+            if v.is_empty() {
+                return McpArgsParse.Usage {
+                    message: "--session-root needs a non-empty directory such as .fm1",
+                }
+            }
+            root = v.clone()
+        } else if a.starts_with("-") {
+            return McpArgsParse.Usage {
+                message: "unknown option '$a'; expected --session-root DIR or --help",
+            }
+        } else {
+            return McpArgsParse.Usage {
+                message: "unexpected argument '$a'; fm1 mcp takes no positional arguments",
+            }
+        }
+        i += 1u64
+    }
+    McpArgsParse.Go { root: root }
+}
+
+// ---------------------------------------------------------------------------
+// Tool catalog (names, tight descriptions, schemas, read-only hints).
+
+const SCHEMA_OPEN: str = r#"{"type":"object","properties":{"session":{"type":"string"},"firmware":{"type":"string"},"file":{"type":"string"},"raw":{"type":"boolean"},"entry":{"type":"string"},"profile":{"type":"string","enum":["compat-240"]}},"required":["session"],"additionalProperties":false}"#
+
+const SCHEMA_RUN: str = r#"{"type":"object","properties":{"session":{"type":"string"},"until":{"type":"string"},"ms":{"type":"integer"},"max_ms":{"type":"integer"},"steps":{"type":"integer"},"max_steps":{"type":"integer"}},"required":["session"],"additionalProperties":false}"#
+
+const SCHEMA_STEP: str = r#"{"type":"object","properties":{"session":{"type":"string"},"count":{"type":"integer"},"over":{"type":"boolean"},"out":{"type":"boolean"}},"required":["session"],"additionalProperties":false}"#
+
+const SCHEMA_STATE: str = r#"{"type":"object","properties":{"session":{"type":"string"}},"required":["session"],"additionalProperties":false}"#
+
+const SCHEMA_MEMORY: str = r#"{"type":"object","properties":{"session":{"type":"string"},"addr":{"type":"string"},"len":{"type":"integer"},"write":{"type":"string"},"bytes":{"type":"string"},"value":{"type":["integer","string"]},"width":{"type":"integer","enum":[1,2,4]},"search":{"type":"string"}},"required":["session"],"additionalProperties":false}"#
+
+const SCHEMA_DISASSEMBLE: str = r#"{"type":"object","properties":{"session":{"type":"string"},"at":{"type":"string"},"count":{"type":"integer"}},"required":["session"],"additionalProperties":false}"#
+
+const SCHEMA_BREAKPOINT: str = r#"{"type":"object","properties":{"session":{"type":"string"},"add":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"remove":{"oneOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},"list":{"type":"boolean"},"clear":{"type":"boolean"}},"required":["session"],"additionalProperties":false}"#
+
+pub fn mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let open_schema: mcp.Schema = mcp.Schema.parse(SCHEMA_OPEN)?
+    let run_schema: mcp.Schema = mcp.Schema.parse(SCHEMA_RUN)?
+    let step_schema: mcp.Schema = mcp.Schema.parse(SCHEMA_STEP)?
+    let state_schema: mcp.Schema = mcp.Schema.parse(SCHEMA_STATE)?
+    let memory_schema: mcp.Schema = mcp.Schema.parse(SCHEMA_MEMORY)?
+    let dis_schema: mcp.Schema = mcp.Schema.parse(SCHEMA_DISASSEMBLE)?
+    let bp_schema: mcp.Schema = mcp.Schema.parse(SCHEMA_BREAKPOINT)?
+
+    let open_tool: mcp.Tool = mcp.Tool.new(
+        "open",
+        "Load firmware into a session (.fm1/<session>/). firmware or file: .fwsc path or raw binary; raw/entry for binaries; profile compat-240. Example {\"session\":\"s1\",\"firmware\":\"fw.fwsc\"}",
+        move open_schema,
+    )
+    let run_tool: mcp.Tool = mcp.Tool.new(
+        "run",
+        "Run a session until a stop: until (ms, pc=0xHEX, fault, write=0xHEX, breakpoint), capped by ms/max_ms or steps/max_steps. Example {\"session\":\"s1\",\"until\":\"fault\",\"max_ms\":500}",
+        move run_schema,
+    )
+    let step_tool: mcp.Tool = mcp.Tool.new(
+        "step",
+        "Step instruction units: count (default 1), or over (through call/branch), or out (to return address). Example {\"session\":\"s1\",\"count\":10}",
+        move step_schema,
+    )
+    let state_tool: mcp.Tool = mcp.Tool.new(
+        "state",
+        "Read-only: registers, flags, stacks, exceptions, breakpoints, firmware and next disassembly. Example {\"session\":\"s1\"}",
+        move state_schema,
+    )
+    let memory_tool: mcp.Tool = mcp.Tool.new(
+        "memory",
+        "Read (addr, len), write (write plus bytes, or value and width 1|2|4), or search (hex pattern in RAM/XIP). Example {\"session\":\"s1\",\"addr\":\"0x01c00000\",\"len\":16}",
+        move memory_schema,
+    )
+    let dis_tool: mcp.Tool = mcp.Tool.new(
+        "disassemble",
+        "Read-only pi32v2 disassembly: at (hex address, default pc), count (default 8, max 96). Example {\"session\":\"s1\",\"at\":\"0x02000120\",\"count\":8}",
+        move dis_schema,
+    )
+    let bp_tool: mcp.Tool = mcp.Tool.new(
+        "breakpoint",
+        "List (list), add (exec:0xHEX, write:0xHEX, read:0xHEX; string or array), remove (id or address) or clear. Example {\"session\":\"s1\",\"add\":\"exec:0x02000120\"}",
+        move bp_schema,
+    )
+
+    let state_ro: mcp.Tool = state_tool.with_annotations(
+        mcp.Tool.Annotations { read_only_hint: .Some(true) },
+    )
+    let dis_ro: mcp.Tool = dis_tool.with_annotations(
+        mcp.Tool.Annotations { read_only_hint: .Some(true) },
+    )
+
+    let tools: Vec<mcp.Tool> = [
+        move open_tool,
+        move run_tool,
+        move step_tool,
+        move state_ro,
+        move memory_tool,
+        move dis_ro,
+        move bp_tool,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools: move tools })?
+}
+
+// ---------------------------------------------------------------------------
+// Argument decoding helpers (teaching errors).
+
+priv fn mcp_err(move message: str) -> ToolReply {
+    ToolReply { text: message, is_error: true }
+}
+
+priv fn mcp_ok_json<T: std.Json>(value: T) -> ToolReply {
+    ToolReply { text: std.json.encode<T>(value), is_error: false }
+}
+
+priv fn mcp_node_kind(node: std.json.DocNode) -> str {
+    if node.is_null() {
+        return "null"
+    }
+    if node.is_bool() {
+        return "boolean"
+    }
+    if node.is_number() {
+        return "number"
+    }
+    if node.is_str() {
+        return "string"
+    }
+    if node.is_array() {
+        return "array"
+    }
+    if node.is_object() {
+        return "object"
+    }
+    "unknown"
+}
+
+priv fn mcp_keys_text(allowed: [str]) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < allowed.len() {
+        if i > 0u64 {
+            s.push(", ")
+        }
+        s.push(allowed[i])
+        i += 1u64
+    }
+    s
+}
+
+priv fn mcp_allow_keys(
+    node: std.json.DocNode,
+    tool: str,
+    allowed: [str],
+) fails { ArgError } {
+    let it = node.fields()
+    while it.next(node) is .Some(field) {
+        let key: str = field.key_str()
+        let ok: bool = false
+        let i: u64 = 0u64
+        while i < allowed.len() {
+            if key == allowed[i] {
+                ok = true
+            }
+            i += 1u64
+        }
+        if !ok {
+            fail ArgError {
+                message: "unknown argument '$key' for tool '$tool'; allowed: ${mcp_keys_text(allowed)}",
+            }
+        }
+    }
+}
+
+priv fn mcp_require_session(
+    node: std.json.DocNode,
+    tool: str,
+) -> str fails { ArgError } {
+    let .Some(sn) = node.get("session") else {
+        fail ArgError {
+            message: "missing required argument 'session' for tool '$tool': every call names its session, e.g. {\"session\":\"s1\"}",
+        }
+    }
+    let .Some(s) = sn.as_str() else {
+        fail ArgError {
+            message: "argument 'session' for tool '$tool' must be a string, got ${mcp_node_kind(sn)} (e.g. \"s1\")",
+        }
+    }
+    if s.is_empty() {
+        fail ArgError {
+            message: "argument 'session' for tool '$tool' must not be empty; use the name from open, e.g. \"s1\"",
+        }
+    }
+    s.clone()
+}
+
+priv fn mcp_opt_str(
+    node: std.json.DocNode,
+    key: str,
+    tool: str,
+) -> Option<str> fails { ArgError } {
+    let .Some(v) = node.get(key) else { return .None }
+    let .Some(s) = v.as_str() else {
+        fail ArgError {
+            message: "argument '$key' for tool '$tool' must be a string, got ${mcp_node_kind(v)}",
+        }
+    }
+    .Some(s.clone())
+}
+
+priv fn mcp_opt_bool(
+    node: std.json.DocNode,
+    key: str,
+    tool: str,
+) -> Option<bool> fails { ArgError } {
+    let .Some(v) = node.get(key) else { return .None }
+    let .Some(b) = v.as_bool() else {
+        fail ArgError {
+            message: "argument '$key' for tool '$tool' must be a boolean, got ${mcp_node_kind(v)}",
+        }
+    }
+    .Some(b)
+}
+
+priv fn mcp_opt_u64(
+    node: std.json.DocNode,
+    key: str,
+    tool: str,
+) -> Option<u64> fails { ArgError } {
+    let .Some(v) = node.get(key) else { return .None }
+    let .Some(n) = v.as_u64() else {
+        fail ArgError {
+            message: "argument '$key' for tool '$tool' must be a non-negative integer, got ${mcp_node_kind(v)}",
+        }
+    }
+    .Some(n)
+}
+
+priv fn mcp_opt_value_text(
+    node: std.json.DocNode,
+    key: str,
+    tool: str,
+) -> Option<str> fails { ArgError } {
+    let .Some(v) = node.get(key) else { return .None }
+    if v.is_str() {
+        let .Some(s) = v.as_str() else {
+            fail ArgError {
+                message: "argument '$key' for tool '$tool' must be a non-negative integer or decimal/0x hex string",
+            }
+        }
+        return .Some(s.clone())
+    }
+    if v.is_number() {
+        let .Some(n) = v.as_u64() else {
+            fail ArgError {
+                message: "argument '$key' for tool '$tool' must be a non-negative integer (got a negative or fractional number)",
+            }
+        }
+        return .Some("${n}")
+    }
+    fail ArgError {
+        message: "argument '$key' for tool '$tool' must be a non-negative integer or decimal/0x hex string, got ${mcp_node_kind(v)}",
+    }
+}
+
+priv fn mcp_opt_str_list(
+    node: std.json.DocNode,
+    key: str,
+    tool: str,
+) -> Vec<str> fails { ArgError } {
+    let out: Vec<str> = []
+    let .Some(v) = node.get(key) else { return out }
+    if v.is_str() {
+        let .Some(s) = v.as_str() else {
+            fail ArgError {
+                message: "argument '$key' for tool '$tool' must be a string or an array of strings",
+            }
+        }
+        out.push(s.clone())
+        return out
+    }
+    if v.is_array() {
+        let it = v.elems()
+        let idx: u64 = 0u64
+        while it.next(v) is .Some(elem) {
+            let .Some(s) = elem.as_str() else {
+                fail ArgError {
+                    message: "argument '$key' for tool '$tool' element $idx must be a string, got ${mcp_node_kind(elem)}",
+                }
+            }
+            out.push(s.clone())
+            idx += 1u64
+        }
+        if out.is_empty() {
+            fail ArgError {
+                message: "argument '$key' for tool '$tool' must not be an empty array; pass at least one value such as \"exec:0x02000120\"",
+            }
+        }
+        return out
+    }
+    fail ArgError {
+        message: "argument '$key' for tool '$tool' must be a string or an array of strings, got ${mcp_node_kind(v)}",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool argument decoders: JSON -> CLI option structs via existing parsers.
+
+priv fn mcp_decode_open(node: std.json.DocNode) -> OpenOptions fails { ArgError } {
+    mcp_allow_keys(node, "open", ["session", "firmware", "file", "raw", "entry", "profile"])?
+    let session: str = mcp_require_session(node, "open")?
+    let fw_opt: Option<str> = mcp_opt_str(node, "firmware", "open")?
+    let file_opt: Option<str> = mcp_opt_str(node, "file", "open")?
+    if fw_opt.is_some() && file_opt.is_some() {
+        fail ArgError {
+            message: "arguments 'firmware' and 'file' are aliases; pass only one",
+        }
+    }
+    let firmware: str = ""
+    let have_fw: bool = false
+    match fw_opt {
+        .Some(v) => {
+            firmware = v
+            have_fw = true
+        }
+        .None => ()
+    }
+    match file_opt {
+        .Some(v) => {
+            firmware = v
+            have_fw = true
+        }
+        .None => ()
+    }
+    if !have_fw {
+        fail ArgError {
+            message: "missing required argument 'firmware' (or alias 'file') for tool 'open': path to a .fwsc package or binary (with raw: true)",
+        }
+    }
+    if firmware.is_empty() {
+        fail ArgError {
+            message: "argument 'firmware' for tool 'open' must not be empty; pass a path such as \"fw.fwsc\"",
+        }
+    }
+    let raw: bool = mcp_opt_bool(node, "raw", "open")? ?? false
+    let entry: Option<str> = mcp_opt_str(node, "entry", "open")?
+    let profile: Option<str> = mcp_opt_str(node, "profile", "open")?
+
+    let args: Vec<str> = []
+    args.push("--json")
+    args.push("--session")
+    args.push(session)
+    if raw {
+        args.push("--raw")
+    }
+    match entry {
+        .Some(v) => {
+            args.push("--entry")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match profile {
+        .Some(v) => {
+            args.push("--profile")
+            args.push(v)
+        }
+        .None => ()
+    }
+    args.push(firmware)
+    match parse_open_args(args.view_of()) {
+        OpenParse.Go { options } => options,
+        OpenParse.Usage { message } => fail ArgError { message: message },
+        OpenParse.Help => fail ArgError { message: "unexpected help" },
+    }
+}
+
+priv fn mcp_decode_run(node: std.json.DocNode) -> RunOpOptions fails { ArgError } {
+    mcp_allow_keys(node, "run", ["session", "until", "ms", "max_ms", "steps", "max_steps"])?
+    let session: str = mcp_require_session(node, "run")?
+    let until: Option<str> = mcp_opt_str(node, "until", "run")?
+    let ms: Option<u64> = mcp_opt_u64(node, "ms", "run")?
+    let max_ms: Option<u64> = mcp_opt_u64(node, "max_ms", "run")?
+    let steps: Option<u64> = mcp_opt_u64(node, "steps", "run")?
+    let max_steps: Option<u64> = mcp_opt_u64(node, "max_steps", "run")?
+    if ms.is_some() && max_ms.is_some() {
+        fail ArgError {
+            message: "arguments 'ms' and 'max_ms' are aliases; pass only one",
+        }
+    }
+    if steps.is_some() && max_steps.is_some() {
+        fail ArgError {
+            message: "arguments 'steps' and 'max_steps' are aliases; pass only one",
+        }
+    }
+
+    let args: Vec<str> = []
+    args.push("--json")
+    args.push("--session")
+    args.push(session)
+    match until {
+        .Some(v) => {
+            args.push("--until")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match ms {
+        .Some(v) => {
+            args.push("--ms")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    match max_ms {
+        .Some(v) => {
+            args.push("--max-ms")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    match steps {
+        .Some(v) => {
+            args.push("--steps")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    match max_steps {
+        .Some(v) => {
+            args.push("--max-steps")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    match parse_run_op_args(args.view_of()) {
+        RunOpParse.Go { options } => options,
+        RunOpParse.Usage { message } => fail ArgError { message: message },
+        RunOpParse.Help => fail ArgError { message: "unexpected help" },
+    }
+}
+
+priv fn mcp_decode_step(node: std.json.DocNode) -> StepOptions fails { ArgError } {
+    if node.get("back").is_some() {
+        fail ArgError {
+            message: "argument 'back' is not supported yet (rewind arrives in step 5); use step forward or run",
+        }
+    }
+    mcp_allow_keys(node, "step", ["session", "count", "over", "out"])?
+    let session: str = mcp_require_session(node, "step")?
+    let count: Option<u64> = mcp_opt_u64(node, "count", "step")?
+    let over: bool = mcp_opt_bool(node, "over", "step")? ?? false
+    let out: bool = mcp_opt_bool(node, "out", "step")? ?? false
+
+    let args: Vec<str> = []
+    args.push("--json")
+    args.push("--session")
+    args.push(session)
+    match count {
+        .Some(v) => {
+            args.push("--count")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    if over {
+        args.push("--over")
+    }
+    if out {
+        args.push("--out")
+    }
+    match parse_step_args(args.view_of()) {
+        StepParse.Go { options } => options,
+        StepParse.Usage { message } => fail ArgError { message: message },
+        StepParse.Help => fail ArgError { message: "unexpected help" },
+    }
+}
+
+priv fn mcp_decode_state(node: std.json.DocNode) -> SimpleOptions fails { ArgError } {
+    mcp_allow_keys(node, "state", ["session"])?
+    let session: str = mcp_require_session(node, "state")?
+    SimpleOptions { session: .Some(session), json: true }
+}
+
+priv fn mcp_decode_memory(node: std.json.DocNode) -> MemoryOptions fails { ArgError } {
+    mcp_allow_keys(
+        node,
+        "memory",
+        ["session", "addr", "len", "write", "bytes", "value", "width", "search"],
+    )?
+    let session: str = mcp_require_session(node, "memory")?
+    let addr: Option<str> = mcp_opt_str(node, "addr", "memory")?
+    let len: Option<u64> = mcp_opt_u64(node, "len", "memory")?
+    let write: Option<str> = mcp_opt_str(node, "write", "memory")?
+    let bytes: Option<str> = mcp_opt_str(node, "bytes", "memory")?
+    let value: Option<str> = mcp_opt_value_text(node, "value", "memory")?
+    let width: Option<u64> = mcp_opt_u64(node, "width", "memory")?
+    let search: Option<str> = mcp_opt_str(node, "search", "memory")?
+
+    let args: Vec<str> = []
+    args.push("--json")
+    args.push("--session")
+    args.push(session)
+    match addr {
+        .Some(v) => {
+            args.push("--addr")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match len {
+        .Some(v) => {
+            args.push("--len")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    match write {
+        .Some(v) => {
+            args.push("--write")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match bytes {
+        .Some(v) => {
+            args.push("--bytes")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match value {
+        .Some(v) => {
+            args.push("--value")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match width {
+        .Some(v) => {
+            args.push("--width")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    match search {
+        .Some(v) => {
+            args.push("--search")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match parse_memory_args(args.view_of()) {
+        MemoryParse.Go { options } => options,
+        MemoryParse.Usage { message } => fail ArgError { message: message },
+        MemoryParse.Help => fail ArgError { message: "unexpected help" },
+    }
+}
+
+priv fn mcp_decode_disassemble(node: std.json.DocNode) -> DisassembleOptions fails { ArgError } {
+    mcp_allow_keys(node, "disassemble", ["session", "at", "count"])?
+    let session: str = mcp_require_session(node, "disassemble")?
+    let at: Option<str> = mcp_opt_str(node, "at", "disassemble")?
+    let count: Option<u64> = mcp_opt_u64(node, "count", "disassemble")?
+
+    let args: Vec<str> = []
+    args.push("--json")
+    args.push("--session")
+    args.push(session)
+    match at {
+        .Some(v) => {
+            args.push("--at")
+            args.push(v)
+        }
+        .None => ()
+    }
+    match count {
+        .Some(v) => {
+            args.push("--count")
+            args.push("${v}")
+        }
+        .None => ()
+    }
+    match parse_disassemble_args(args.view_of()) {
+        DisassembleParse.Go { options } => options,
+        DisassembleParse.Usage { message } => fail ArgError { message: message },
+        DisassembleParse.Help => fail ArgError { message: "unexpected help" },
+    }
+}
+
+priv fn mcp_decode_breakpoint(node: std.json.DocNode) -> BreakpointOptions fails { ArgError } {
+    mcp_allow_keys(node, "breakpoint", ["session", "add", "remove", "list", "clear"])?
+    let session: str = mcp_require_session(node, "breakpoint")?
+    let adds: Vec<str> = mcp_opt_str_list(node, "add", "breakpoint")?
+    let removes: Vec<str> = mcp_opt_str_list(node, "remove", "breakpoint")?
+    let list: bool = mcp_opt_bool(node, "list", "breakpoint")? ?? false
+    let clear: bool = mcp_opt_bool(node, "clear", "breakpoint")? ?? false
+
+    let args: Vec<str> = []
+    args.push("--json")
+    args.push("--session")
+    args.push(session)
+    let ai: u64 = 0u64
+    while ai < adds.len() {
+        args.push("--add")
+        args.push(adds[ai].clone())
+        ai += 1u64
+    }
+    let ri: u64 = 0u64
+    while ri < removes.len() {
+        args.push("--remove")
+        args.push(removes[ri].clone())
+        ri += 1u64
+    }
+    if list {
+        args.push("--list")
+    }
+    if clear {
+        args.push("--clear")
+    }
+    match parse_breakpoint_args(args.view_of()) {
+        BreakpointParse.Go { options } => options,
+        BreakpointParse.Usage { message } => fail ArgError { message: message },
+        BreakpointParse.Help => fail ArgError { message: "unexpected help" },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tool handlers.
+
+priv fn mcp_handle_open(root: str, node: std.json.DocNode) -> ToolReply needs { std.sys.Fs } {
+    let options: OpenOptions = try { mcp_decode_open(node)? } catch { e => return mcp_err(e.message.clone()) }
+    let res: OpenResult = try { op_open(root, options)? } catch { e => return mcp_err(e.message()) }
+    mcp_ok_json<OpenResult>(res)
+}
+
+priv fn mcp_handle_run(root: str, node: std.json.DocNode) -> ToolReply needs { std.sys.Fs } {
+    let options: RunOpOptions = try { mcp_decode_run(node)? } catch { e => return mcp_err(e.message.clone()) }
+    let res: RunOpResult = try { op_run(root, options)? } catch { e => return mcp_err(e.message()) }
+    mcp_ok_json<RunOpResult>(res)
+}
+
+priv fn mcp_handle_step(root: str, node: std.json.DocNode) -> ToolReply needs { std.sys.Fs } {
+    let options: StepOptions = try { mcp_decode_step(node)? } catch { e => return mcp_err(e.message.clone()) }
+    let res: StepOpResult = try { op_step(root, options)? } catch { e => return mcp_err(e.message()) }
+    mcp_ok_json<StepOpResult>(res)
+}
+
+priv fn mcp_handle_state(root: str, node: std.json.DocNode) -> ToolReply needs { std.sys.Fs } {
+    let options: SimpleOptions = try { mcp_decode_state(node)? } catch { e => return mcp_err(e.message.clone()) }
+    let res: StateOpResult = try { op_state(root, options)? } catch { e => return mcp_err(e.message()) }
+    mcp_ok_json<StateOpResult>(res)
+}
+
+priv fn mcp_handle_memory(root: str, node: std.json.DocNode) -> ToolReply needs { std.sys.Fs } {
+    let options: MemoryOptions = try { mcp_decode_memory(node)? } catch { e => return mcp_err(e.message.clone()) }
+    let res: MemoryOpResult = try { op_memory(root, options)? } catch { e => return mcp_err(e.message()) }
+    mcp_ok_json<MemoryOpResult>(res)
+}
+
+priv fn mcp_handle_disassemble(root: str, node: std.json.DocNode) -> ToolReply needs { std.sys.Fs } {
+    let options: DisassembleOptions = try { mcp_decode_disassemble(node)? } catch { e => return mcp_err(e.message.clone()) }
+    let res: DisassembleOpResult = try { op_disassemble(root, options)? } catch { e => return mcp_err(e.message()) }
+    mcp_ok_json<DisassembleOpResult>(res)
+}
+
+priv fn mcp_handle_breakpoint(root: str, node: std.json.DocNode) -> ToolReply needs { std.sys.Fs } {
+    let options: BreakpointOptions = try { mcp_decode_breakpoint(node)? } catch { e => return mcp_err(e.message.clone()) }
+    let res: BreakpointOpResult = try { op_breakpoint(root, options)? } catch { e => return mcp_err(e.message()) }
+    mcp_ok_json<BreakpointOpResult>(res)
+}
+
+pub fn mcp_dispatch_tool(root: str, name: str, args_raw: str) -> ToolReply needs { std.sys.Fs } {
+    let doc: std.json.Doc = try {
+        std.json.Doc.parse_with(args_raw, std.json.ParseOptions { surrogates: .Reject })?
+    } catch {
+        std.json.Bad { .. } => return mcp_err("tool arguments must be a JSON object, e.g. {\"session\":\"s1\"}")
+    }
+    let node: std.json.DocNode = doc.root()
+    if !node.is_object() {
+        return mcp_err("tool arguments must be a JSON object, e.g. {\"session\":\"s1\"}")
+    }
+    if name == "open" {
+        return mcp_handle_open(root, node)
+    }
+    if name == "run" {
+        return mcp_handle_run(root, node)
+    }
+    if name == "step" {
+        return mcp_handle_step(root, node)
+    }
+    if name == "state" {
+        return mcp_handle_state(root, node)
+    }
+    if name == "memory" {
+        return mcp_handle_memory(root, node)
+    }
+    if name == "disassemble" {
+        return mcp_handle_disassemble(root, node)
+    }
+    if name == "breakpoint" {
+        return mcp_handle_breakpoint(root, node)
+    }
+    mcp_err("unknown tool '$name'; tools: open, run, step, state, memory, disassemble, breakpoint")
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC dispatch and stdio loop.
+
+priv fn mcp_drain_outbound(mut session: mcp.Session, mut out: std.bytes.Bytes) {
+    let pending: Vec<mcp.Outbound> = session.take_outbound()
+    let i: u64 = 0u64
+    while i < pending.len() {
+        out.push_bytes(pending[i].bytes.view_of())
+        out.push_byte(10u8)
+        i += 1u64
+    }
+}
+
+pub fn mcp_handle_line(
+    mut session: mcp.Session,
+    root: str,
+    line: [u8],
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs } {
+    let maybe: Option<mcp.Event> = session.feed(line)
+    match move maybe {
+        .Some(ev) => {
+            match move ev {
+                .CallTool(call) => {
+                    let reply: ToolReply = mcp_dispatch_tool(root, call.name, call.arguments_raw)
+                    let each_text: str = reply.text
+                    let result: mcp.Tool.Result = if reply.is_error {
+                        mcp.Tool.Result.error(each_text)
+                    } else {
+                        mcp.Tool.Result.text(each_text)
+                    }
+                    let _ = session.reply_tool(call.id, move result)
+                }
+                .Initialized { .. } => ()
+                .ListResources { .. } => ()
+                .ReadResource { .. } => ()
+                .ListPrompts { .. } => ()
+                .GetPrompt { .. } => ()
+                .Request { .. } => ()
+                .Cancelled { .. } => ()
+                .LogLevelChanged { .. } => ()
+            }
+        }
+        .None => ()
+    }
+    mcp_drain_outbound(mut session, mut out)
+}
+
+priv fn mcp_write_stdout(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn serve_stdio(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let catalog: mcp.Catalog = try { mcp_catalog()? } catch {
+        e => {
+            std.sys.Stdio.eprintln("fm1 mcp: cannot build tool catalog: ${e.message}")
+            return 1u8
+        }
+    }
+    let config: mcp.Session.Config = mcp.Session.Config {
+        instructions: .Some("FM-1 emulator. Every call names its session; open first. Results are JSON; errors teach."),
+        ..mcp.Session.Config.new("fm1", "0.1.0")
+    }
+    let session: mcp.Session = try {
+        mcp.Session.new(move config, move catalog)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("fm1 mcp: cannot create session: ${e.message}")
+            return 1u8
+        }
+    }
+    let max_line: u64 = mcp.Session.max_message_bytes(session)
+    let framer: mcp.LineFramer = try {
+        mcp.LineFramer.new(max_line)?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("fm1 mcp: cannot create framer: ${e.message}")
+            return 1u8
+        }
+    }
+
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let line: std.bytes.Bytes = std.bytes.Bytes.new()
+    let wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    let too_long: str = "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"message too long or exceeds max_message_bytes\"}}\n"
+
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("fm1 mcp: stdin read failed: $e")
+                return 1u8
+            }
+        }
+        if n == 0u64 {
+            match framer.finish_into(mut line) {
+                .Line => {
+                    wire.clear()
+                    mcp_handle_line(mut session, root, line.view_of(), mut wire)
+                    if !wire.is_empty() {
+                        let ok = mcp_write_stdout(wire.view_of())
+                        if !ok {
+                            return 0u8
+                        }
+                    }
+                }
+                .TooLong => {
+                    if !mcp_write_stdout(too_long) {
+                        return 0u8
+                    }
+                }
+                .Empty => ()
+            }
+            return 0u8
+        }
+        let data: [u8] = chunk.view_of()
+        let pos: u64 = 0u64
+        while pos < data.len() {
+            match framer.feed(data[pos..data.len()], mut line) {
+                .Line(consumed) => {
+                    pos += consumed
+                    wire.clear()
+                    mcp_handle_line(mut session, root, line.view_of(), mut wire)
+                    if !wire.is_empty() {
+                        let ok = mcp_write_stdout(wire.view_of())
+                        if !ok {
+                            return 0u8
+                        }
+                    }
+                }
+                .TooLong(consumed) => {
+                    pos += consumed
+                    if !mcp_write_stdout(too_long) {
+                        return 0u8
+                    }
+                }
+                .NeedMore => {
+                    pos = data.len()
+                }
+            }
+        }
+    }
+}
+
+pub fn mcp_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match mcp_parse_args(args) {
+        McpArgsParse.Help => {
+            let _ = mcp_write_stdout(MCP_USAGE)
+            0u8
+        }
+        McpArgsParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 mcp: $message")
+            std.sys.Stdio.eprintln(MCP_USAGE)
+            2u8
+        }
+        McpArgsParse.Go { root } => serve_stdio(root),
+    }
+}

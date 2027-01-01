@@ -1,0 +1,862 @@
+namespace emulator
+
+// Machine: the FM-1 integration layer. It combines one pi32v2 CPU core, the
+// AC791N chip model and the FM-1 board model, runs deterministic cycles
+// (compat profile: one CPU instruction = one 240 MHz cycle), delivers
+// interrupts from the chip vector table, applies scheduled input events and
+// carries the canonical snapshot/hash (v2, including chip and board state).
+//
+// No host I/O happens here: the value is plain data, so copying it is a
+// snapshot and encoding it is the state hash.
+
+// Canonical snapshot v2 layout (all little-endian, no padding):
+//   0..7    magic "FM1SNAP\0"
+//   8       version = 2
+//   9       profile (0 compat-240, 1 device)
+//   10..13  entry pc u32
+//   14..21  cycle u64 (= chip.cycles; verified on decode)
+//   22      halt_code u8
+//   23..26  halt_pc u32
+//   then    cpu.append_core (cpu-spec §6 v1 core section)
+//   then    chip.Chip.append_state: every Chip field (RAM, XIP, flash,
+//           timers, IRQ controller, PIO queues, audio/MIDI/ADC/SPI, P33)
+//   then    board.Board.append_state: screen fb/parser, keys, LEDs, audio
+//           ring/marks, inputs
+//   then    input events: u32 count, each {cycle u64, kind u8, arg u32,
+//           arg2 u32, applied u8, seq u64}
+//   then    next_event_seq u64, irq_count u64, last_irq i32,
+//           has_boot u8, boot_chip_id u32, boot_head vec (u32 len + bytes)
+//   Derived state (DecodeCache, watchpoints, hit flag) is not stored.
+// Choice: all sessions and .fwsc runs use Machine/snapshot v2; the flat
+// `fm1 run --raw` path keeps the step-2 v1 RamBus path and hash.
+pub const MACHINE_STATE_VERSION: u8 = 2u8;
+pub const MACHINE_VEC_BASE: u32 = 0x01C7FE00u32;
+pub const MACHINE_ENTRY_R0: u32 = 0x01C7FE08u32;
+pub const MACHINE_BOOT_TRIM: u32 = 0xF80Au32;
+pub const MACHINE_CPU_MHZ: u64 = 240000000u64;
+pub const MACHINE_CYCLES_PER_MS: u64 = 240000u64;
+
+// Input event kinds (values stored in the snapshot; append new ones at the end).
+pub const INPUT_KEY_DOWN: u8 = 0u8;
+pub const INPUT_KEY_UP: u8 = 1u8;
+pub const INPUT_ENCODER: u8 = 2u8;
+pub const INPUT_POT: u8 = 3u8;
+pub const INPUT_MIDI: u8 = 4u8;
+
+@derive(Copy)
+pub struct InputEvent {
+    pub cycle: u64
+    pub kind: u8
+    pub arg: u32
+    pub arg2: i32
+    pub applied: bool
+    pub seq: u64
+}
+
+// Watchpoints are session/tool state, not machine state; they live in the
+// bus wrapper so a run can stop before/after an access without changing any
+// canonical bytes.
+pub struct Watch {
+    pub id: u64
+    pub kind: str
+    pub is_write: bool
+    pub addr: u32
+}
+
+pub struct WatchHit {
+    pub found: bool
+    pub id: u64
+    pub kind: str
+    pub is_write: bool
+    pub addr: u32
+    pub width: u8
+    pub value: u32
+    pub pc: u32
+}
+
+pub fn empty_watch_hit() -> WatchHit {
+    WatchHit {
+        found: false,
+        id: 0u64,
+        kind: "",
+        is_write: false,
+        addr: 0u32,
+        width: 0u8,
+        value: 0u32,
+        pc: 0u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bus wrapper: chip + board + watchpoints.
+
+pub struct MachineBus {
+    pub chip: chip.Chip
+    pub board: board.Board
+    pub watches: Vec<Watch>
+    pub hit: WatchHit
+}
+
+pub fn MachineBus.new(move chip: chip.Chip, move board: board.Board) -> MachineBus {
+    MachineBus { chip: chip, board: board, watches: Vec.new<Watch>(), hit: empty_watch_hit() }
+}
+
+pub fn MachineBus.with_watches(move chip: chip.Chip, move board: board.Board, move watches: Vec<Watch>) -> MachineBus {
+    MachineBus { chip: chip, board: board, watches: watches, hit: empty_watch_hit() }
+}
+
+pub fn MachineBus.sync(mut b: MachineBus) {
+    b.board.sync(mut b.chip)
+}
+
+pub fn MachineBus.advance(mut b: MachineBus, cycles: u64) {
+    b.chip.tick(cycles)
+    b.after_tick()
+}
+
+fn encoders_pending(b: board.Board) -> bool {
+    let k: board.Keys = b.keys
+    let i: u64 = 0u64
+    while i < 7u64 {
+        if k.enc_pending[i] != 0i32 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// After a chip tick: only run the full board sync when the chip produced
+/// events (or an encoder transition is pending). Otherwise just record the
+/// cycle, keeping the per-instruction loop fast without changing meaning:
+/// LED credit is time-linear and is materialised at the next sync/query.
+pub fn MachineBus.after_tick(mut b: MachineBus) {
+    let c: chip.Chip = b.chip
+    let need: bool = c.pin_events.len() > 0u64
+        || c.audio_events.len() > 0u64
+        || c.spi1_bytes.len() > 0u64
+        || c.spi2_bytes.len() > 0u64
+        || encoders_pending(b.board)
+    if need {
+        b.sync()
+    } else {
+        b.board.now = c.cycles
+        b.board.keys.now = c.cycles
+    }
+}
+
+fn watch_effective(addr: u32, width: u8) -> u32 {
+    if width == 2u8 {
+        addr & 0xFFFFFFFEu32
+    } else if width == 4u8 {
+        addr & 0xFFFFFFFCu32
+    } else {
+        addr
+    }
+}
+
+fn watch_note(mut b: MachineBus, is_write: bool, addr: u32, width: u8, value: u32) {
+    if b.hit.found {
+        return
+    }
+    let aligned: u32 = watch_effective(addr, width)
+    let i: u64 = 0u64
+    while i < b.watches.len() {
+        let w: Watch = b.watches[i]
+        if w.is_write == is_write && (w.addr == addr || w.addr == aligned) {
+            b.hit = WatchHit {
+                found: true,
+                id: w.id,
+                kind: w.kind.clone(),
+                is_write: is_write,
+                addr: w.addr,
+                width: width,
+                value: value,
+                pc: b.chip.pc,
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+impl cpu.Bus for MachineBus {
+    fn set_pc(mut b: MachineBus, pc: u32) {
+        b.chip.pc = pc
+    }
+
+    fn read8(mut b: MachineBus, addr: u32) -> u8 {
+        watch_note(mut b, false, addr, 1u8, 0u32)
+        chip.Chip.read8(mut b.chip, addr)
+    }
+
+    fn read16(mut b: MachineBus, addr: u32) -> u16 {
+        watch_note(mut b, false, addr, 2u8, 0u32)
+        chip.Chip.read16(mut b.chip, addr)
+    }
+
+    fn read32(mut b: MachineBus, addr: u32) -> u32 {
+        watch_note(mut b, false, addr, 4u8, 0u32)
+        chip.Chip.read32(mut b.chip, addr)
+    }
+
+    fn write8(mut b: MachineBus, addr: u32, value: u8) {
+        watch_note(mut b, true, addr, 1u8, value.to_u32())
+        chip.Chip.write8(mut b.chip, addr, value)
+        b.sync()
+    }
+
+    fn write16(mut b: MachineBus, addr: u32, value: u16) {
+        watch_note(mut b, true, addr, 2u8, value.to_u32())
+        chip.Chip.write16(mut b.chip, addr, value)
+        b.sync()
+    }
+
+    fn write32(mut b: MachineBus, addr: u32, value: u32) {
+        watch_note(mut b, true, addr, 4u8, value)
+        chip.Chip.write32(mut b.chip, addr, value)
+        b.sync()
+    }
+
+    fn fetch32(mut b: MachineBus, addr: u32) -> u32 {
+        chip.Chip.fetch32(b.chip, addr)
+    }
+
+    fn idle(mut b: MachineBus) {
+        b.chip.idle_count = b.chip.idle_count + 1u64
+    }
+
+    fn raise_exception(mut b: MachineBus, cause: u32, culprit_pc: u32, reported_pc: u32) {
+        b.chip.raised.push(cpu.RaisedException {
+            cause: cause,
+            culprit_pc: culprit_pc,
+            reported_pc: reported_pc,
+        })
+        b.chip.emu_msg = b.chip.emu_msg | cause
+        b.chip.emu_cause = b.chip.emu_cause | cause
+        if chip.Chip.irq_enabled(b.chip, 0u8, chip.IRQ_EXCEPTION) {
+            b.chip.exc_pending = true
+        }
+    }
+
+    fn alignment_traps(b: MachineBus, addr: u32, width: u8) -> bool {
+        let off: u32 = addr.wrapping_sub(b.chip.ram_base)
+        let inside: bool = off.to_u64() < b.chip.ram.len()
+        let mask: u32 = width.to_u32() - 1u32
+        inside && (addr & mask) != 0u32
+    }
+
+    fn note_code_write(mut b: MachineBus, addr: u32, width: u8) {
+        let off: u32 = addr.wrapping_sub(b.chip.ram_base)
+        if off.to_u64() < b.chip.ram.len() {
+            b.chip.code_writes = b.chip.code_writes + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Machine.
+
+pub struct Machine {
+    pub cpu: cpu.Cpu
+    pub bus: MachineBus
+    /// Boot entry pc (also used when a watchdog/soft reset restarts core 0).
+    pub entry: u32
+    /// Scheduled inputs and inputs already applied (part of the state/history).
+    pub events: Vec<InputEvent>
+    pub next_event_seq: u64
+    pub irq_count: u64
+    /// Last interrupt number delivered, or -1.
+    pub last_irq: i32
+    /// Saved boot object for resets (header bytes are empty for raw images).
+    pub boot_head: Vec<u8>
+    pub boot_chip_id: u32
+    pub has_boot: bool
+}
+
+pub fn Machine.new(move cpu: cpu.Cpu, move chip: chip.Chip, move board: board.Board) -> Machine {
+    let entry_pc: u32 = cpu.pc
+    Machine {
+        cpu: cpu,
+        bus: MachineBus.new(move chip, move board),
+        entry: entry_pc,
+        events: Vec.new<InputEvent>(),
+        next_event_seq: 1u64,
+        irq_count: 0u64,
+        last_irq: -1i32,
+        boot_head: Vec.new<u8>(),
+        boot_chip_id: 0u32,
+        has_boot: false,
+    }
+}
+
+pub fn Machine.cycle(m: Machine) -> u64 {
+    m.bus.chip.cycles
+}
+
+fn write_boot_params(mut m: Machine) {
+    if !m.has_boot {
+        return
+    }
+    let at: u32 = MACHINE_ENTRY_R0
+    let words: [u32; 6] = [
+        at.wrapping_add(24u32),
+        0x4000u32,
+        chip.XIP_BASE,
+        m.boot_chip_id | (MACHINE_BOOT_TRIM << 16u32),
+        0xFFFFFFFFu32,
+        0xFFFFFFFFu32,
+    ]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        m.bus.chip.put32(at.wrapping_add((i * 4u64).to_u32()), words[i])
+        i += 1u64
+    }
+    m.bus.chip.put_bytes(at.wrapping_add(24u32), m.boot_head.view_of())
+}
+
+/// Raw flat binary loaded at `entry` (RAM or the XIP window), no boot params.
+pub fn Machine.from_raw(bytes: [u8], entry: u32) -> Machine fails { RawError } {
+    let cm: chip.Chip = chip.Chip.new()
+    let ram_off: u64 = entry.wrapping_sub(cm.ram_base).to_u64()
+    if ram_off < cm.ram.len() {
+        if bytes.len() > cm.ram.len() - ram_off {
+            fail RawError.TooLarge { entry: entry, bytes: bytes.len() }
+        }
+        cm.put_bytes(entry, bytes)
+    } else {
+        let xip_off: u64 = entry.wrapping_sub(chip.XIP_BASE).to_u64()
+        if xip_off < XIP_SPAN {
+            if bytes.len() > XIP_SPAN - xip_off {
+                fail RawError.TooLarge { entry: entry, bytes: bytes.len() }
+            }
+            let xip_len: u64 = xip_off + bytes.len()
+            let xip = Vec.filled<u8>(xip_len, 0u8)
+            let dst = xip.slice_mut(xip_off, xip_len)
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                dst[i] = bytes[i]
+                i += 1u64
+            }
+            let cm2: chip.Chip = chip.Chip.with_memory(chip.DEFAULT_RAM_SIZE, xip)
+            let core2: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
+            return Machine.new(move core2, move cm2, board.Board.new())
+        } else {
+            fail RawError.EntryOutsideMemory { entry: entry }
+        }
+    }
+    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
+    Machine.new(move core, move cm, board.Board.new())
+}
+
+/// Full .fwsc package boot: flash image, decoded XIP window, boot parameters
+/// at r0 and recorded hardware boot state (r0=0x01C7FE08, entry from app.bin).
+pub fn Machine.from_fwsc(bytes: [u8]) -> Machine fails { package.Error } {
+    let pkg: package.Package = package.parse_package(bytes)?
+    let flash: Vec<u8> = package.build_flash(pkg)?
+    let entry64: u64 = match package.app_entry(pkg) {
+        .Some(e) => e,
+        .None => {
+            fail package.Error.NoAppBin
+        }
+    }
+    let key: u16 = pkg.key
+    let head: Vec<u8> = package.unmask(flash.view_of()[0u64..32u64], 0xFFFFu16)
+    let entry: u32 = entry64.to_u32()
+    let xip_owned: Vec<u8> = pkg.xip.clone()
+    let cm: chip.Chip = chip.Chip.with_flash_image(chip.DEFAULT_RAM_SIZE, xip_owned, flash)
+    // SFCENC left as fm1-emu's package boot: the app window is already decoded.
+    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
+    let m: Machine = Machine.new(move core, move cm, board.Board.new())
+    m.boot_head = head
+    m.boot_chip_id = key.to_u32()
+    m.has_boot = true
+    write_boot_params(mut m)
+    m.bus.sync()
+    m
+}
+
+// ---------------------------------------------------------------------------
+// Inputs and scheduled events.
+
+pub fn Machine.schedule_event(
+    mut m: Machine,
+    cycle: u64,
+    kind: u8,
+    arg: u32,
+    arg2: i32,
+) -> u64 {
+    let seq: u64 = m.next_event_seq
+    m.next_event_seq = seq + 1u64
+    m.events.push(InputEvent {
+        cycle: cycle,
+        kind: kind,
+        arg: arg,
+        arg2: arg2,
+        applied: false,
+        seq: seq,
+    })
+    seq
+}
+
+fn apply_event(mut m: Machine, ev: InputEvent) {
+    if ev.kind == INPUT_KEY_DOWN {
+        let _ok: bool = m.bus.board.set_key(ev.arg.to_u8(), true)
+    } else if ev.kind == INPUT_KEY_UP {
+        let _ok: bool = m.bus.board.set_key(ev.arg.to_u8(), false)
+    } else if ev.kind == INPUT_ENCODER {
+        let _ok: bool = m.bus.board.set_encoder_delta(ev.arg.to_u8(), ev.arg2)
+    } else if ev.kind == INPUT_POT {
+        m.bus.board.set_pot(ev.arg.to_u16())
+    } else if ev.kind == INPUT_MIDI {
+        let _ok: bool = m.bus.chip.midi_push(ev.arg.to_u8())
+    }
+    m.bus.sync()
+}
+
+/// Apply every scheduled event whose cycle has arrived, in (cycle, seq) order.
+pub fn Machine.apply_due_events(mut m: Machine) {
+    if m.events.len() == 0u64 {
+        return
+    }
+    while true {
+        let best: i64 = -1i64
+        let best_cycle: u64 = 0u64
+        let best_seq: u64 = 0u64
+        let now: u64 = m.bus.chip.cycles
+        let i: u64 = 0u64
+        while i < m.events.len() {
+            let ev: InputEvent = m.events[i]
+            if !ev.applied && ev.cycle <= now {
+                if best < 0i64 || ev.cycle < best_cycle
+                    || (ev.cycle == best_cycle && ev.seq < best_seq) {
+                    best = i.to_i64()
+                    best_cycle = ev.cycle
+                    best_seq = ev.seq
+                }
+            }
+            i += 1u64
+        }
+        if best < 0i64 {
+            return
+        }
+        let idx: u64 = best.to_u64()
+        let ev: InputEvent = m.events[idx]
+        m.events[idx].applied = true
+        apply_event(mut m, ev)
+    }
+}
+
+pub fn Machine.key_now(mut m: Machine, control: u8, down: bool) -> bool {
+    let ok: bool = m.bus.board.set_key(control, down)
+    m.bus.sync()
+    ok
+}
+
+pub fn Machine.encoder_now(mut m: Machine, id: u8, clicks: i32) -> bool {
+    let ok: bool = m.bus.board.set_encoder_delta(id, clicks)
+    m.bus.sync()
+    ok
+}
+
+pub fn Machine.pot_now(mut m: Machine, value: u16) {
+    m.bus.board.set_pot(value)
+    m.bus.sync()
+}
+
+pub fn Machine.midi_now(mut m: Machine, byte: u8) -> bool {
+    let ok: bool = m.bus.chip.midi_push(byte)
+    m.bus.sync()
+    ok
+}
+
+// ---------------------------------------------------------------------------
+// Reset and IRQ delivery.
+
+fn service_chip_reset(mut m: Machine) {
+    if m.bus.chip.reset_pending {
+        let maybe: Option<u8> = m.bus.chip.take_reset()
+        if maybe is .Some(_cause) {
+            let core_id: u8 = m.cpu.core_id
+            let fresh: cpu.Cpu = cpu.Cpu.boot_recorded(core_id, m.entry)
+            m.cpu = fresh
+            m.cpu.emu_con = m.bus.chip.emu_con_reg
+            m.cpu.emu_msg = m.bus.chip.emu_msg
+            m.bus.hit = empty_watch_hit()
+            write_boot_params(mut m)
+            m.bus.sync()
+        }
+    }
+}
+
+fn mirror_before_step(mut m: Machine) {
+    m.cpu.emu_con = m.bus.chip.emu_con_reg
+    m.cpu.emu_msg = m.cpu.emu_msg | m.bus.chip.emu_msg
+}
+
+fn mirror_after_step(mut m: Machine, prev_cpu_msg: u32) {
+    m.cpu.emu_con = m.bus.chip.emu_con_reg
+    let newbits: u32 = m.cpu.emu_msg & (0xFFFFFFFFu32 ^ prev_cpu_msg)
+    if newbits != 0u32 {
+        m.bus.chip.emu_msg = m.bus.chip.emu_msg | newbits
+        m.bus.chip.emu_cause = m.bus.chip.emu_cause | newbits
+    }
+    m.cpu.emu_msg = m.bus.chip.emu_msg
+}
+
+fn irq_source_maybe_pending(m: Machine) -> bool {
+    let c: chip.Chip = m.bus.chip
+    if c.exc_pending || c.t5_pending || c.tick_pending || c.spi1_pending
+        || c.adc_irq || c.spi2_pending || c.uart_irq || c.ilat != 0u32 {
+        return true
+    }
+    if (c.alnk_pend & 0xF0u32) != 0u32 && (c.alnk_con0 & 0x800u32) != 0u32 {
+        return true
+    }
+    if c.extra_pending[0] != 0u32 || c.extra_pending[1] != 0u32
+        || c.extra_pending[2] != 0u32 || c.extra_pending[3] != 0u32 {
+        return true
+    }
+    false
+}
+
+fn deliver_irq(mut m: Machine) {
+    if !irq_source_maybe_pending(m) {
+        return
+    }
+    let irq_opt: Option<chip.Irq> = m.bus.chip.pending_irq()
+    if irq_opt is .Some(irq) {
+        if m.cpu.irq_ready(irq.priority) {
+            let vec_addr: u32 = MACHINE_VEC_BASE.wrapping_add(irq.number.to_u32() * 4u32)
+            let handler: u32 = chip.Chip.peek32(m.bus.chip, vec_addr)
+            m.cpu.enter_irq(handler, irq.priority)
+            if irq.number == chip.IRQ_EXCEPTION {
+                m.bus.chip.exc_pending = false
+            }
+            m.irq_count = m.irq_count + 1u64
+            m.last_irq = irq.number.to_i32()
+        }
+    }
+}
+
+/// Execute one instruction (or take one pending interrupt first), advance one
+/// cycle on success and sync the board. Deterministic.
+pub fn Machine.step(mut m: Machine, mut cache: cpu.DecodeCache) -> cpu.StepResult {
+    m.apply_due_events()
+    service_chip_reset(mut m)
+    mirror_before_step(mut m)
+    deliver_irq(mut m)
+    let prev_msg: u32 = m.cpu.emu_msg
+    let sr: cpu.StepResult = cpu.step(mut m.cpu, mut m.bus, mut cache)
+    mirror_after_step(mut m, prev_msg)
+    if sr.status == cpu.StepStatus.Ok {
+        m.bus.chip.tick(1u64)
+        m.bus.after_tick()
+    }
+    service_chip_reset(mut m)
+    sr
+}
+
+// ---------------------------------------------------------------------------
+// Queries.
+
+pub fn Machine.screen_hash(m: Machine) -> u64 {
+    m.bus.board.screen.hash64()
+}
+
+pub fn Machine.display_lit(m: Machine) -> bool {
+    m.bus.board.display_lit()
+}
+
+pub fn Machine.screen_rgba(m: Machine) -> Vec<u8> {
+    m.bus.board.screen.to_rgba8()
+}
+
+pub fn Machine.unknown_count(m: Machine) -> u64 {
+    m.bus.chip.unknown_count
+}
+
+pub fn Machine.unknown_first_since(m: Machine, start_count: u64) -> str {
+    let n: u64 = m.bus.chip.unknown.len()
+    if n == 0u64 {
+        return ""
+    }
+    let idx: u64 = if start_count < n { start_count } else { n - 1u64 }
+    let u: chip.UnknownAccess = m.bus.chip.unknown[idx]
+    if u.write {
+        "write 0x${hex_width(u.addr.to_u64(), 8u64)} = 0x${hex_width(u.value.to_u64(), 8u64)} at 0x${hex_width(u.pc.to_u64(), 8u64)}"
+    } else {
+        "read 0x${hex_width(u.addr.to_u64(), 8u64)} at 0x${hex_width(u.pc.to_u64(), 8u64)}"
+    }
+}
+
+pub fn Machine.unknown_first(m: Machine) -> str {
+    if m.bus.chip.unknown.len() == 0u64 {
+        return ""
+    }
+    let u: chip.UnknownAccess = m.bus.chip.unknown[0]
+    if u.write {
+        "write 0x${hex_width(u.addr.to_u64(), 8u64)} = 0x${hex_width(u.value.to_u64(), 8u64)} at 0x${hex_width(u.pc.to_u64(), 8u64)}"
+    } else {
+        "read 0x${hex_width(u.addr.to_u64(), 8u64)} at 0x${hex_width(u.pc.to_u64(), 8u64)}"
+    }
+}
+
+pub fn Machine.is_flash_window_write(m: Machine, u: chip.UnknownAccess) -> bool {
+    u.write && u.addr >= chip.XIP_BASE && u.addr < chip.XIP_BASE + 0x100000u32
+}
+
+// ---------------------------------------------------------------------------
+// Canonical snapshot v2 and hash.
+
+pub enum MachineDecodeError {
+    TooShort { len: u64, need: u64 }
+    BadMagic
+    UnsupportedVersion { version: u8, expected: u8 }
+    UnsupportedProfile { profile: u8 }
+    BadCore { reason: str }
+    Chip { reason: str }
+    Board { reason: str }
+    Events { reason: str }
+    CycleMismatch { header: u64, chip: u64 }
+    Trailing { extra: u64, at: u64 }
+    Section { reason: str }
+}
+
+pub fn MachineDecodeError.message(e: MachineDecodeError) -> str {
+    match e {
+        MachineDecodeError.TooShort { len, need } => {
+            "state is too short: $len bytes, need at least $need"
+        }
+        MachineDecodeError.BadMagic => {
+            "not an FM1SNAP canonical state (bad magic); expected bytes 'FM1SNAP\\0'"
+        }
+        MachineDecodeError.UnsupportedVersion { version, expected } => {
+            "state format version $version is not supported by this emulator (expected version $expected); rebuild the session with 'fm1 replay <log>' or start a new session"
+        }
+        MachineDecodeError.UnsupportedProfile { profile } => {
+            "state profile code $profile is unknown (expected 0 compat-240 or 1 device)"
+        }
+        MachineDecodeError.BadCore { reason } => {
+            "invalid CPU core section in state: $reason"
+        }
+        MachineDecodeError.Chip { reason } => {
+            "invalid chip section in state: $reason"
+        }
+        MachineDecodeError.Board { reason } => {
+            "invalid board section in state: $reason"
+        }
+        MachineDecodeError.Events { reason } => {
+            "invalid input event section in state: $reason"
+        }
+        MachineDecodeError.CycleMismatch { header, chip: cc } => {
+            "state header cycle $header does not match chip cycle $cc; the snapshot is inconsistent"
+        }
+        MachineDecodeError.Trailing { extra, at } => {
+            "state has $extra trailing bytes after the machine section at byte $at"
+        }
+        MachineDecodeError.Section { reason } => {
+            "invalid state section: $reason"
+        }
+    }
+}
+
+impl std.Show for MachineDecodeError {
+    fn show(e: MachineDecodeError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+pub struct MachineState {
+    pub machine: Machine
+    pub profile: u8
+    pub halt_code: u8
+    pub halt_pc: u32
+}
+
+@overflow(wrap)
+pub fn append_machine_state(st: MachineState, mut out: std.bytes.Bytes) {
+    let m: Machine = st.machine
+    out.push_bytes(b"FM1SNAP\x00")
+    out.push_byte(MACHINE_STATE_VERSION)
+    out.push_byte(st.profile)
+    out.push_u32_le(m.entry)
+    out.push_u64_le(m.bus.chip.cycles)
+    out.push_byte(st.halt_code)
+    out.push_u32_le(st.halt_pc)
+    cpu.append_core(m.cpu, mut out)
+    chip.Chip.append_state(m.bus.chip, mut out)
+    board.Board.append_state(m.bus.board, mut out)
+    out.push_u32_le(m.events.len().to_u32())
+    for i in 0..m.events.len() {
+        let ev: InputEvent = m.events[i]
+        out.push_u64_le(ev.cycle)
+        out.push_byte(ev.kind)
+        out.push_u32_le(ev.arg)
+        out.push_u32_le(ev.arg2.to_u32())
+        out.push_byte(if ev.applied { 1u8 } else { 0u8 })
+        out.push_u64_le(ev.seq)
+    }
+    out.push_u64_le(m.next_event_seq)
+    out.push_u64_le(m.irq_count)
+    out.push_u32_le(m.last_irq.to_u32())
+    out.push_byte(if m.has_boot { 1u8 } else { 0u8 })
+    out.push_u32_le(m.boot_chip_id)
+    out.push_u32_le(m.boot_head.len().to_u32())
+    out.push_bytes(m.boot_head.view_of())
+}
+
+pub fn machine_state_bytes(st: MachineState) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    append_machine_state(st, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn machine_state_hash(st: MachineState) -> str {
+    let bytes: Vec<u8> = machine_state_bytes(st)
+    machine_bytes_hash(bytes.view_of())
+}
+
+pub fn machine_bytes_hash(bytes: [u8]) -> str {
+    state_bytes_hash(bytes)
+}
+
+fn m_u8(mut r: chip.StateReader) -> u8 fails { MachineDecodeError } {
+    let v: u8 = try { r.u8()? } catch { e => { fail MachineDecodeError.Section { reason: e.message() } } }
+    v
+}
+
+fn m_u32(mut r: chip.StateReader) -> u32 fails { MachineDecodeError } {
+    let v: u32 = try { r.u32()? } catch { e => { fail MachineDecodeError.Section { reason: e.message() } } }
+    v
+}
+
+fn m_u64(mut r: chip.StateReader) -> u64 fails { MachineDecodeError } {
+    let v: u64 = try { r.u64()? } catch { e => { fail MachineDecodeError.Section { reason: e.message() } } }
+    v
+}
+
+fn m_i32(mut r: chip.StateReader) -> i32 fails { MachineDecodeError } {
+    let v: i32 = try { r.i32()? } catch { e => { fail MachineDecodeError.Section { reason: e.message() } } }
+    v
+}
+
+fn m_len(mut r: chip.StateReader, limit: u64) -> u64 fails { MachineDecodeError } {
+    let v: u64 = try { r.len_u32(limit)? } catch { e => { fail MachineDecodeError.Section { reason: e.message() } } }
+    v
+}
+
+fn m_vec_u8(mut r: chip.StateReader, limit: u64) -> Vec<u8> fails { MachineDecodeError } {
+    let v: Vec<u8> = try { r.vec_u8(limit)? } catch { e => { fail MachineDecodeError.Section { reason: e.message() } } }
+    v
+}
+
+@overflow(wrap)
+pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeError } {
+    let len: u64 = bytes.len()
+    if len < 27u64 {
+        fail MachineDecodeError.TooShort { len: len, need: 27u64 }
+    }
+    let magic: [u8; 8] = [70u8, 77u8, 49u8, 83u8, 78u8, 65u8, 80u8, 0u8]
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        if bytes[mi] != magic[mi] {
+            fail MachineDecodeError.BadMagic
+        }
+        mi += 1u64
+    }
+    let r: chip.StateReader = chip.StateReader.new(bytes)
+    r.at = 8u64
+    r.section = "header"
+    let version: u8 = m_u8(mut r)?
+    if version != MACHINE_STATE_VERSION {
+        fail MachineDecodeError.UnsupportedVersion { version: version, expected: MACHINE_STATE_VERSION }
+    }
+    let profile: u8 = m_u8(mut r)?
+    if profile > 1u8 {
+        fail MachineDecodeError.UnsupportedProfile { profile: profile }
+    }
+    let entry: u32 = m_u32(mut r)?
+    let cycle: u64 = m_u64(mut r)?
+    let halt_code: u8 = m_u8(mut r)?
+    let halt_pc: u32 = m_u32(mut r)?
+    let core_dec: cpu.CoreDecoded = try { cpu.decode_core(bytes, r.at)? } catch { e => {
+        fail MachineDecodeError.BadCore { reason: e.message() }
+    } }
+    r.at = core_dec.next
+    let cm: chip.Chip = try { chip.Chip.decode_state(mut r)? } catch { e => {
+        fail MachineDecodeError.Chip { reason: e.message() }
+    } }
+    let bd: board.Board = try { board.Board.decode_state(mut r)? } catch { e => {
+        fail MachineDecodeError.Board { reason: e.message() }
+    } }
+    r.section = "events"
+    let n_ev: u64 = m_len(mut r, 1024u64 * 1024u64)?
+    if n_ev > r.remaining() / 26u64 {
+        fail MachineDecodeError.Events { reason: "event count exceeds remaining bytes" }
+    }
+    let events = Vec.with_capacity<InputEvent>(n_ev)
+    let ei: u64 = 0u64
+    while ei < n_ev {
+        let ev_cycle: u64 = m_u64(mut r)?
+        let kind: u8 = m_u8(mut r)?
+        let arg: u32 = m_u32(mut r)?
+        let arg2: i32 = m_i32(mut r)?
+        let applied_b: u8 = m_u8(mut r)?
+        if applied_b > 1u8 {
+            fail MachineDecodeError.Events { reason: "applied flag is not 0 or 1" }
+        }
+        let seq: u64 = m_u64(mut r)?
+        events.push(InputEvent {
+            cycle: ev_cycle,
+            kind: kind,
+            arg: arg,
+            arg2: arg2,
+            applied: applied_b == 1u8,
+            seq: seq,
+        })
+        ei += 1u64
+    }
+    let next_event_seq: u64 = m_u64(mut r)?
+    let irq_count: u64 = m_u64(mut r)?
+    let last_irq: i32 = m_i32(mut r)?
+    let has_boot_b: u8 = m_u8(mut r)?
+    if has_boot_b > 1u8 {
+        fail MachineDecodeError.Events { reason: "has_boot flag is not 0 or 1" }
+    }
+    let boot_chip_id: u32 = m_u32(mut r)?
+    let boot_head: Vec<u8> = m_vec_u8(mut r, 1024u64)?
+    if r.at != len {
+        fail MachineDecodeError.Trailing { extra: len - r.at, at: r.at }
+    }
+    if cycle != cm.cycles {
+        fail MachineDecodeError.CycleMismatch { header: cycle, chip: cm.cycles }
+    }
+    let bus: MachineBus = MachineBus.new(cm, bd)
+    let m: Machine = Machine {
+        cpu: core_dec.cpu,
+        bus: bus,
+        entry: entry,
+        events: events,
+        next_event_seq: next_event_seq,
+        irq_count: irq_count,
+        last_irq: last_irq,
+        boot_head: boot_head,
+        boot_chip_id: boot_chip_id,
+        has_boot: has_boot_b == 1u8,
+    }
+    MachineState {
+        machine: m,
+        profile: profile,
+        halt_code: halt_code,
+        halt_pc: halt_pc,
+    }
+}
+
+pub fn encode_machine_state(st: MachineState) -> Vec<u8> {
+    machine_state_bytes(st)
+}
+
+pub fn decode_machine_error_message(e: MachineDecodeError) -> str {
+    e.message()
+}

@@ -1,0 +1,315 @@
+namespace board
+
+// Canonical plain-data serialization of the complete `Board` state (panel
+// framebuffer and command parser, key matrix/encoders, LEDs, audio sink and
+// inputs). Embedded in the machine snapshot version 2; see chip/state.blood
+// for the shared little-endian reader and error format.
+
+fn wbool(mut out: std.bytes.Bytes, b: bool) {
+    out.push_byte(if b { 1u8 } else { 0u8 })
+}
+
+fn wmark(mut out: std.bytes.Bytes, m: HalfMark) {
+    wbool(mut out, m.valid)
+    out.push_u32_le(m.addr)
+    out.push_u32_le(m.words)
+    out.push_u64_le(m.hash)
+    wbool(mut out, m.flat)
+}
+
+fn rmark(mut r: chip.StateReader, field: str) -> HalfMark fails { chip.StateError } {
+    let valid: bool = r.bool(field)?
+    let addr: u32 = r.u32()?
+    let words: u32 = r.u32()?
+    let hash: u64 = r.u64()?
+    let flat: bool = r.bool(field)?
+    HalfMark { valid: valid, addr: addr, words: words, hash: hash, flat: flat }
+}
+
+fn check_exact(got: u64, expected: u64, field: str) fails { chip.StateError } {
+    if got != expected {
+        fail chip.StateError.BadLen { field: field.clone(), value: got, expected: expected }
+    }
+}
+
+@overflow(wrap)
+pub fn Board.append_state(b: Board, mut out: std.bytes.Bytes) {
+    // Screen.
+    let s: Screen = b.screen
+    out.push_u32_le(s.fb.len().to_u32())
+    for i in 0..s.fb.len() {
+        out.push_u16_le(s.fb[i])
+    }
+    out.push_u16_le(s.win_x0)
+    out.push_u16_le(s.win_y0)
+    out.push_u16_le(s.win_x1)
+    out.push_u16_le(s.win_y1)
+    out.push_u16_le(s.cursor_x)
+    out.push_u16_le(s.cursor_y)
+    out.push_byte(s.phase)
+    out.push_byte(s.cmd)
+    for i in 0..4u64 {
+        out.push_byte(s.arg[i])
+    }
+    out.push_u32_le(s.arg_next)
+    out.push_u32_le(s.arg_need)
+    out.push_byte(s.pixel_hi)
+    wbool(mut out, s.pixel_has_hi)
+    out.push_u64_le(s.frames)
+    out.push_u32_le(s.revision)
+    wbool(mut out, s.inverted)
+    wbool(mut out, s.display_on)
+    out.push_byte(s.madctl)
+    out.push_byte(s.pixel_format)
+    out.push_u64_le(s.pixels_in_window)
+    wbool(mut out, s.dirty)
+
+    // Keys.
+    let k: Keys = b.keys
+    out.push_u16_le(k.shift)
+    out.push_u16_le(k.latched)
+    out.push_u32_le(41u32)
+    for i in 0..41u64 {
+        wbool(mut out, k.keys_down[i])
+    }
+    out.push_u32_le(8u32)
+    for i in 0..8u64 {
+        out.push_byte(k.enc_state[i])
+    }
+    for i in 0..8u64 {
+        out.push_u32_le(k.enc_pending[i].to_u32())
+    }
+    for i in 0..8u64 {
+        out.push_u64_le(k.enc_next[i])
+    }
+    out.push_u64_le(k.enc_step_cycles)
+    out.push_u64_le(k.now)
+    wbool(mut out, k.rows_dirty)
+    out.push_u32_le(k.rows_cache)
+
+    // LEDs.
+    let l: Leds = b.leds
+    out.push_u32_le(41u32)
+    for i in 0..41u64 {
+        out.push_u64_le(l.acc[i])
+    }
+    out.push_u32_le(l.key_lines)
+    out.push_u32_le(l.key_latched)
+    out.push_u64_le(l.pend)
+    out.push_u64_le(l.last_cycle)
+    out.push_u64_le(l.since)
+
+    // Audio.
+    let a: Audio = b.audio
+    out.push_u32_le(a.ring.len().to_u32())
+    for i in 0..a.ring.len() {
+        out.push_u32_le(a.ring[i])
+    }
+    out.push_u64_le(a.head)
+    out.push_u64_le(a.count)
+    out.push_u64_le(a.capacity)
+    out.push_u64_le(a.total_words)
+    out.push_u64_le(a.overwritten)
+    out.push_u64_le(a.halves)
+    out.push_u64_le(a.dropouts)
+    out.push_u32_le(a.peak)
+    wmark(mut out, a.marks[0])
+    wmark(mut out, a.marks[1])
+    out.push_byte(a.next_slot)
+    out.push_u64_le(a.last_half_cycle)
+
+    // Board inputs and pin outputs.
+    out.push_u16_le(b.pot)
+    out.push_u16_le(b.battery)
+    for i in 0..3u64 {
+        out.push_u16_le(b.row_analog[i])
+    }
+    out.push_u32_le(b.pa_out)
+    out.push_u32_le(b.ph_out)
+    wbool(mut out, b.backlight_on)
+    out.push_u64_le(b.now)
+}
+
+fn rscreen(mut r: chip.StateReader) -> Screen fails { chip.StateError } {
+    r.section = "board.screen"
+    let fb_n: u64 = r.len_u32(65536u64)?
+    check_exact(fb_n, 57600u64, "board.screen.fb")?
+    let fb = Vec.with_capacity<u16>(fb_n)
+    for i in 0..fb_n {
+        let _ = i
+        fb.push(r.u16()?)
+    }
+    let win_x0: u16 = r.u16()?
+    let win_y0: u16 = r.u16()?
+    let win_x1: u16 = r.u16()?
+    let win_y1: u16 = r.u16()?
+    let cursor_x: u16 = r.u16()?
+    let cursor_y: u16 = r.u16()?
+    let phase: u8 = r.u8()?
+    let cmd: u8 = r.u8()?
+    let arg: [u8; 4] = [0u8; 4]
+    for i in 0..4u64 {
+        arg[i] = r.u8()?
+    }
+    let arg_next: u32 = r.u32()?
+    let arg_need: u32 = r.u32()?
+    let pixel_hi: u8 = r.u8()?
+    let pixel_has_hi: bool = r.bool("board.screen.pixel_has_hi")?
+    let frames: u64 = r.u64()?
+    let revision: u32 = r.u32()?
+    let inverted: bool = r.bool("board.screen.inverted")?
+    let display_on: bool = r.bool("board.screen.display_on")?
+    let madctl: u8 = r.u8()?
+    let pixel_format: u8 = r.u8()?
+    let pixels_in_window: u64 = r.u64()?
+    let dirty: bool = r.bool("board.screen.dirty")?
+    Screen {
+        fb: fb,
+        win_x0: win_x0,
+        win_y0: win_y0,
+        win_x1: win_x1,
+        win_y1: win_y1,
+        cursor_x: cursor_x,
+        cursor_y: cursor_y,
+        phase: phase,
+        cmd: cmd,
+        arg: arg,
+        arg_next: arg_next,
+        arg_need: arg_need,
+        pixel_hi: pixel_hi,
+        pixel_has_hi: pixel_has_hi,
+        frames: frames,
+        revision: revision,
+        inverted: inverted,
+        display_on: display_on,
+        madctl: madctl,
+        pixel_format: pixel_format,
+        pixels_in_window: pixels_in_window,
+        dirty: dirty,
+    }
+}
+
+fn rkeys(mut r: chip.StateReader) -> Keys fails { chip.StateError } {
+    r.section = "board.keys"
+    let shift: u16 = r.u16()?
+    let latched: u16 = r.u16()?
+    let kn: u64 = r.len_u32(64u64)?
+    check_exact(kn, 41u64, "board.keys.keys_down")?
+    let keys_down: [bool; 41] = [false; 41]
+    for i in 0..41u64 {
+        keys_down[i] = r.bool("board.keys.keys_down")?
+    }
+    let en: u64 = r.len_u32(16u64)?
+    check_exact(en, 8u64, "board.keys.enc_state")?
+    let enc_state: [u8; 8] = [0u8; 8]
+    for i in 0..8u64 {
+        enc_state[i] = r.u8()?
+    }
+    let enc_pending: [i32; 8] = [0i32; 8]
+    for i in 0..8u64 {
+        enc_pending[i] = r.i32()?
+    }
+    let enc_next: [u64; 8] = [0u64; 8]
+    for i in 0..8u64 {
+        enc_next[i] = r.u64()?
+    }
+    let enc_step_cycles: u64 = r.u64()?
+    let now: u64 = r.u64()?
+    let rows_dirty: bool = r.bool("board.keys.rows_dirty")?
+    let rows_cache: u32 = r.u32()?
+    Keys {
+        shift: shift,
+        latched: latched,
+        keys_down: keys_down,
+        enc_state: enc_state,
+        enc_pending: enc_pending,
+        enc_next: enc_next,
+        enc_step_cycles: enc_step_cycles,
+        now: now,
+        rows_dirty: rows_dirty,
+        rows_cache: rows_cache,
+    }
+}
+
+fn rleds(mut r: chip.StateReader) -> Leds fails { chip.StateError } {
+    r.section = "board.leds"
+    let an: u64 = r.len_u32(64u64)?
+    check_exact(an, 41u64, "board.leds.acc")?
+    let acc: [u64; 41] = [0u64; 41]
+    for i in 0..41u64 {
+        acc[i] = r.u64()?
+    }
+    let key_lines: u32 = r.u32()?
+    let key_latched: u32 = r.u32()?
+    let pend: u64 = r.u64()?
+    let last_cycle: u64 = r.u64()?
+    let since: u64 = r.u64()?
+    Leds { acc: acc, key_lines: key_lines, key_latched: key_latched, pend: pend, last_cycle: last_cycle, since: since }
+}
+
+fn raudio(mut r: chip.StateReader) -> Audio fails { chip.StateError } {
+    r.section = "board.audio"
+    let ring: Vec<u32> = r.vec_u32(1024u64 * 1024u64)?
+    let rn: u64 = ring.len()
+    let head: u64 = r.u64()?
+    let count: u64 = r.u64()?
+    let capacity: u64 = r.u64()?
+    check_exact(capacity, rn, "board.audio.capacity")?
+    if count > capacity {
+        fail chip.StateError.BadLen { field: "board.audio.count", value: count, expected: capacity }
+    }
+    let total_words: u64 = r.u64()?
+    let overwritten: u64 = r.u64()?
+    let halves: u64 = r.u64()?
+    let dropouts: u64 = r.u64()?
+    let peak: u32 = r.u32()?
+    let m0: HalfMark = rmark(mut r, "board.audio.marks")?
+    let m1: HalfMark = rmark(mut r, "board.audio.marks")?
+    let next_slot: u8 = r.u8()?
+    let last_half_cycle: u64 = r.u64()?
+    Audio {
+        ring: ring,
+        head: head,
+        count: count,
+        capacity: capacity,
+        total_words: total_words,
+        overwritten: overwritten,
+        halves: halves,
+        dropouts: dropouts,
+        peak: peak,
+        marks: [m0, m1],
+        next_slot: next_slot,
+        last_half_cycle: last_half_cycle,
+    }
+}
+
+pub fn Board.decode_state(mut r: chip.StateReader) -> Board fails { chip.StateError } {
+    let screen: Screen = rscreen(mut r)?
+    let keys: Keys = rkeys(mut r)?
+    let leds: Leds = rleds(mut r)?
+    let audio: Audio = raudio(mut r)?
+    r.section = "board"
+    let pot: u16 = r.u16()?
+    let battery: u16 = r.u16()?
+    let row_analog: [u16; 3] = [0u16; 3]
+    for i in 0..3u64 {
+        row_analog[i] = r.u16()?
+    }
+    let pa_out: u32 = r.u32()?
+    let ph_out: u32 = r.u32()?
+    let backlight_on: bool = r.bool("board.backlight_on")?
+    let now: u64 = r.u64()?
+    Board {
+        screen: screen,
+        keys: keys,
+        leds: leds,
+        audio: audio,
+        pot: pot,
+        battery: battery,
+        row_analog: row_analog,
+        pa_out: pa_out,
+        ph_out: ph_out,
+        backlight_on: backlight_on,
+        now: now,
+    }
+}

@@ -72,9 +72,7 @@
             programs = [ { name = "fm1"; entry = "emulator.main"; } ];
             # Host compiler: LLVM 22 (see docs/emulator/README.md, LLVM: stay current).
             llvmPackages = pkgs.llvmPackages_22;
-            # After `blood pkg add` creates package.lock, build once with
-            # `pkgCacheHash = pkgs.lib.fakeHash;`, then paste the hash Nix prints.
-            # pkgCacheHash = "sha256-…";
+            pkgCacheHash = "sha256-qa67cSz+nZyAsBMG5qmvJ981swksDyNQp6AgsX27zNU=";
           };
           firmware-blink = pkgs.stdenvNoCC.mkDerivation {
             pname = "fm1-firmware-blink";
@@ -89,8 +87,11 @@
               runHook preBuild
               export HOME=$TMPDIR
               export BLOOD_CACHE_DIR=$TMPDIR/blood-cache
+              export BLOOD_PKG_CACHE=$TMPDIR/blood-pkgs
               export BLOOD_OFFLINE=1
               export BLOOD_TOOLCHAIN=local
+              cp -r ${fm1.passthru.pkgCache}/cache "$BLOOD_PKG_CACHE"
+              chmod -R u+w "$BLOOD_PKG_CACHE"
               fm1 fw build firmware.blink.entry --out "$TMPDIR/fwout" --fwsc \
                 --blood ${blood-nix.packages.${system}.blood}/bin/blood \
                 --toolchain ${pi32v2Llvm system}
@@ -116,6 +117,7 @@
             version = "0.1.0";
             src = ./.;
             llvmPackages = pkgs.llvmPackages_22;
+            pkgCacheHash = "sha256-qa67cSz+nZyAsBMG5qmvJ981swksDyNQp6AgsX27zNU=";
           };
         }
       );

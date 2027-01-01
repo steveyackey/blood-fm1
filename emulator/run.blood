@@ -59,6 +59,24 @@ pub struct ErrorInfo {
 }
 
 @derive(std.Json)
+pub struct RunScreenInfo {
+    pub changed: bool
+    pub hash: str
+    pub frames: u64
+    pub revision: u32
+    pub display_on: bool
+    pub lit: bool
+}
+
+@derive(Copy, std.Json)
+pub struct RunAudioInfo {
+    pub peak: f64
+    pub dropouts: u64
+    pub halves: u64
+    pub words: u64
+}
+
+@derive(std.Json)
 pub struct RunResult {
     stopped: str
     summary: str
@@ -74,6 +92,8 @@ pub struct RunResult {
     unknown_accesses: UnknownSummary
     exceptions: Vec<ExceptionInfo>
     errors: Vec<ErrorInfo>
+    screen: RunScreenInfo
+    audio: RunAudioInfo
     next: Vec<str>
 }
 
@@ -86,6 +106,7 @@ pub struct RunOptions {
     raw: bool
     profile: str
     quiet: bool
+    until_fault: bool
 }
 
 pub enum RunParse {
@@ -204,6 +225,7 @@ pub fn parse_run_args(args: [str]) -> RunParse {
     let entry: u32 = 0u32
     let has_steps: bool = false
     let steps_value: u64 = 0u64
+    let has_until_fault: bool = false
     let has_ms: bool = false
     let ms_value: u64 = 0u64
     let i: u64 = 0u64
@@ -307,6 +329,7 @@ pub fn parse_run_args(args: [str]) -> RunParse {
             if v != "fault" && v != "failure" {
                 return RunParse.Usage { message: "unsupported --until '$v' at step 2; supported: fault, failure (events/screens come later)" }
             }
+            has_until_fault = true
         } else if a.starts_with("-") {
             return RunParse.Usage { message: "unknown option '$a'" }
         } else if have_file {
@@ -342,6 +365,7 @@ pub fn parse_run_args(args: [str]) -> RunParse {
             raw: raw,
             profile: profile,
             quiet: quiet,
+            until_fault: has_until_fault,
         },
     }
 }
@@ -558,7 +582,7 @@ pub fn unknown_first(bus: cpu.RamBus) -> str {
     }
 }
 
-fn form_at(mut bus: cpu.RamBus, pc: u32) -> str {
+fn form_at<B: cpu.Bus>(mut bus: B, pc: u32) -> str {
     let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
     let dec: isa.Decoded = try { isa.decode_window(parts.2)? } catch { isa.DecodeError { .. } => {
         return "unknown"
@@ -736,6 +760,172 @@ pub fn run_loaded(
         },
         exceptions: exceptions,
         errors: errors,
+        screen: RunScreenInfo {
+            changed: false,
+            hash: "0x0000000000000000",
+            frames: 0u64,
+            revision: 0u32,
+            display_on: false,
+            lit: false,
+        },
+        audio: RunAudioInfo { peak: 0.0, dropouts: 0u64, halves: 0u64, words: 0u64 },
+        next: next,
+    }
+}
+
+/// Run a Machine for a .fwsc package or raw binary on the compat profile.
+@overflow(wrap)
+pub fn run_machine_loaded(move m: Machine, limit_steps: u64, profile: str, until_fault: bool) -> RunResult {
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let exceptions = Vec.new<ExceptionInfo>()
+    let errors = Vec.new<ErrorInfo>()
+    let started_ns: u64 = std.perf.now_ns()
+    let stopped: str = "limit_guest"
+    let stop_pc: u32 = m.cpu.pc
+    let stop_raw: u64 = 0u64
+    let stop_form: str = ""
+    let stop_fault_kind: u8 = 0u8
+    let stop_fault_addr: u32 = 0u32
+    let retired: u64 = 0u64
+
+    while retired < limit_steps {
+        let resets_before: u32 = m.bus.chip.resets
+        let sr: cpu.StepResult = m.step(mut cache)
+        if sr.status == cpu.StepStatus.Ok {
+            retired += 1u64
+        }
+        match sr.exception {
+            .Some(e) => {
+                exceptions.push(exception_info(e, sr.next_pc))
+            }
+            .None => {}
+        }
+        if sr.status == cpu.StepStatus.Ok {
+            if until_fault && m.unknown_count() > 0u64 {
+                stopped = "fault"
+                stop_pc = m.cpu.pc
+                break
+            }
+            if m.bus.chip.resets != resets_before {
+                let cause: u8 = m.bus.chip.reset_cause
+                stopped = "watchdog_reset"
+                stop_pc = m.cpu.pc
+                if cause == chip.P33_RST_WDT {
+                    errors.push(ErrorInfo { kind: "reset", pc: hex32(m.cpu.pc), raw: "", form: "", address: "", message: "watchdog reset" })
+                } else {
+                    errors.push(ErrorInfo { kind: "reset", pc: hex32(m.cpu.pc), raw: "", form: "", address: "", message: "soft chip reset (cause 0x${hex_digits(cause.to_u64(), 2u64)})" })
+                }
+                break
+            }
+        } else if sr.status == cpu.StepStatus.Gap {
+            stopped = "unimplemented"
+            stop_pc = sr.pc
+            stop_form = isa.form_id(sr.base)
+            break
+        } else if sr.status == cpu.StepStatus.UnknownInstruction {
+            stopped = "unknown_instruction"
+            stop_pc = sr.pc
+            stop_raw = sr.raw
+            break
+        } else if sr.status == cpu.StepStatus.Truncated {
+            stopped = "truncated"
+            stop_pc = sr.pc
+            stop_raw = sr.raw
+            break
+        } else {
+            stopped = "fault"
+            stop_pc = sr.pc
+            stop_fault_kind = sr.fault_kind
+            stop_fault_addr = sr.fault_addr
+            break
+        }
+    }
+    let end_ns: u64 = std.perf.now_ns()
+    let wall_ns: u64 = if end_ns >= started_ns { end_ns - started_ns } else { 0u64 }
+    let pending_i: u64 = 0u64
+    while pending_i < m.cpu.exceptions.len() {
+        exceptions.push(pending_exception_info(m.cpu.exceptions[pending_i]))
+        pending_i = pending_i + 1u64
+    }
+    let pc_str: str = hex32(m.cpu.pc)
+    let stop_pc_str: str = hex32(stop_pc)
+    let next: Vec<str> = next_suggestions(stopped, pc_str, stop_form)
+    let summary: str = ""
+    if stopped == "limit_guest" {
+        let next_form: str = form_at(mut m.bus, m.cpu.pc)
+        summary = "Reached the guest limit of ${limit_steps} instructions at ${pc_str}; next instruction is '${next_form}'."
+    } else if stopped == "unknown_instruction" {
+        summary = "Unknown instruction at ${stop_pc_str} (raw ${hex64(stop_raw)}); stopped without changing state."
+        errors.push(ErrorInfo { kind: "unknown_instruction", pc: stop_pc_str.clone(), raw: hex64(stop_raw), form: "", address: "", message: "no instruction matches the 6-byte decode window at this address" })
+    } else if stopped == "unimplemented" {
+        summary = "Instruction form '${stop_form}' at ${stop_pc_str} is not implemented yet (emulator gap); stopped without changing state."
+        errors.push(ErrorInfo { kind: "unimplemented", pc: stop_pc_str.clone(), raw: "", form: stop_form, address: "", message: "CPU Outcome.Gap: known form '${stop_form}' is not implemented in this step-2 build" })
+    } else if stopped == "truncated" {
+        summary = "Truncated instruction at ${stop_pc_str} (raw ${hex64(stop_raw)}): the decode window ran past mapped memory."
+        errors.push(ErrorInfo { kind: "truncated", pc: stop_pc_str.clone(), raw: hex64(stop_raw), form: "", address: "", message: "instruction fetch ended at the edge of mapped memory" })
+    } else if stopped == "watchdog_reset" {
+        summary = "Chip reset at ${stop_pc_str} (last reset cause ${m.bus.chip.reset_cause}, resets=${m.bus.chip.resets})."
+    } else if stopped == "fault" && until_fault && m.unknown_count() > 0u64 {
+        summary = "Unknown memory access at ${pc_str}: ${m.unknown_first()}."
+        errors.push(ErrorInfo { kind: "fault", pc: pc_str.clone(), raw: "", form: "", address: "", message: "unknown memory access (outside RAM/XIP/flash/MMIO): ${m.unknown_first()}" })
+    } else {
+        summary = "Fault kind ${stop_fault_kind} at ${stop_pc_str} near address ${hex32(stop_fault_addr)}."
+        errors.push(ErrorInfo { kind: "fault", pc: stop_pc_str.clone(), raw: "", form: stop_form, address: hex32(stop_fault_addr), message: "instruction-detected fault kind ${stop_fault_kind} at address ${hex32(stop_fault_addr)}" })
+    }
+    let cycle: u64 = m.cycle()
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let safe_wall: f64 = if wall_ns == 0u64 { 1.0 } else { wall_ns.to_f64() }
+    let steps_per_s: f64 = (retired.to_f64() * 1000000000.0) / safe_wall
+    let realtime_ratio: f64 = steps_per_s / 240000000.0
+    let end_pc: u32 = m.cpu.pc
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: profile_id(profile),
+        halt_code: halt_code_for_stopped(stopped),
+        halt_pc: end_pc,
+    }
+    let hash: str = machine_state_hash(st)
+    let m_ref: Machine = st.machine
+    let scr_hash: str = "0x${hex_digits(m_ref.screen_hash(), 16u64)}"
+    let screen_info: RunScreenInfo = RunScreenInfo {
+        changed: m_ref.bus.board.screen.dirty,
+        hash: scr_hash,
+        frames: m_ref.bus.board.screen.frames,
+        revision: m_ref.bus.board.screen.revision,
+        display_on: m_ref.bus.board.screen.display_on,
+        lit: m_ref.display_lit(),
+    }
+    let audio_info: RunAudioInfo = RunAudioInfo {
+        peak: m_ref.bus.board.audio.peak.to_f64() / 8388608.0,
+        dropouts: m_ref.bus.board.audio.dropouts,
+        halves: m_ref.bus.board.audio.halves,
+        words: m_ref.bus.board.audio.total_words,
+    }
+    let stopped_for_gap: bool = stopped == "unimplemented"
+    RunResult {
+        stopped: stopped.clone(),
+        summary: summary,
+        core: 0u64,
+        pc: pc_str,
+        cycle: cycle,
+        ms: ms,
+        state_hash: hash,
+        profile: profile.clone(),
+        steps: retired,
+        gap: stopped_for_gap,
+        speed: SpeedInfo {
+            wall_ns: wall_ns,
+            steps_per_s: steps_per_s,
+            realtime_ratio: realtime_ratio,
+        },
+        unknown_accesses: UnknownSummary {
+            count: m_ref.unknown_count(),
+            first: m_ref.unknown_first(),
+        },
+        exceptions: exceptions,
+        errors: errors,
+        screen: screen_info,
+        audio: audio_info,
         next: next,
     }
 }
@@ -743,7 +933,7 @@ pub fn run_loaded(
 pub fn exit_code_for_stopped(stopped: str) -> u8 {
     if stopped == "unimplemented" {
         3u8
-    } else if stopped == "fault" || stopped == "unknown_instruction" || stopped == "truncated" {
+    } else if stopped == "fault" || stopped == "unknown_instruction" || stopped == "truncated" || stopped == "watchdog_reset" {
         1u8
     } else {
         0u8
@@ -775,6 +965,8 @@ fn human_text(result: RunResult) -> str {
         out.push("  - ${er.kind} at ${er.pc}: ${er.message}\n")
         j = j + 1u64
     }
+    out.push("screen: hash ${result.screen.hash} changed=${result.screen.changed} frames=${result.screen.frames} lit=${result.screen.lit}\n")
+    out.push("audio: peak ${result.audio.peak} dropouts=${result.audio.dropouts} halves=${result.audio.halves} words=${result.audio.words}\n")
     out.push("unknown_accesses: ${result.unknown_accesses.count}")
     if !result.unknown_accesses.first.is_empty() {
         out.push(" (first: ${result.unknown_accesses.first})")
@@ -820,7 +1012,7 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
     if options.raw {
         match try { program_from_raw(bytes.view_of(), options.entry)? } {
-            .Ok(program) => execute_loaded(mut program, options),
+            .Ok(program) => execute_flat_loaded(move program, options),
             .Err(e) => {
                 std.sys.Stdio.eprintln("fm1 run: ${e.message()}; use --entry with an address in RAM (0x01C00000..0x01C80000) or XIP (0x02000000..0x02100000)")
                 2u8
@@ -830,8 +1022,16 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         std.sys.Stdio.eprintln("fm1 run: ELF firmware loading is not supported yet (step 5 adds ELF32/DWARF); use a .fwsc package or --raw --entry HEX")
         3u8
     } else if options.file.ends_with(".fwsc") {
-        match try { program_from_fwsc(bytes.view_of())? } {
-            .Ok(program) => execute_loaded(mut program, options),
+        match try { Machine.from_fwsc(bytes.view_of())? } {
+            .Ok(m) => {
+                let entry_override: bool = options.has_entry
+                let entry_val: u32 = options.entry
+                if entry_override {
+                    m.entry = entry_val
+                    m.cpu = cpu.Cpu.boot_recorded(0u8, entry_val)
+                }
+                execute_machine(move m, options)
+            }
             .Err(e) => {
                 std.sys.Stdio.eprintln("fm1 run: invalid .fwsc package '${options.file}': $e")
                 1u8
@@ -843,14 +1043,8 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-fn execute_loaded(mut program: LoadedProgram, options: RunOptions) -> u8 needs { std.sys.Stdio } {
-    let entry: u32 = if options.raw {
-        program.entry
-    } else if options.has_entry {
-        options.entry
-    } else {
-        program.entry
-    }
+fn execute_flat_loaded(move program: LoadedProgram, options: RunOptions) -> u8 needs { std.sys.Stdio } {
+    let entry: u32 = program.entry
     let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
     let result: RunResult = run_loaded(
         mut core,
@@ -859,6 +1053,16 @@ fn execute_loaded(mut program: LoadedProgram, options: RunOptions) -> u8 needs {
         options.steps,
         options.profile,
     )
+    let code: u8 = exit_code_for_stopped(result.stopped)
+    let written: bool = print_result(result, options)
+    if !written {
+        // Output failure still leaves the exit code from the run outcome.
+    }
+    code
+}
+
+fn execute_machine(move m: Machine, options: RunOptions) -> u8 needs { std.sys.Stdio } {
+    let result: RunResult = run_machine_loaded(move m, options.steps, options.profile, options.until_fault)
     let code: u8 = exit_code_for_stopped(result.stopped)
     let written: bool = print_result(result, options)
     if !written {
@@ -885,7 +1089,7 @@ pub fn run_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 // ---------------------------------------------------------------------------
 // Canonical machine state v1 decoder (round-trips append_state).
 
-pub struct MachineState {
+pub struct FlatState {
     pub core: cpu.Cpu
     pub bus: cpu.RamBus
     pub flash: Vec<u8>
@@ -996,7 +1200,7 @@ priv fn ds_take(
 
 /// Decode canonical machine state v1 (header, memory, core 0, core1_present).
 @overflow(wrap)
-pub fn decode_state(bytes: [u8]) -> MachineState fails { StateDecodeError } {
+pub fn legacy_decode_state(bytes: [u8]) -> FlatState fails { StateDecodeError } {
     let len: u64 = bytes.len()
     if len < 8u64 {
         fail StateDecodeError.TooShort { len: len, need: 8u64 }
@@ -1082,7 +1286,7 @@ pub fn decode_state(bytes: [u8]) -> MachineState fails { StateDecodeError } {
         idle_count: 0u64,
         code_writes: 0u64,
     }
-    MachineState {
+    FlatState {
         core: core_decoded.cpu,
         bus: bus,
         flash: flash,
@@ -1092,7 +1296,7 @@ pub fn decode_state(bytes: [u8]) -> MachineState fails { StateDecodeError } {
     }
 }
 
-pub fn encode_state(st: MachineState) -> Vec<u8> {
+pub fn legacy_encode_state(st: FlatState) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     append_state(mut out, st.core, st.bus, st.flash.view_of(), st.profile, st.halt_code, st.halt_pc)
     std.bytes.Bytes.into_vec(move out)

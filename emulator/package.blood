@@ -7,5 +7,8 @@ Package {
         Dep { name: "cpu" }
         Dep { name: "isa" }
         Dep { name: "package" }
+        Dep { name: "chip" }
+        Dep { name: "board" }
+        Dep { name: "mcp", source: .Blood }
     ]
 }

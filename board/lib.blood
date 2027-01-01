@@ -103,6 +103,7 @@ pub fn Board.push_inputs(mut b: Board, mut c: chip.Chip) {
 @overflow(wrap)
 pub fn Board.sync(mut b: Board, mut c: chip.Chip) {
     // GPIO pin writes, in order, with cycle timestamps for LED accumulation.
+    if c.pin_events.len() > 0u64 {
     let pevs: Vec<chip.PinEvent> = c.take_pin_events()
     for ev in pevs {
         if ev.port == 0u8 {
@@ -131,23 +132,30 @@ pub fn Board.sync(mut b: Board, mut c: chip.Chip) {
             b.ph_out = ev.value
         }
     }
+    }
 
     // ALNK0 finished half buffers.
-    let aevs: Vec<chip.AudioHalf> = c.take_audio_events()
-    for ev in aevs {
-        b.audio.accept_half(c, ev.addr, ev.words, ev.cycle)
+    if c.audio_events.len() > 0u64 {
+        let aevs: Vec<chip.AudioHalf> = c.take_audio_events()
+        for ev in aevs {
+            b.audio.accept_half(c, ev.addr, ev.words, ev.cycle)
+        }
     }
 
     // SPI1 bytes into the ST7789 model (D/C came tagged from the chip).
-    let s1: Vec<chip.SpiByte> = c.take_spi1_bytes()
-    for sb in s1 {
-        b.screen.feed(sb.byte, sb.dc)
+    if c.spi1_bytes.len() > 0u64 {
+        let s1: Vec<chip.SpiByte> = c.take_spi1_bytes()
+        for sb in s1 {
+            b.screen.feed(sb.byte, sb.dc)
+        }
     }
 
     // SPI2 bytes shift the key matrix columns (MSB first).
-    let s2: Vec<u8> = c.take_spi2_bytes()
-    for byte in s2 {
-        b.keys.shift_byte(byte)
+    if c.spi2_bytes.len() > 0u64 {
+        let s2: Vec<u8> = c.take_spi2_bytes()
+        for byte in s2 {
+            b.keys.shift_byte(byte)
+        }
     }
 
     // Quadrature encoder transitions at chip time.

@@ -71,6 +71,8 @@ pub struct SessionMeta {
     pub options: SessionOptions
     pub breakpoints: Vec<Breakpoint>
     pub next_breakpoint_id: u64
+    pub last_stopped: str
+    pub last_screen_hash: str
 }
 
 pub struct SessionData {
@@ -290,10 +292,10 @@ pub fn load_session_data(root: str, name: str) -> SessionData needs { std.sys.Fs
             message: "session '$name' was written by emulator version '${meta.emulator}'; this is '${EMULATOR_VERSION}'. Refusing it: rebuild it from the log with 'fm1 replay <log>' or start a new session with 'fm1 open'",
         }
     }
-    if meta.state_version != STATE_VERSION.to_u64() {
+    if meta.state_version != MACHINE_STATE_VERSION.to_u64() {
         fail OpError.Fail {
             code: 2u8,
-            message: "session '$name' uses state format version ${meta.state_version}; this emulator supports 1. Rebuild it from the log with 'fm1 replay <log>' or start a new session with 'fm1 open'",
+            message: "session '$name' uses state format version ${meta.state_version}; this emulator supports ${MACHINE_STATE_VERSION}. Rebuild it from the log with 'fm1 replay <log>' or start a new session with 'fm1 open'",
         }
     }
     if meta.profile != PROFILE_COMPAT_240 {
@@ -304,7 +306,7 @@ pub fn load_session_data(root: str, name: str) -> SessionData needs { std.sys.Fs
     }
     let state_path: str = sjoin(dir, "state.bin")
     let state_raw: Vec<u8> = fs_read(state_path, "session state.bin")?
-    let st: MachineState = try { decode_state(state_raw.view_of())? } catch { e => {
+    let st: MachineState = try { decode_machine_state(state_raw.view_of())? } catch { e => {
         fail OpError.Fail {
             code: 2u8,
             message: "session '$name': invalid state.bin: ${e.message()}; rebuild with 'fm1 replay <log>' or start a new session",

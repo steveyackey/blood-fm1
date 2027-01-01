@@ -1,0 +1,780 @@
+namespace chip
+
+// Canonical plain-data serialization of the complete `Chip` state.
+//
+// All integers are little-endian, booleans are one byte (0 or 1), vectors are
+// a u32 length followed by their elements. No padding, fixed field order.
+// The machine snapshot embeds `Chip.append_state` inside its version 2 header;
+// a matching `Chip.decode_state` consumes exactly the bytes it wrote.
+//
+// `StateReader` is shared with the board package and the emulator so every
+// snapshot section uses the same bounds checks and error messages.
+
+pub const STATE_VEC_LIMIT: u64 = 64u64 * 1024u64 * 1024u64;
+
+pub enum StateError {
+    Truncated { section: str, at: u64, need: u64, len: u64 }
+    TooLarge { section: str, length: u64, limit: u64 }
+    BadByte { field: str, value: u8 }
+    BadLen { field: str, value: u64, expected: u64 }
+}
+
+pub fn StateError.message(e: StateError) -> str {
+    match e {
+        StateError.Truncated { section, at, need, len } => {
+            "truncated state in $section at byte $at: need $need bytes, state is $len bytes"
+        }
+        StateError.TooLarge { section, length, limit } => {
+            "state $section length $length is too large (limit $limit bytes)"
+        }
+        StateError.BadByte { field, value } => {
+            "invalid $field byte $value in state (expected 0 or 1)"
+        }
+        StateError.BadLen { field, value, expected } => {
+            "invalid $field length $value in state (expected $expected)"
+        }
+    }
+}
+
+impl std.Show for StateError {
+    fn show(e: StateError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+/// Sequential little-endian reader over a canonical state buffer.
+pub struct StateReader {
+    pub bytes: Vec<u8>,
+    pub at: u64,
+    pub section: str,
+}
+
+pub fn StateReader.new(bytes: [u8]) -> StateReader {
+    StateReader { bytes: bytes.to_vec(), at: 0u64, section: "" }
+}
+
+pub fn StateReader.remaining(r: StateReader) -> u64 {
+    if r.at >= r.bytes.len() { 0u64 } else { r.bytes.len() - r.at }
+}
+
+pub fn StateReader.u8(mut r: StateReader) -> u8 fails { StateError } {
+    if r.at >= r.bytes.len() {
+        fail StateError.Truncated {
+            section: r.section.clone(),
+            at: r.at,
+            need: 1u64,
+            len: r.bytes.len(),
+        }
+    }
+    let v: u8 = r.bytes[r.at]
+    r.at += 1u64
+    v
+}
+
+pub fn StateReader.bool(mut r: StateReader, field: str) -> bool fails { StateError } {
+    let b: u8 = r.u8()?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail StateError.BadByte { field: field.clone(), value: b }
+    }
+}
+
+@overflow(wrap)
+pub fn StateReader.u16(mut r: StateReader) -> u16 fails { StateError } {
+    let a: u8 = r.u8()?
+    let b: u8 = r.u8()?
+    a.to_u16() | (b.to_u16() << 8u16)
+}
+
+@overflow(wrap)
+pub fn StateReader.u32(mut r: StateReader) -> u32 fails { StateError } {
+    let a: u8 = r.u8()?
+    let b: u8 = r.u8()?
+    let c: u8 = r.u8()?
+    let d: u8 = r.u8()?
+    a.to_u32()
+        | (b.to_u32() << 8u32)
+        | (c.to_u32() << 16u32)
+        | (d.to_u32() << 24u32)
+}
+
+@overflow(wrap)
+pub fn StateReader.u64(mut r: StateReader) -> u64 fails { StateError } {
+    let lo: u32 = r.u32()?
+    let hi: u32 = r.u32()?
+    lo.to_u64() | (hi.to_u64() << 32u64)
+}
+
+pub fn StateReader.i32(mut r: StateReader) -> i32 fails { StateError } {
+    let v: u32 = r.u32()?
+    v.to_i32()
+}
+
+/// Read `count` bytes, enforcing a section limit and the remaining buffer.
+pub fn StateReader.bytes_vec(mut r: StateReader, count: u64, limit: u64) -> Vec<u8> fails { StateError } {
+    if count > limit {
+        fail StateError.TooLarge { section: r.section.clone(), length: count, limit: limit }
+    }
+    if count > r.remaining() {
+        fail StateError.Truncated {
+            section: r.section.clone(),
+            at: r.at,
+            need: count,
+            len: r.bytes.len(),
+        }
+    }
+    let start: u64 = r.at
+    r.at += count
+    r.bytes[start..start + count].to_vec()
+}
+
+pub fn StateReader.len_u32(mut r: StateReader, limit: u64) -> u64 fails { StateError } {
+    let n: u32 = r.u32()?
+    if n.to_u64() > limit {
+        fail StateError.TooLarge { section: r.section.clone(), length: n.to_u64(), limit: limit }
+    }
+    n.to_u64()
+}
+
+pub fn StateReader.vec_u8(mut r: StateReader, limit: u64) -> Vec<u8> fails { StateError } {
+    let n: u64 = r.len_u32(limit)?
+    r.bytes_vec(n, limit)?
+}
+
+pub fn StateReader.vec_u32(mut r: StateReader, limit: u64) -> Vec<u32> fails { StateError } {
+    let n: u64 = r.len_u32(limit)?
+    if n > r.remaining() / 4u64 {
+        fail StateError.Truncated {
+            section: r.section.clone(),
+            at: r.at,
+            need: n * 4u64,
+            len: r.bytes.len(),
+        }
+    }
+    let out = Vec.with_capacity<u32>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(r.u32()?)
+        i += 1u64
+    }
+    out
+}
+
+pub fn StateReader.vec_bool(mut r: StateReader, limit: u64) -> Vec<bool> fails { StateError } {
+    let n: u64 = r.len_u32(limit)?
+    if n > r.remaining() {
+        fail StateError.Truncated {
+            section: r.section.clone(),
+            at: r.at,
+            need: n,
+            len: r.bytes.len(),
+        }
+    }
+    let out = Vec.with_capacity<bool>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(r.bool("bool vector element")?)
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Writer helpers.
+
+fn wb(mut out: std.bytes.Bytes, b: bool) {
+    out.push_byte(if b { 1u8 } else { 0u8 })
+}
+
+fn wvec_u8(mut out: std.bytes.Bytes, v: [u8]) {
+    out.push_u32_le(v.len().to_u32())
+    out.push_bytes(v)
+}
+
+fn wvec_u32(mut out: std.bytes.Bytes, v: [u32]) {
+    out.push_u32_le(v.len().to_u32())
+    for i in 0..v.len() {
+        out.push_u32_le(v[i])
+    }
+}
+
+fn wvec_bool(mut out: std.bytes.Bytes, v: [bool]) {
+    out.push_u32_le(v.len().to_u32())
+    for i in 0..v.len() {
+        wb(mut out, v[i])
+    }
+}
+
+fn wp33(mut out: std.bytes.Bytes, p: P33) {
+    out.push_u32_le(p.con)
+    out.push_u32_le(p.dat)
+    out.push_byte(p.step)
+    out.push_byte(p.cmd)
+    out.push_u16_le(p.addr)
+    wvec_u8(mut out, p.regs.view_of())
+    out.push_u64_le(p.changed)
+    out.push_byte(p.event)
+    wb(mut out, p.fed)
+}
+
+@overflow(wrap)
+pub fn Chip.append_state(c: Chip, mut out: std.bytes.Bytes) {
+    out.push_u32_le(c.ram_base)
+    wvec_u8(mut out, c.ram.view_of())
+    out.push_u32_le(c.xip_base)
+    wvec_u8(mut out, c.xip.view_of())
+    out.push_u64_le(c.hz)
+    out.push_u64_le(c.cycles)
+    out.push_u32_le(c.pc)
+
+    out.push_u32_le(c.unknown.len().to_u32())
+    for i in 0..c.unknown.len() {
+        let u: UnknownAccess = c.unknown[i]
+        wb(mut out, u.write)
+        out.push_u32_le(u.addr)
+        out.push_byte(u.width)
+        out.push_u32_le(u.value)
+        out.push_u32_le(u.pc)
+    }
+    out.push_u64_le(c.unknown_count)
+    out.push_u64_le(c.idle_count)
+    out.push_u64_le(c.code_writes)
+    out.push_u32_le(c.raised.len().to_u32())
+    for i in 0..c.raised.len() {
+        let e: cpu.RaisedException = c.raised[i]
+        out.push_u32_le(e.cause)
+        out.push_u32_le(e.culprit_pc)
+        out.push_u32_le(e.reported_pc)
+    }
+
+    wvec_u32(mut out, c.sfr.view_of())
+
+    out.push_u32_le(c.t4_con)
+    out.push_u32_le(c.t4_prd)
+    out.push_u64_le(c.t4_base)
+    out.push_u32_le(c.t5_con)
+    out.push_u32_le(c.t5_prd)
+    out.push_u64_le(c.t5_next)
+    wb(mut out, c.t5_pending)
+    out.push_u64_le(c.t5_ticks)
+
+    wvec_u32(mut out, c.icfg0.view_of())
+    wvec_u32(mut out, c.icfg1.view_of())
+    out.push_u32_le(c.ilat)
+    wvec_u32(mut out, c.extra_pending.view_of())
+    out.push_u32_le(c.tick_ctl)
+    out.push_u32_le(c.tick_prd)
+    out.push_u64_le(c.tick_start)
+    out.push_u64_le(c.tick_next)
+    wb(mut out, c.tick_pending)
+    wb(mut out, c.exc_pending)
+
+    wvec_u32(mut out, c.core_regs.view_of())
+    wvec_u32(mut out, c.irq_regs.view_of())
+    wb(mut out, c.paused0)
+    wb(mut out, c.paused1)
+    wb(mut out, c.cpu1_release)
+    wb(mut out, c.cpu1_released_once)
+    out.push_u32_le(c.dbg_cause)
+    out.push_u32_le(c.emu_con_reg)
+    out.push_u32_le(c.emu_cause)
+    out.push_u32_le(c.emu_msg)
+
+    wvec_u32(mut out, c.gpio_regs.view_of())
+    for i in 0..8u64 {
+        out.push_u32_le(c.gpio_low[i])
+    }
+    out.push_u32_le(c.pin_events.len().to_u32())
+    for i in 0..c.pin_events.len() {
+        let e: PinEvent = c.pin_events[i]
+        out.push_byte(e.port)
+        out.push_u32_le(e.value)
+        out.push_u64_le(e.cycle)
+    }
+    wvec_u32(mut out, c.pinmux.view_of())
+    out.push_u32_le(c.pinmux_events.len().to_u32())
+    for i in 0..c.pinmux_events.len() {
+        let e: PinEvent = c.pinmux_events[i]
+        out.push_byte(e.port)
+        out.push_u32_le(e.value)
+        out.push_u64_le(e.cycle)
+    }
+
+    wvec_u32(mut out, c.sfc_regs.view_of())
+    wvec_u32(mut out, c.sfcenc_regs.view_of())
+    out.push_u16_le(c.sfc_key)
+    wb(mut out, c.sfc_key_valid)
+    wvec_bool(mut out, c.sfc_from_flash.view_of())
+    wb(mut out, c.xip_flash)
+
+    wvec_u8(mut out, c.flash.view_of())
+    out.push_u32_le(c.flash_jedec)
+    out.push_u32_le(c.flash_con)
+    out.push_u32_le(c.flash_buf)
+    wb(mut out, c.flash_cs_low)
+    out.push_byte(c.flash_cmd)
+    out.push_u32_le(c.flash_nbytes)
+    out.push_u32_le(c.flash_addr)
+    wb(mut out, c.flash_wel)
+    wvec_u8(mut out, c.flash_pending.view_of())
+    wb(mut out, c.flash_changed)
+    out.push_u32_le(c.flash_changed_lo)
+    out.push_u32_le(c.flash_changed_hi)
+    out.push_u32_le(c.flash_revision)
+    out.push_u32_le(c.flash_ops)
+    out.push_u32_le(c.flash_cut_at)
+    wb(mut out, c.flash_cut)
+
+    out.push_u32_le(c.bt_window)
+    wp33(mut out, c.p33)
+    out.push_u64_le(c.wdt_at)
+    wb(mut out, c.reset_pending)
+    out.push_byte(c.reset_cause)
+    out.push_u32_le(c.resets)
+
+    wb(mut out, c.spi1_pending)
+    out.push_u64_le(c.spi1_done_at)
+    out.push_u64_le(c.spi1_irq_at)
+    out.push_u64_le(c.spi1_wire)
+    wb(mut out, c.spi1_timed)
+    out.push_u32_le(c.spi1_bytes.len().to_u32())
+    for i in 0..c.spi1_bytes.len() {
+        let sb: SpiByte = c.spi1_bytes[i]
+        out.push_byte(sb.byte)
+        wb(mut out, sb.dc)
+        out.push_u64_le(sb.cycle)
+    }
+    wb(mut out, c.spi2_pending)
+    out.push_u64_le(c.spi2_next)
+    wvec_u8(mut out, c.spi2_bytes.view_of())
+
+    out.push_u32_le(c.alnk_con0)
+    out.push_u32_le(c.alnk_con1)
+    out.push_u32_le(c.alnk_con3)
+    out.push_u32_le(c.alnk_pend)
+    out.push_u32_le(c.alnk_adr)
+    out.push_u32_le(c.alnk_len)
+    out.push_u32_le(c.alnk_half)
+    out.push_u64_le(c.alnk_next)
+    out.push_u64_le(c.audio_halves)
+    out.push_u32_le(c.audio_events.len().to_u32())
+    for i in 0..c.audio_events.len() {
+        let h: AudioHalf = c.audio_events[i]
+        out.push_u32_le(h.addr)
+        out.push_u32_le(h.words)
+        out.push_u64_le(h.cycle)
+    }
+
+    out.push_u32_le(c.adc_con)
+    for i in 0..16u64 {
+        out.push_u16_le(c.adc_in[i])
+    }
+    out.push_u16_le(c.adc_sample)
+    wb(mut out, c.adc_done)
+    wb(mut out, c.adc_irq)
+    wb(mut out, c.adc_pending)
+    out.push_u64_le(c.adc_done_at)
+    out.push_u64_le(c.adc_delay)
+
+    out.push_u32_le(c.uart_con0)
+    out.push_u32_le(c.uart_rxsadr)
+    out.push_u32_le(c.uart_rxeadr)
+    out.push_u32_le(c.uart_rxcnt)
+    out.push_u32_le(c.uart_otcnt)
+    out.push_u32_le(c.uart_hrxcnt)
+    out.push_u32_le(c.uart_since)
+    out.push_u32_le(c.uart_wr)
+    wb(mut out, c.uart_rpnd)
+    wb(mut out, c.uart_otpnd)
+    wb(mut out, c.uart_tpnd)
+    wb(mut out, c.uart_irq)
+    wvec_u8(mut out, c.uart_q.view_of())
+    out.push_u64_le(c.uart_q_head)
+    out.push_u64_le(c.uart_next)
+    out.push_u64_le(c.uart_ot_next)
+    out.push_u64_le(c.uart_dropped)
+
+    out.push_u16_le(c.crc)
+    out.push_u64_le(c.rand)
+}
+
+// ---------------------------------------------------------------------------
+// Decoder.
+
+fn rvec_u8(mut r: StateReader, limit: u64) -> Vec<u8> fails { StateError } {
+    r.vec_u8(limit)?
+}
+
+fn rp33(mut r: StateReader) -> P33 fails { StateError } {
+    let con: u32 = r.u32()?
+    let dat: u32 = r.u32()?
+    let step: u8 = r.u8()?
+    let cmd: u8 = r.u8()?
+    let addr: u16 = r.u16()?
+    let regs: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    if regs.len() != 0x800u64 {
+        fail StateError.BadLen { field: "p33.regs", value: regs.len(), expected: 0x800u64 }
+    }
+    let changed: u64 = r.u64()?
+    let event: u8 = r.u8()?
+    let fed: bool = r.bool("p33.fed")?
+    P33 { con: con, dat: dat, step: step, cmd: cmd, addr: addr, regs: regs, changed: changed, event: event, fed: fed }
+}
+
+fn rpin_events(mut r: StateReader) -> Vec<PinEvent> fails { StateError } {
+    let n: u64 = r.len_u32(1024u64 * 1024u64)?
+    if n > r.remaining() / 13u64 {
+        fail StateError.Truncated {
+            section: "chip.pin_events",
+            at: r.at,
+            need: n * 13u64,
+            len: r.bytes.len(),
+        }
+    }
+    let out = Vec.with_capacity<PinEvent>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let port: u8 = r.u8()?
+        let value: u32 = r.u32()?
+        let cycle: u64 = r.u64()?
+        out.push(PinEvent { port: port, value: value, cycle: cycle })
+        i += 1u64
+    }
+    out
+}
+
+fn rlen_exact(got: u64, expected: u64, field: str) fails { StateError } {
+    if got != expected {
+        fail StateError.BadLen { field: field.clone(), value: got, expected: expected }
+    }
+}
+
+@overflow(wrap)
+pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
+    r.section = "chip"
+    let ram_base: u32 = r.u32()?
+    let ram: Vec<u8> = rvec_u8(mut r, STATE_VEC_LIMIT)?
+    let xip_base: u32 = r.u32()?
+    let xip: Vec<u8> = rvec_u8(mut r, STATE_VEC_LIMIT)?
+    let hz: u64 = r.u64()?
+    let cycles: u64 = r.u64()?
+    let pc: u32 = r.u32()?
+
+    let un: u64 = r.len_u32(1024u64 * 1024u64)?
+    let unknown = Vec.with_capacity<UnknownAccess>(un)
+    let ui: u64 = 0u64
+    while ui < un {
+        let write: bool = r.bool("unknown.write")?
+        let addr: u32 = r.u32()?
+        let width: u8 = r.u8()?
+        let value: u32 = r.u32()?
+        let upc: u32 = r.u32()?
+        unknown.push(UnknownAccess { write: write, addr: addr, width: width, value: value, pc: upc })
+        ui += 1u64
+    }
+    let unknown_count: u64 = r.u64()?
+    let idle_count: u64 = r.u64()?
+    let code_writes: u64 = r.u64()?
+    let rn: u64 = r.len_u32(1024u64 * 1024u64)?
+    if rn > r.remaining() / 12u64 {
+        fail StateError.Truncated { section: "chip.raised", at: r.at, need: rn * 12u64, len: r.bytes.len() }
+    }
+    let raised = Vec.with_capacity<cpu.RaisedException>(rn)
+    let ri: u64 = 0u64
+    while ri < rn {
+        let cause: u32 = r.u32()?
+        let culprit_pc: u32 = r.u32()?
+        let reported_pc: u32 = r.u32()?
+        raised.push(cpu.RaisedException { cause: cause, culprit_pc: culprit_pc, reported_pc: reported_pc })
+        ri += 1u64
+    }
+
+    let sfr: Vec<u32> = r.vec_u32(1024u64 * 1024u64)?
+    rlen_exact(sfr.len(), 4096u64, "chip.sfr")?
+
+    let t4_con: u32 = r.u32()?
+    let t4_prd: u32 = r.u32()?
+    let t4_base: u64 = r.u64()?
+    let t5_con: u32 = r.u32()?
+    let t5_prd: u32 = r.u32()?
+    let t5_next: u64 = r.u64()?
+    let t5_pending: bool = r.bool("chip.t5_pending")?
+    let t5_ticks: u64 = r.u64()?
+
+    let icfg0: Vec<u32> = r.vec_u32(1024u64)?
+    let icfg1: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(icfg0.len(), 32u64, "chip.icfg0")?
+    rlen_exact(icfg1.len(), 32u64, "chip.icfg1")?
+    let ilat: u32 = r.u32()?
+    let extra_pending: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(extra_pending.len(), 4u64, "chip.extra_pending")?
+    let tick_ctl: u32 = r.u32()?
+    let tick_prd: u32 = r.u32()?
+    let tick_start: u64 = r.u64()?
+    let tick_next: u64 = r.u64()?
+    let tick_pending: bool = r.bool("chip.tick_pending")?
+    let exc_pending: bool = r.bool("chip.exc_pending")?
+
+    let core_regs: Vec<u32> = r.vec_u32(1024u64 * 1024u64)?
+    let irq_regs: Vec<u32> = r.vec_u32(1024u64 * 1024u64)?
+    rlen_exact(core_regs.len(), 256u64, "chip.core_regs")?
+    rlen_exact(irq_regs.len(), 256u64, "chip.irq_regs")?
+    let paused0: bool = r.bool("chip.paused0")?
+    let paused1: bool = r.bool("chip.paused1")?
+    let cpu1_release: bool = r.bool("chip.cpu1_release")?
+    let cpu1_released_once: bool = r.bool("chip.cpu1_released_once")?
+    let dbg_cause: u32 = r.u32()?
+    let emu_con_reg: u32 = r.u32()?
+    let emu_cause: u32 = r.u32()?
+    let emu_msg: u32 = r.u32()?
+
+    let gpio_regs: Vec<u32> = r.vec_u32(1024u64 * 1024u64)?
+    rlen_exact(gpio_regs.len(), 128u64, "chip.gpio_regs")?
+    let gpio_low: [u32; 8] = [0u32; 8]
+    for i in 0..8u64 {
+        gpio_low[i] = r.u32()?
+    }
+    let pin_events: Vec<PinEvent> = rpin_events(mut r)?
+    let pinmux: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(pinmux.len(), 16u64, "chip.pinmux")?
+    let pinmux_events: Vec<PinEvent> = rpin_events(mut r)?
+
+    let sfc_regs: Vec<u32> = r.vec_u32(1024u64)?
+    let sfcenc_regs: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(sfc_regs.len(), 16u64, "chip.sfc_regs")?
+    rlen_exact(sfcenc_regs.len(), 4u64, "chip.sfcenc_regs")?
+    let sfc_key: u16 = r.u16()?
+    let sfc_key_valid: bool = r.bool("chip.sfc_key_valid")?
+    let sfc_from_flash: Vec<bool> = r.vec_bool(1024u64 * 1024u64)?
+    let xip_flash: bool = r.bool("chip.xip_flash")?
+
+    let flash: Vec<u8> = rvec_u8(mut r, STATE_VEC_LIMIT)?
+    let flash_jedec: u32 = r.u32()?
+    let flash_con: u32 = r.u32()?
+    let flash_buf: u32 = r.u32()?
+    let flash_cs_low: bool = r.bool("chip.flash_cs_low")?
+    let flash_cmd: u8 = r.u8()?
+    let flash_nbytes: u32 = r.u32()?
+    let flash_addr: u32 = r.u32()?
+    let flash_wel: bool = r.bool("chip.flash_wel")?
+    let flash_pending: Vec<u8> = rvec_u8(mut r, 4096u64)?
+    let flash_changed: bool = r.bool("chip.flash_changed")?
+    let flash_changed_lo: u32 = r.u32()?
+    let flash_changed_hi: u32 = r.u32()?
+    let flash_revision: u32 = r.u32()?
+    let flash_ops: u32 = r.u32()?
+    let flash_cut_at: u32 = r.u32()?
+    let flash_cut: bool = r.bool("chip.flash_cut")?
+
+    let bt_window: u32 = r.u32()?
+    let p33: P33 = rp33(mut r)?
+    let wdt_at: u64 = r.u64()?
+    let reset_pending: bool = r.bool("chip.reset_pending")?
+    let reset_cause: u8 = r.u8()?
+    let resets: u32 = r.u32()?
+
+    let spi1_pending: bool = r.bool("chip.spi1_pending")?
+    let spi1_done_at: u64 = r.u64()?
+    let spi1_irq_at: u64 = r.u64()?
+    let spi1_wire: u64 = r.u64()?
+    let spi1_timed: bool = r.bool("chip.spi1_timed")?
+    let sn: u64 = r.len_u32(1024u64 * 1024u64)?
+    if sn > r.remaining() / 10u64 {
+        fail StateError.Truncated { section: "chip.spi1_bytes", at: r.at, need: sn * 10u64, len: r.bytes.len() }
+    }
+    let spi1_bytes = Vec.with_capacity<SpiByte>(sn)
+    let si: u64 = 0u64
+    while si < sn {
+        let byte: u8 = r.u8()?
+        let dc: bool = r.bool("chip.spi1_bytes.dc")?
+        let cycle: u64 = r.u64()?
+        spi1_bytes.push(SpiByte { byte: byte, dc: dc, cycle: cycle })
+        si += 1u64
+    }
+    let spi2_pending: bool = r.bool("chip.spi2_pending")?
+    let spi2_next: u64 = r.u64()?
+    let spi2_bytes: Vec<u8> = rvec_u8(mut r, 1024u64 * 1024u64)?
+
+    let alnk_con0: u32 = r.u32()?
+    let alnk_con1: u32 = r.u32()?
+    let alnk_con3: u32 = r.u32()?
+    let alnk_pend: u32 = r.u32()?
+    let alnk_adr: u32 = r.u32()?
+    let alnk_len: u32 = r.u32()?
+    let alnk_half: u32 = r.u32()?
+    let alnk_next: u64 = r.u64()?
+    let audio_halves: u64 = r.u64()?
+    let an: u64 = r.len_u32(1024u64 * 1024u64)?
+    if an > r.remaining() / 16u64 {
+        fail StateError.Truncated { section: "chip.audio_events", at: r.at, need: an * 16u64, len: r.bytes.len() }
+    }
+    let audio_events = Vec.with_capacity<AudioHalf>(an)
+    let ai: u64 = 0u64
+    while ai < an {
+        let addr: u32 = r.u32()?
+        let words: u32 = r.u32()?
+        let cycle: u64 = r.u64()?
+        audio_events.push(AudioHalf { addr: addr, words: words, cycle: cycle })
+        ai += 1u64
+    }
+
+    let adc_con: u32 = r.u32()?
+    let adc_in: [u16; 16] = [0u16; 16]
+    for i in 0..16u64 {
+        adc_in[i] = r.u16()?
+    }
+    let adc_sample: u16 = r.u16()?
+    let adc_done: bool = r.bool("chip.adc_done")?
+    let adc_irq: bool = r.bool("chip.adc_irq")?
+    let adc_pending: bool = r.bool("chip.adc_pending")?
+    let adc_done_at: u64 = r.u64()?
+    let adc_delay: u64 = r.u64()?
+
+    let uart_con0: u32 = r.u32()?
+    let uart_rxsadr: u32 = r.u32()?
+    let uart_rxeadr: u32 = r.u32()?
+    let uart_rxcnt: u32 = r.u32()?
+    let uart_otcnt: u32 = r.u32()?
+    let uart_hrxcnt: u32 = r.u32()?
+    let uart_since: u32 = r.u32()?
+    let uart_wr: u32 = r.u32()?
+    let uart_rpnd: bool = r.bool("chip.uart_rpnd")?
+    let uart_otpnd: bool = r.bool("chip.uart_otpnd")?
+    let uart_tpnd: bool = r.bool("chip.uart_tpnd")?
+    let uart_irq: bool = r.bool("chip.uart_irq")?
+    let uart_q: Vec<u8> = rvec_u8(mut r, STATE_VEC_LIMIT)?
+    let uart_q_head: u64 = r.u64()?
+    let uart_next: u64 = r.u64()?
+    let uart_ot_next: u64 = r.u64()?
+    let uart_dropped: u64 = r.u64()?
+
+    let crc: u16 = r.u16()?
+    let rand: u64 = r.u64()?
+
+    Chip {
+        ram_base: ram_base,
+        ram: ram,
+        xip_base: xip_base,
+        xip: xip,
+        hz: hz,
+        cycles: cycles,
+        pc: pc,
+        unknown: unknown,
+        unknown_count: unknown_count,
+        idle_count: idle_count,
+        code_writes: code_writes,
+        raised: raised,
+        sfr: sfr,
+        t4_con: t4_con,
+        t4_prd: t4_prd,
+        t4_base: t4_base,
+        t5_con: t5_con,
+        t5_prd: t5_prd,
+        t5_next: t5_next,
+        t5_pending: t5_pending,
+        t5_ticks: t5_ticks,
+        icfg0: icfg0,
+        icfg1: icfg1,
+        ilat: ilat,
+        extra_pending: extra_pending,
+        tick_ctl: tick_ctl,
+        tick_prd: tick_prd,
+        tick_start: tick_start,
+        tick_next: tick_next,
+        tick_pending: tick_pending,
+        exc_pending: exc_pending,
+        core_regs: core_regs,
+        irq_regs: irq_regs,
+        paused0: paused0,
+        paused1: paused1,
+        cpu1_release: cpu1_release,
+        cpu1_released_once: cpu1_released_once,
+        dbg_cause: dbg_cause,
+        emu_con_reg: emu_con_reg,
+        emu_cause: emu_cause,
+        emu_msg: emu_msg,
+        gpio_regs: gpio_regs,
+        gpio_low: gpio_low,
+        pin_events: pin_events,
+        pinmux: pinmux,
+        pinmux_events: pinmux_events,
+        sfc_regs: sfc_regs,
+        sfcenc_regs: sfcenc_regs,
+        sfc_key: sfc_key,
+        sfc_key_valid: sfc_key_valid,
+        sfc_from_flash: sfc_from_flash,
+        xip_flash: xip_flash,
+        flash: flash,
+        flash_jedec: flash_jedec,
+        flash_con: flash_con,
+        flash_buf: flash_buf,
+        flash_cs_low: flash_cs_low,
+        flash_cmd: flash_cmd,
+        flash_nbytes: flash_nbytes,
+        flash_addr: flash_addr,
+        flash_wel: flash_wel,
+        flash_pending: flash_pending,
+        flash_changed: flash_changed,
+        flash_changed_lo: flash_changed_lo,
+        flash_changed_hi: flash_changed_hi,
+        flash_revision: flash_revision,
+        flash_ops: flash_ops,
+        flash_cut_at: flash_cut_at,
+        flash_cut: flash_cut,
+        bt_window: bt_window,
+        p33: p33,
+        wdt_at: wdt_at,
+        reset_pending: reset_pending,
+        reset_cause: reset_cause,
+        resets: resets,
+        spi1_pending: spi1_pending,
+        spi1_done_at: spi1_done_at,
+        spi1_irq_at: spi1_irq_at,
+        spi1_wire: spi1_wire,
+        spi1_timed: spi1_timed,
+        spi1_bytes: spi1_bytes,
+        spi2_pending: spi2_pending,
+        spi2_next: spi2_next,
+        spi2_bytes: spi2_bytes,
+        alnk_con0: alnk_con0,
+        alnk_con1: alnk_con1,
+        alnk_con3: alnk_con3,
+        alnk_pend: alnk_pend,
+        alnk_adr: alnk_adr,
+        alnk_len: alnk_len,
+        alnk_half: alnk_half,
+        alnk_next: alnk_next,
+        audio_halves: audio_halves,
+        audio_events: audio_events,
+        adc_con: adc_con,
+        adc_in: adc_in,
+        adc_sample: adc_sample,
+        adc_done: adc_done,
+        adc_irq: adc_irq,
+        adc_pending: adc_pending,
+        adc_done_at: adc_done_at,
+        adc_delay: adc_delay,
+        uart_con0: uart_con0,
+        uart_rxsadr: uart_rxsadr,
+        uart_rxeadr: uart_rxeadr,
+        uart_rxcnt: uart_rxcnt,
+        uart_otcnt: uart_otcnt,
+        uart_hrxcnt: uart_hrxcnt,
+        uart_since: uart_since,
+        uart_wr: uart_wr,
+        uart_rpnd: uart_rpnd,
+        uart_otpnd: uart_otpnd,
+        uart_tpnd: uart_tpnd,
+        uart_irq: uart_irq,
+        uart_q: uart_q,
+        uart_q_head: uart_q_head,
+        uart_next: uart_next,
+        uart_ot_next: uart_ot_next,
+        uart_dropped: uart_dropped,
+        crc: crc,
+        rand: rand,
+    }
+}

@@ -85,6 +85,21 @@ pub fn main() -> u8 {
         if first == "close" {
             return close_run(args.slice(1u64, args.len()))
         }
+        if first == "screen" {
+            return screen_run(args.slice(1u64, args.len()))
+        }
+        if first == "input" {
+            return input_run(args.slice(1u64, args.len()))
+        }
+        if first == "audio" {
+            return audio_run(args.slice(1u64, args.len()))
+        }
+        if first == "explain" {
+            return explain_run(args.slice(1u64, args.len()))
+        }
+        if first == "mcp" {
+            return mcp_run(args.slice(1u64, args.len()))
+        }
         if first == "fw" {
             let rest = args.slice(1u64, args.len())
             return fw_run(rest)

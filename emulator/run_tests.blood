@@ -534,3 +534,105 @@ test "run result JSON and human output" {
     assert human.contains("unknown_accesses: 0")
     assert human.contains("next:")
 }
+
+
+// ---------------------------------------------------------------------------
+// Step-3 Machine integration: timer IRQ, screen/PNG, snapshot round-trip, determinism.
+
+fn rt_irq_machine() -> Machine {
+    let xip: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
+    let c: chip.Chip = chip.Chip.with_memory(chip.DEFAULT_RAM_SIZE, xip)
+    let m: Machine = Machine.new(
+        cpu.Cpu.boot_recorded(0u8, 0x02000000u32),
+        move c,
+        board.Board.new(),
+    )
+    // Vector 63 -> RAM handler at 0x01C08000 (a nop).
+    let vec_addr: u32 = MACHINE_VEC_BASE + 63u32 * 4u32
+    m.bus.chip.put32(vec_addr, 0x01C08000u32)
+    m.bus.chip.put_bytes(0x01C08000u32, b"\x00\x00")
+    m.cpu.set_icfg(0x02050700u32)
+    m.bus.chip.set_irq_config(0u8, 63u8, 4u8, true)
+    m.bus.chip.write32(0x10908u32, 1u32)
+    m.bus.chip.write32(0x10900u32, 0x4001u32)
+    m
+}
+
+test "machine timer irq screen snapshot and determinism" {
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let m: Machine = rt_irq_machine()
+    let i: u64 = 0u64
+    while i < 80u64 {
+        let _sr: cpu.StepResult = m.step(mut cache)
+        i += 1u64
+    }
+    assert m.irq_count >= 1u64
+    assert m.last_irq == 63i32
+    assert m.cpu.irq_levels.len() == 1u64
+    assert m.cpu.irq_levels[0] == 4u8
+    assert m.bus.chip.t5_ticks >= 1u64
+    assert m.cycle() == 80u64
+
+    // Screen: display on + one RGB565 pixel through the panel command parser.
+    m.bus.board.screen.feed(0x29u8, false)
+    m.bus.board.screen.feed(0x2Cu8, false)
+    m.bus.board.screen.feed(0xF8u8, true)
+    m.bus.board.screen.feed(0x00u8, true)
+    assert m.bus.board.screen.peek_pixel(0u64, 0u64) == 0xF800u16
+    assert m.display_lit()
+    let png: Vec<u8> = encode_screen_png(m)
+    assert png.len() > 1000u64
+    assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+
+    // Pending scheduled input is part of state/history.
+    let _seq: u64 = m.schedule_event(1000u64, INPUT_KEY_DOWN, 21u32, 0i32)
+    let pc0: u32 = m.cpu.pc
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: 0u8,
+        halt_code: HALT_RUNNING,
+        halt_pc: pc0,
+    }
+    let bytes1: Vec<u8> = encode_machine_state(st)
+    let dec: MachineState = decode_machine_state(bytes1.view_of())?
+    let bytes2: Vec<u8> = encode_machine_state(dec)
+    assert bytes1.len() == bytes2.len()
+    let bi: u64 = 0u64
+    while bi < bytes1.len() {
+        assert bytes1[bi] == bytes2[bi]
+        bi += 1u64
+    }
+    assert machine_bytes_hash(bytes1.view_of()) == machine_bytes_hash(bytes2.view_of())
+    assert dec.machine.irq_count == st.machine.irq_count
+    assert dec.machine.bus.board.screen.peek_pixel(0u64, 0u64) == 0xF800u16
+    assert dec.machine.events.len() == 1u64
+    assert !dec.machine.events[0].applied
+
+    // Deterministic run: two identical machines give identical hashes.
+    let cache_a: cpu.DecodeCache = cpu.DecodeCache.new()
+    let cache_b: cpu.DecodeCache = cpu.DecodeCache.new()
+    let ma: Machine = rt_irq_machine()
+    let mb: Machine = rt_irq_machine()
+    let k: u64 = 0u64
+    while k < 60u64 {
+        let _sa: cpu.StepResult = ma.step(mut cache_a)
+        let _sb: cpu.StepResult = mb.step(mut cache_b)
+        k += 1u64
+    }
+    let pca: u32 = ma.cpu.pc
+    let st_a: MachineState = MachineState { machine: ma, profile: 0u8, halt_code: 0u8, halt_pc: pca }
+    let st_b: MachineState = MachineState { machine: mb, profile: 0u8, halt_code: 0u8, halt_pc: pca }
+    assert machine_state_hash(st_a) == machine_state_hash(st_b)
+
+    // Same 60 steps in two chunks of 30 give the same hash.
+    let mc: Machine = rt_irq_machine()
+    let cache_c: cpu.DecodeCache = cpu.DecodeCache.new()
+    let n: u64 = 0u64
+    while n < 60u64 {
+        let _sc: cpu.StepResult = mc.step(mut cache_c)
+        n += 1u64
+    }
+    let pcc: u32 = mc.cpu.pc
+    let st_c: MachineState = MachineState { machine: mc, profile: 0u8, halt_code: 0u8, halt_pc: pcc }
+    assert machine_state_hash(st_c) == machine_state_hash(st_b)
+}

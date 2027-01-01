@@ -111,92 +111,111 @@ fn bp_opts(session: str) -> BreakpointOptions {
 }
 
 // ---------------------------------------------------------------------------
-// Canonical state v1 decode/round-trip.
+// Canonical machine state v2 decode/round-trip (chip + board included).
 
 test "machine state decode round trips bytes and hash" {
     let entry: u32 = 0x02000120u32
-    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
-    core.set_r(3u64, 0x12345678u32)
-    core.insn_count = 42u64
-    core.flags = 0x0Au8
-    core.irq_levels.push(2u8)
-    core.exceptions.push(cpu.PendingException {
+    let m: Machine = Machine.from_raw(b"\x19\x1c\xf0\x5e", entry)?
+    m.cpu.set_r(3u64, 0x12345678u32)
+    m.cpu.insn_count = 42u64
+    m.cpu.flags = 0x0Au8
+    m.cpu.irq_levels.push(2u8)
+    m.cpu.exceptions.push(cpu.PendingException {
         due_insn: 45u32,
         kind: cpu.EXC_MISALIGNED_32,
         addr: 0x01c00001u32,
         value: 0u32,
         pc: entry,
     })
-    let bus: cpu.RamBus = cpu.RamBus.with_ram_size(0x1000u64)
-    bus.ram[7] = 0xABu8
-    bus.xip.push(0x19u8)
-    bus.xip.push(0x1cu8)
-    let flash: Vec<u8> = Vec.filled<u8>(8u64, 0x5Au8)
-    let bytes: Vec<u8> = state_bytes(core, bus, flash.view_of(), 0u8, 3u8, entry)
-    let st: MachineState = decode_state(bytes.view_of())?
-    assert st.profile == 0u8
-    assert st.halt_code == 3u8
-    assert st.halt_pc == entry
-    assert st.core.pc == entry
-    assert st.core.get_r(3u64) == 0x12345678u32
-    assert st.core.insn_count == 42u64
-    assert st.core.flags == 0x0Au8
-    assert st.core.irq_levels.len() == 1u64
-    assert st.core.exceptions.len() == 1u64
-    assert st.bus.ram.len() == 0x1000u64
-    assert st.bus.ram[7] == 0xABu8
-    assert st.bus.xip.len() == 2u64
-    assert st.bus.xip[1] == 0x1cu8
-    assert st.flash.len() == 8u64 && st.flash[3] == 0x5Au8
-    let again: Vec<u8> = encode_state(st)
+    m.bus.chip.cycles = 42u64
+    m.bus.chip.ram[7] = 0xABu8
+    m.bus.chip.put32(0x01c01000u32, 0xCAFEBABEu32)
+    m.bus.board.set_pot(777u16)
+    m.bus.board.set_key(8u8, true)
+    m.bus.board.screen.fb[0] = 0xF800u16
+    m.bus.board.audio.peak = 1234u32
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: 0u8,
+        halt_code: 3u8,
+        halt_pc: entry,
+    }
+    let bytes: Vec<u8> = encode_machine_state(st)
+    assert bytes[8] == 2u8
+    let dec: MachineState = decode_machine_state(bytes.view_of())?
+    assert dec.profile == 0u8
+    assert dec.halt_code == 3u8
+    assert dec.halt_pc == entry
+    assert dec.machine.cpu.pc == entry
+    assert dec.machine.cpu.get_r(3u64) == 0x12345678u32
+    assert dec.machine.cpu.insn_count == 42u64
+    assert dec.machine.cpu.flags == 0x0Au8
+    assert dec.machine.cpu.irq_levels.len() == 1u64
+    assert dec.machine.cpu.exceptions.len() == 1u64
+    assert dec.machine.bus.chip.cycles == 42u64
+    assert dec.machine.bus.chip.ram[7] == 0xABu8
+    assert dec.machine.bus.chip.peek32(0x01c01000u32) == 0xCAFEBABEu32
+    assert dec.machine.bus.chip.xip.len() == 0x124u64
+    assert dec.machine.bus.chip.xip[0x120] == 0x19u8
+    assert dec.machine.bus.chip.flash.len() == 0x100000u64
+    assert dec.machine.bus.board.pot == 777u16
+    assert dec.machine.bus.board.key_down(8u8)
+    assert dec.machine.bus.board.screen.fb[0] == 0xF800u16
+    assert dec.machine.bus.board.audio.peak == 1234u32
+    let again: Vec<u8> = encode_machine_state(dec)
     assert again.len() == bytes.len()
     let i: u64 = 0u64
     while i < bytes.len() {
         assert again[i] == bytes[i]
         i += 1u64
     }
-    assert state_bytes_hash(again.view_of()) == state_bytes_hash(bytes.view_of())
+    assert machine_bytes_hash(again.view_of()) == machine_bytes_hash(bytes.view_of())
 }
 
 test "machine state decode rejects magic version truncation and mismatch" {
-    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, 0x02000000u32)
-    let bus: cpu.RamBus = cpu.RamBus.with_ram_size(0x40u64)
-    let flash: Vec<u8> = Vec.new<u8>()
-    let bytes: Vec<u8> = state_bytes(core, bus, flash.view_of(), 0u8, 0u8, core.pc)
+    let entry: u32 = 0x02000000u32
+    let m: Machine = Machine.from_raw(b"\x00\x00", entry)?
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: 0u8,
+        halt_code: 0u8,
+        halt_pc: entry,
+    }
+    let bytes: Vec<u8> = encode_machine_state(st)
 
     let bad_magic: Vec<u8> = bytes.view_of().to_vec()
     bad_magic[0] = 0u8
-    match try { decode_state(bad_magic.view_of())? } {
+    match try { decode_machine_state(bad_magic.view_of())? } {
         .Ok(_) => { assert false }
         .Err(e) => { assert e.message().contains("magic") }
     }
     let bad_ver: Vec<u8> = bytes.view_of().to_vec()
     bad_ver[8] = 99u8
-    match try { decode_state(bad_ver.view_of())? } {
+    match try { decode_machine_state(bad_ver.view_of())? } {
         .Ok(_) => { assert false }
         .Err(e) => {
-            let m: str = e.message()
-            assert m.contains("version 99")
-            assert m.contains("fm1 replay")
+            let m2: str = e.message()
+            assert m2.contains("version 99")
+            assert m2.contains("fm1 replay")
         }
     }
-    match try { decode_state(bytes.view_of()[0..20u64])? } {
+    match try { decode_machine_state(bytes.view_of()[0..20u64])? } {
         .Ok(_) => { assert false }
         .Err(e) => { assert e.message().contains("truncated") || e.message().contains("too short") }
     }
-    // Header cycle at offset 18 is a u64; change it so it disagrees with core insn_count.
+    // Header cycle at offset 14 is a u64; change it so it disagrees with chip.cycles.
     let bad_cycle: Vec<u8> = bytes.view_of().to_vec()
-    bad_cycle[18] = 5u8
-    match try { decode_state(bad_cycle.view_of())? } {
+    bad_cycle[14] = 5u8
+    match try { decode_machine_state(bad_cycle.view_of())? } {
         .Ok(_) => { assert false }
         .Err(e) => { assert e.message().contains("cycle") }
     }
-    // Bump core1_present at the last byte.
-    let core1: Vec<u8> = bytes.view_of().to_vec()
-    core1[core1.len() - 1u64] = 1u8
-    match try { decode_state(core1.view_of())? } {
+    // A trailing byte is rejected.
+    let mut_trail: Vec<u8> = bytes.view_of().to_vec()
+    mut_trail.push(0u8)
+    match try { decode_machine_state(mut_trail.view_of())? } {
         .Ok(_) => { assert false }
-        .Err(e) => { assert e.message().contains("core1") }
+        .Err(e) => { assert e.message().contains("trailing") }
     }
 }
 
@@ -755,8 +774,8 @@ test "session errors state rejection locks and close" {
         // state.bin on disk decodes and re-encodes to identical bytes/hash.
         let state_path: str = at_path(t.path(), ".fm1/s1/state.bin")
         let raw: Vec<u8> = std.sys.Fs.read(state_path)?
-        let dec: MachineState = decode_state(raw.view_of())?
-        let re: Vec<u8> = encode_state(dec)
+        let dec: MachineState = decode_machine_state(raw.view_of())?
+        let re: Vec<u8> = encode_machine_state(dec)
         assert re.len() == raw.len()
         let ri: u64 = 0u64
         while ri < raw.len() {
@@ -927,5 +946,129 @@ test "session errors state rejection locks and close" {
         let log_text: str = std.sys.Fs.read_text(at_path(t.path(), ".fm1/s3/log"))?
         assert log_text.contains("op=close")
         assert log_text.contains("op=breakpoint")
+    }
+}
+
+
+// ---------------------------------------------------------------------------
+// Step-3 operations: screen PNG, scheduled input, audio, explain.
+
+test "screen input audio explain ops and parser errors" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s3")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = at_path(t.path(), ".fm1")
+        let bin: str = at_path(t.path(), "loop.bin")
+        write_hex_file(bin, "191cf05e")?
+        let _o: OpenResult = op_open(root, open_opts(bin, "s1", true, 0x02000000u32))?
+
+        // Parsers teach bad input.
+        match parse_input_args([]) {
+            InputParse.Usage { message } => { assert message.contains("at least one SPEC") }
+            _ => { assert false }
+        }
+        match parse_screen_args(["--bogus"]) {
+            ScreenParse.Usage { message } => { assert message.contains("unknown option") }
+            _ => { assert false }
+        }
+        match parse_audio_args(["--ms"]) {
+            AudioParse.Usage { message } => { assert message.contains("--ms needs") }
+            _ => { assert false }
+        }
+        assert parse_input_spec("bogus", 0u64).is_none()
+        assert parse_input_spec("0:pot:2000", 0u64).is_none()
+        let evs_c4: Option<Vec<ParsedInput>> = parse_input_spec("2000:C4@90", 0u64)
+        match evs_c4 {
+            .Some(v) => {
+                assert v.len() == 1u64
+                assert v[0].cycle == 480000000u64
+                assert v[0].kind == INPUT_KEY_DOWN
+                assert v[0].arg == 21u32
+            }
+            .None => { assert false }
+        }
+        let evs_up: Option<Vec<ParsedInput>> = parse_input_spec("2500:C4^", 0u64)
+        match evs_up {
+            .Some(v) => {
+                assert v.len() == 1u64
+                assert v[0].kind == INPUT_KEY_UP
+                assert v[0].arg == 21u32
+            }
+            .None => { assert false }
+        }
+
+        // Input schedules/applies events and includes them in state.
+        let specs = Vec.new<str>()
+        specs.push("C4")
+        specs.push("100:e6:-12")
+        specs.push("200:pot:800")
+        specs.push("0:m903c64")
+        let in_opts: InputOptions = InputOptions {
+            session: .Some("s1"),
+            json: true,
+            specs: specs,
+        }
+        let ir: InputResult = op_input(root, in_opts)?
+        assert ir.scheduled == 6u64
+        assert ir.applied == 4u64
+        assert ir.pending == 2u64
+        assert ir.items.len() == 4u64
+        assert ir.items[0].kind == "key_down"
+        assert ir.items[0].detail.contains("key 21 down")
+        assert ir.items[1].kind == "encoder"
+        assert ir.items[3].kind == "midi"
+        // Immediate press is applied: a second state read keeps the same hash.
+        let st0: StateOpResult = op_state(root, simple_opts(.Some("s1")))?
+        assert st0.state_hash == ir.state_hash
+
+        // Second input overrides the same press (release) and saves.
+        let rel_specs = Vec.new<str>()
+        rel_specs.push("C4^")
+        let rel_opts: InputOptions = InputOptions {
+            session: .Some("s1"),
+            json: true,
+            specs: rel_specs,
+        }
+        let rel: InputResult = op_input(root, rel_opts)?
+        assert rel.scheduled == 1u64
+        assert rel.applied == 5u64
+        assert rel.items[0].kind == "key_up"
+
+        // Screen writes a PNG; second call reports changed=false and same state hash.
+        let sc1: ScreenResult = op_screen(root, ScreenOptions { session: .Some("s1"), json: true, out: "", has_out: false })?
+        assert sc1.width == 240u64 && sc1.height == 240u64
+        assert sc1.path.ends_with("screen.png")
+        assert sc1.changed
+        assert sc1.hash.starts_with("0x")
+        assert (std.sys.Fs.exists(sc1.path) ?? false)
+        let png_bytes: Vec<u8> = std.sys.Fs.read(sc1.path)?
+        assert png_bytes.len() > 1000u64
+        assert png_bytes[0] == 137u8 && png_bytes[1] == 80u8 && png_bytes[2] == 78u8 && png_bytes[3] == 71u8
+        let sc2: ScreenResult = op_screen(root, ScreenOptions { session: .Some("s1"), json: true, out: "", has_out: false })?
+        assert !sc2.changed
+        assert sc2.hash == sc1.hash
+        assert sc2.state_hash == sc1.state_hash
+
+        // Audio reports the (empty) sink without changing state.
+        let au: AudioResult = op_audio(root, AudioOptions { session: .Some("s1"), json: true, window_ms: 0u64 })?
+        assert au.peak == 0.0
+        assert au.dropouts == 0u64
+        assert au.halves == 0u64
+        assert au.state_hash == sc1.state_hash
+
+        // Run and explain.
+        let rr: RunOpResult = op_run(root, run_opts("s1", RunCond.Limit, "limit", 5u64))?
+        assert rr.stopped == "limit_guest"
+        let ex: ExplainResult = op_explain(root, simple_opts(.Some("s1")))?
+        assert ex.stopped == "limit_guest"
+        assert ex.summary.contains("limit_guest")
+        assert ex.evidence.len() >= 3u64
+        assert ex.state_hash == rr.state_hash
+
+        let log_text: str = std.sys.Fs.read_text(at_path(t.path(), ".fm1/s1/log"))?
+        assert log_text.contains("op=input")
+        assert log_text.contains("op=screen")
+        assert log_text.contains("op=audio")
+        assert log_text.contains("op=explain")
     }
 }

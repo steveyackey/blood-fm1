@@ -152,28 +152,6 @@ pub fn emit_json<T: std.Json>(value: T) needs { std.sys.Stdio } {
     let _b: bool = say("\n")
 }
 
-fn bus_has_byte(bus: cpu.RamBus, addr: u32) -> bool {
-    let ro: u32 = addr.wrapping_sub(bus.ram_base)
-    if ro.to_u64() < bus.ram.len() {
-        return true
-    }
-    let xo: u32 = addr.wrapping_sub(bus.xip_base)
-    xo.to_u64() < bus.xip.len()
-}
-
-@overflow(wrap)
-pub fn bus_read_byte(bus: cpu.RamBus, addr: u32) -> Option<u8> {
-    let ro: u32 = addr.wrapping_sub(bus.ram_base)
-    if ro.to_u64() < bus.ram.len() {
-        return .Some(bus.ram[ro.to_u64()])
-    }
-    let xo: u32 = addr.wrapping_sub(bus.xip_base)
-    if xo.to_u64() < bus.xip.len() {
-        return .Some(bus.xip[xo.to_u64()])
-    }
-    .None
-}
-
 @overflow(wrap)
 fn win_byte(win: u64, i: u64) -> u8 {
     ((win >> (i * 8u64)) & 0xFFu64).to_u8()
@@ -193,7 +171,7 @@ pub struct DisasmItem {
 }
 
 // One semantic unit (a pair is one item, with both halves in bytes/text).
-pub fn disasm_unit(mut bus: cpu.RamBus, pc: u32) -> Option<DisasmItem> {
+pub fn disasm_unit<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<DisasmItem> {
     let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
     let win: u64 = parts.2
     let dec: isa.Decoded = try { isa.decode_window(win)? } catch { isa.DecodeError { .. } => {
@@ -235,7 +213,7 @@ pub fn disasm_unit(mut bus: cpu.RamBus, pc: u32) -> Option<DisasmItem> {
     })
 }
 
-fn disasm_sequence(mut bus: cpu.RamBus, start: u32, count: u64) -> (Vec<DisasmItem>, str) {
+fn disasm_sequence<B: cpu.Bus>(mut bus: B, start: u32, count: u64) -> (Vec<DisasmItem>, str) {
     let items = Vec.new<DisasmItem>()
     let addr: u32 = start
     let err: str = ""
@@ -376,6 +354,16 @@ pub struct StateOpResult {
     pub pending_exceptions: Vec<PendingExceptionInfo>,
     pub pending_exceptions_omitted: u64,
     pub next_disasm: Vec<DisasmItem>,
+    pub screen_hash: str,
+    pub display_on: bool,
+    pub display_lit: bool,
+    pub audio_peak: f64,
+    pub audio_dropouts: u64,
+    pub audio_halves: u64,
+    pub irq_count: u64,
+    pub last_irq: i64,
+    pub resets: u32,
+    pub unknown_count: u64,
     pub state_hash: str,
     pub next: Vec<str>,
 }
@@ -446,6 +434,81 @@ pub struct CloseResult {
     pub state_hash: str,
     pub note: str,
     pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ScreenResult {
+    pub session: str,
+    pub path: str,
+    pub hash: str,
+    pub changed: bool,
+    pub dirty: bool,
+    pub width: u64,
+    pub height: u64,
+    pub frames: u64,
+    pub revision: u32,
+    pub display_on: bool,
+    pub lit: bool,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct InputItem {
+    pub spec: str,
+    pub cycle: u64,
+    pub kind: str,
+    pub detail: str,
+    pub count: u64,
+}
+
+@derive(std.Json)
+pub struct InputResult {
+    pub session: str,
+    pub scheduled: u64,
+    pub pending: u64,
+    pub applied: u64,
+    pub items: Vec<InputItem>,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct AudioResult {
+    pub session: str,
+    pub window_ms: u64,
+    pub peak: f64,
+    pub peak_raw: u32,
+    pub dropouts: u64,
+    pub halves: u64,
+    pub words: u64,
+    pub overwritten: u64,
+    pub rate_hz: u64,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct ExplainResult {
+    pub session: str,
+    pub stopped: str,
+    pub pc: str,
+    pub cycle: u64,
+    pub ms: f64,
+    pub summary: str,
+    pub evidence: Vec<str>,
+    pub next: Vec<str>,
+    pub profile: str,
+    pub state_hash: str,
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,138 +1400,184 @@ pub fn parse_breakpoint_args(args: [str]) -> BreakpointParse {
 }
 
 // ---------------------------------------------------------------------------
-// Bus wrapper that observes reads/writes for breakpoints and --until write.
+// New step-3 operation option parsers (screen, input, audio, explain).
 
-pub struct Watch {
-    pub id: u64,
-    pub kind: str,
-    pub is_write: bool,
-    pub addr: u32,
+pub struct ScreenOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub out: str
+    pub has_out: bool
 }
 
-pub struct WatchHit {
-    pub found: bool,
-    pub id: u64,
-    pub kind: str,
-    pub is_write: bool,
-    pub addr: u32,
-    pub width: u8,
-    pub value: u32,
-    pub pc: u32,
+pub enum ScreenParse {
+    Help
+    Usage { message: str }
+    Go { options: ScreenOptions }
 }
 
-pub struct WatchBus {
-    pub bus: cpu.RamBus,
-    pub watches: Vec<Watch>,
-    pub hit: WatchHit,
-}
-
-pub fn watch_bus_new(move bus: cpu.RamBus, move watches: Vec<Watch>) -> WatchBus {
-    WatchBus {
-        bus: bus,
-        watches: watches,
-        hit: WatchHit {
-            found: false,
-            id: 0u64,
-            kind: "",
-            is_write: false,
-            addr: 0u32,
-            width: 0u8,
-            value: 0u32,
-            pc: 0u32,
-        },
-    }
-}
-
-fn watch_effective(addr: u32, width: u8) -> u32 {
-    if width == 2u8 {
-        addr & 0xFFFFFFFEu32
-    } else if width == 4u8 {
-        addr & 0xFFFFFFFCu32
-    } else {
-        addr
-    }
-}
-
-fn watch_note(mut b: WatchBus, is_write: bool, addr: u32, width: u8, value: u32) {
-    if b.hit.found {
-        return
-    }
-    let aligned: u32 = watch_effective(addr, width)
+pub fn parse_screen_args(args: [str]) -> ScreenParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let out: str = ""
+    let has_out: bool = false
     let i: u64 = 0u64
-    while i < b.watches.len() {
-        let w: Watch = b.watches[i]
-        if w.is_write == is_write && (w.addr == addr || w.addr == aligned) {
-            b.hit = WatchHit {
-                found: true,
-                id: w.id,
-                kind: w.kind.clone(),
-                is_write: is_write,
-                addr: w.addr,
-                width: width,
-                value: value,
-                pc: b.bus.last_pc,
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return ScreenParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--out" || a.starts_with("--out=") {
+            let v: str = ""
+            if a == "--out" {
+                if i + 1u64 >= n {
+                    return ScreenParse.Usage { message: "--out needs a PNG file path such as out/screen.png" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
             }
-            return
+            if v.is_empty() {
+                return ScreenParse.Usage { message: "--out needs a PNG file path such as out/screen.png" }
+            }
+            out = v.clone()
+            has_out = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return ScreenParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return ScreenParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return ScreenParse.Usage { message: "unexpected argument '$a' (screen takes no positional arguments)" }
         }
         i += 1u64
     }
+    ScreenParse.Go { options: ScreenOptions { session: session, json: json, out: out, has_out: has_out } }
 }
 
-impl cpu.Bus for WatchBus {
-    fn set_pc(mut b: WatchBus, pc: u32) {
-        b.bus.set_pc(pc)
-    }
+pub struct InputOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub specs: Vec<str>
+}
 
-    fn read8(mut b: WatchBus, addr: u32) -> u8 {
-        watch_note(mut b, false, addr, 1u8, 0u32)
-        b.bus.read8(addr)
-    }
+pub enum InputParse {
+    Help
+    Usage { message: str }
+    Go { options: InputOptions }
+}
 
-    fn read16(mut b: WatchBus, addr: u32) -> u16 {
-        watch_note(mut b, false, addr, 2u8, 0u32)
-        b.bus.read16(addr)
+pub fn parse_input_args(args: [str]) -> InputParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let specs = Vec.new<str>()
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return InputParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return InputParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return InputParse.Usage { message: "unknown option '$a'" }
+        } else {
+            specs.push(a.clone())
+        }
+        i += 1u64
     }
+    if specs.is_empty() {
+        return InputParse.Usage { message: "input needs at least one SPEC, e.g. 2000:C4, 2500:C4^, 600:e6:-12, 500:pot:800, 2000:m903c64" }
+    }
+    InputParse.Go { options: InputOptions { session: session, json: json, specs: specs } }
+}
 
-    fn read32(mut b: WatchBus, addr: u32) -> u32 {
-        watch_note(mut b, false, addr, 4u8, 0u32)
-        b.bus.read32(addr)
-    }
+pub struct AudioOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub window_ms: u64
+}
 
-    fn write8(mut b: WatchBus, addr: u32, value: u8) {
-        watch_note(mut b, true, addr, 1u8, value.to_u32())
-        b.bus.write8(addr, value)
-    }
+pub enum AudioParse {
+    Help
+    Usage { message: str }
+    Go { options: AudioOptions }
+}
 
-    fn write16(mut b: WatchBus, addr: u32, value: u16) {
-        watch_note(mut b, true, addr, 2u8, value.to_u32())
-        b.bus.write16(addr, value)
+pub fn parse_audio_args(args: [str]) -> AudioParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let window_ms: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return AudioParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--ms" || a.starts_with("--ms=") {
+            let v: str = ""
+            if a == "--ms" {
+                if i + 1u64 >= n {
+                    return AudioParse.Usage { message: "--ms needs a non-negative integer" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[5..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => { window_ms = x }
+                .None => { return AudioParse.Usage { message: "invalid --ms '$v': expected a non-negative integer" } }
+            }
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return AudioParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return AudioParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return AudioParse.Usage { message: "unexpected argument '$a' (audio takes no positional arguments)" }
+        }
+        i += 1u64
     }
+    AudioParse.Go { options: AudioOptions { session: session, json: json, window_ms: window_ms } }
+}
 
-    fn write32(mut b: WatchBus, addr: u32, value: u32) {
-        watch_note(mut b, true, addr, 4u8, value)
-        b.bus.write32(addr, value)
-    }
-
-    fn fetch32(mut b: WatchBus, addr: u32) -> u32 {
-        b.bus.fetch32(addr)
-    }
-
-    fn idle(mut b: WatchBus) {
-        b.bus.idle()
-    }
-
-    fn raise_exception(mut b: WatchBus, cause: u32, culprit_pc: u32, reported_pc: u32) {
-        b.bus.raise_exception(cause, culprit_pc, reported_pc)
-    }
-
-    fn alignment_traps(b: WatchBus, addr: u32, width: u8) -> bool {
-        b.bus.alignment_traps(addr, width)
-    }
-
-    fn note_code_write(mut b: WatchBus, addr: u32, width: u8) {
-        b.bus.note_code_write(addr, width)
-    }
+pub fn parse_explain_args(args: [str]) -> SimpleParse {
+    parse_simple_args(args, "explain")
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,7 +1600,7 @@ pub fn pending_exception_info_op(e: cpu.PendingException) -> ExceptionInfo {
     }
 }
 
-fn state_next_disasm(mut bus: cpu.RamBus, pc: u32) -> Vec<DisasmItem> {
+fn state_next_disasm<B: cpu.Bus>(mut bus: B, pc: u32) -> Vec<DisasmItem> {
     let items = Vec.new<DisasmItem>()
     let cur: u32 = pc
     let k: u64 = 0u64
@@ -1515,7 +1624,7 @@ pub fn format_disasm_item(it: DisasmItem) -> str {
     "${it.addr}: ${it.bytes}  ${it.text}"
 }
 
-fn next_disasm_at(mut bus: cpu.RamBus, pc: u32) -> (str, str) {
+fn next_disasm_at<B: cpu.Bus>(mut bus: B, pc: u32) -> (str, str) {
     match disasm_unit(mut bus, pc) {
         .Some(it) => (format_disasm_item(it), it.form.clone())
         .None => ("${hex32(pc)}: <undecodable>".clone(), ""),
@@ -1549,20 +1658,59 @@ fn bp_by_id(bps: [Breakpoint], id: u64) -> Option<Breakpoint> {
     .None
 }
 
+fn machine_has_byte(m: Machine, addr: u32) -> bool {
+    let c: chip.Chip = m.bus.chip
+    let ro: u32 = addr.wrapping_sub(c.ram_base)
+    if ro.to_u64() < c.ram.len() {
+        return true
+    }
+    let xo: u32 = addr.wrapping_sub(c.xip_base)
+    xo.to_u64() < c.xip.len()
+}
+
+@overflow(wrap)
+fn machine_read_mapped(m: Machine, addr: u32, len: u64) -> Option<Vec<u8>> {
+    let c: chip.Chip = m.bus.chip
+    let out = Vec.with_capacity<u8>(len)
+    let i: u64 = 0u64
+    while i < len {
+        let a: u32 = addr.wrapping_add(i.to_u32())
+        let ro: u32 = a.wrapping_sub(c.ram_base)
+        let xo: u32 = a.wrapping_sub(c.xip_base)
+        if ro.to_u64() < c.ram.len() {
+            out.push(c.ram[ro.to_u64()])
+        } else if xo.to_u64() < c.xip.len() {
+            out.push(c.xip[xo.to_u64()])
+        } else {
+            return .None
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+fn machine_unknown_at(m: Machine, idx: u64) -> Option<chip.UnknownAccess> {
+    let n: u64 = m.bus.chip.unknown.len()
+    if n == 0u64 {
+        return .None
+    }
+    let pick: u64 = if idx < n { idx } else { n - 1u64 }
+    .Some(m.bus.chip.unknown[pick])
+}
+
 @overflow(wrap)
 fn run_loop(
-    mut core: cpu.Cpu,
-    mut wb: WatchBus,
+    mut m: Machine,
+    mut cache: cpu.DecodeCache,
     bps: [Breakpoint],
     cond: RunCond,
     limit_steps: u64,
     unknown_start: u64,
 ) -> RunLoopResult {
-    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
     let exceptions = Vec.new<ExceptionInfo>()
     let exceptions_omitted: u64 = 0u64
     let errors = Vec.new<ErrorInfo>()
-    let start_insn: u64 = core.insn_count
     let started_ns: u64 = std.perf.now_ns()
     let attempts: u64 = 0u64
     let stopped: str = "limit_guest"
@@ -1571,6 +1719,8 @@ fn run_loop(
     let bp_kind: str = ""
     let bp_addr: str = ""
     let bp_reason: str = ""
+    let retired: u64 = 0u64
+    m.bus.hit = empty_watch_hit()
 
     while true {
         // Execute breakpoints apply before executing at the current pc.
@@ -1579,7 +1729,7 @@ fn run_loop(
         while bi < bps.len() {
             if bps[bi].kind == "exec" {
                 let a: u32 = parse_hex_u32(bps[bi].addr) ?? 0xFFFFFFFFu32
-                if a == core.pc {
+                if a == m.cpu.pc {
                     exec_i = bi.to_i64()
                     break
                 }
@@ -1591,34 +1741,37 @@ fn run_loop(
             stopped = "breakpoint"
             bp_id = b.id
             bp_kind = "exec"
-            bp_addr = hex32(core.pc)
-            bp_reason = "exec breakpoint at ${hex32(core.pc)}"
-            summary = "Hit exec breakpoint id ${b.id} at ${hex32(core.pc)}."
+            bp_addr = hex32(m.cpu.pc)
+            bp_reason = "exec breakpoint at ${hex32(m.cpu.pc)}"
+            summary = "Hit exec breakpoint id ${b.id} at ${hex32(m.cpu.pc)}."
             break
         }
         if cond is RunCond.Pc { let a = match cond { RunCond.Pc { addr } => addr, _ => 0u32 }
-            if core.pc == a {
+            if m.cpu.pc == a {
                 stopped = "condition"
                 summary = "Reached condition pc=${hex32(a)}."
                 break
             }
         }
-        let done: u64 = core.insn_count - start_insn
-        if done >= limit_steps {
+        if retired >= limit_steps {
             stopped = "limit_guest"
-            summary = "Reached the guest limit of $limit_steps steps at ${hex32(core.pc)}."
+            summary = "Reached the guest limit of $limit_steps steps at ${hex32(m.cpu.pc)}."
             break
         }
         if (attempts & 1023u64) == 0u64 {
             let now_ns: u64 = std.perf.now_ns()
             if now_ns >= started_ns && now_ns - started_ns > RUN_WALL_LIMIT_NS {
                 stopped = "limit_wall"
-                summary = "Reached the 30 s wall-time limit at ${hex32(core.pc)}."
+                summary = "Reached the 30 s wall-time limit at ${hex32(m.cpu.pc)}."
                 break
             }
         }
         attempts = attempts + 1u64
-        let sr: cpu.StepResult = cpu.step(mut core, mut wb, mut cache)
+        let resets_before: u32 = m.bus.chip.resets
+        let sr: cpu.StepResult = m.step(mut cache)
+        if sr.status == cpu.StepStatus.Ok {
+            retired = retired + 1u64
+        }
         match sr.exception {
             .Some(ex) => {
                 if exceptions.len() < RESULT_LIST_CAP {
@@ -1660,55 +1813,78 @@ fn run_loop(
             break
         }
 
-        // --until fault also stops on an unknown memory access.
-        if cond is RunCond.Fault && wb.bus.unknown_count > unknown_start {
-            let first: str = unknown_first(wb.bus)
-            let u: cpu.UnknownAccess = wb.bus.unknown[0]
-            let upc: str = hex32(u.pc)
-            stopped = "fault"
-            summary = "Unknown memory access at $upc: $first."
-            errors.push(ErrorInfo { kind: "fault", pc: upc, raw: "", form: "", address: hex32(u.addr), message: "unknown memory access (outside RAM and XIP at step 2b): $first" })
+        if m.bus.chip.resets != resets_before {
+            let cause: u8 = m.bus.chip.reset_cause
+            let pc_str: str = hex32(m.cpu.pc)
+            stopped = "watchdog_reset"
+            if cause == chip.P33_RST_WDT {
+                summary = "Watchdog reset at $pc_str (chip reset cause watchdog, resets=${m.bus.chip.resets})."
+            } else {
+                summary = "Chip reset at $pc_str (chip reset cause 0x${hex_width(cause.to_u64(), 2u64)}, resets=${m.bus.chip.resets})."
+            }
+            errors.push(ErrorInfo { kind: "reset", pc: pc_str, raw: "", form: "", address: "", message: summary.clone() })
             break
         }
 
-        if wb.hit.found {
-            if wb.hit.id == 0u64 {
+        // --until fault also stops on an unknown memory access.
+        if cond is RunCond.Fault && m.unknown_count() > unknown_start {
+            let first: str = m.unknown_first_since(unknown_start)
+            let u_opt: Option<chip.UnknownAccess> = machine_unknown_at(m, unknown_start)
+            match u_opt {
+                .Some(u) => {
+                    let upc: str = hex32(u.pc)
+                    stopped = "fault"
+                    if m.is_flash_window_write(u) {
+                        summary = "Write to the flash window at $upc: $first."
+                        errors.push(ErrorInfo { kind: "fault", pc: upc, raw: "", form: "", address: hex32(u.addr), message: "write to the flash window (0x02000000..0x02100000) is not allowed; use SPI0 flash commands: $first" })
+                    } else {
+                        summary = "Unknown memory access at $upc: $first."
+                        errors.push(ErrorInfo { kind: "fault", pc: upc, raw: "", form: "", address: hex32(u.addr), message: "unknown memory access (outside RAM/XIP/flash/MMIO): $first" })
+                    }
+                }
+                .None => {}
+            }
+            break
+        }
+
+        if m.bus.hit.found {
+            let hit: WatchHit = m.bus.hit
+            if hit.id == 0u64 {
                 stopped = "condition"
-                summary = "Reached write condition at ${hex32(wb.hit.addr)} (wrote ${wb.hit.width} bytes value ${hex32(wb.hit.value)}) at pc ${hex32(wb.hit.pc)}."
+                summary = "Reached write condition at ${hex32(hit.addr)} (wrote ${hit.width} bytes value ${hex32(hit.value)}) at pc ${hex32(hit.pc)}."
             } else {
                 stopped = "breakpoint"
-                bp_id = wb.hit.id
-                bp_kind = wb.hit.kind.clone()
-                bp_addr = hex32(wb.hit.addr)
-                let action: str = if wb.hit.is_write { "write" } else { "read" }
-                if wb.hit.is_write {
-                    bp_reason = "${action} breakpoint at ${bp_addr}: wrote ${wb.hit.width} bytes value ${hex32(wb.hit.value)} at pc ${hex32(wb.hit.pc)}"
+                bp_id = hit.id
+                bp_kind = hit.kind.clone()
+                bp_addr = hex32(hit.addr)
+                let action: str = if hit.is_write { "write" } else { "read" }
+                if hit.is_write {
+                    bp_reason = "${action} breakpoint at ${bp_addr}: wrote ${hit.width} bytes value ${hex32(hit.value)} at pc ${hex32(hit.pc)}"
                 } else {
-                    bp_reason = "${action} breakpoint at ${bp_addr}: read ${wb.hit.width} bytes at pc ${hex32(wb.hit.pc)}"
+                    bp_reason = "${action} breakpoint at ${bp_addr}: read ${hit.width} bytes at pc ${hex32(hit.pc)}"
                 }
-                summary = "Hit ${bp_kind} breakpoint id ${bp_id} at ${bp_addr} (pc ${hex32(wb.hit.pc)})."
+                summary = "Hit ${bp_kind} breakpoint id ${bp_id} at ${bp_addr} (pc ${hex32(hit.pc)})."
             }
             break
         }
     }
 
     let pi: u64 = 0u64
-    while pi < core.exceptions.len() {
+    while pi < m.cpu.exceptions.len() {
         if exceptions.len() < RESULT_LIST_CAP {
-            exceptions.push(pending_exception_info_op(core.exceptions[pi]))
+            exceptions.push(pending_exception_info_op(m.cpu.exceptions[pi]))
         } else {
             exceptions_omitted += 1u64
         }
         pi += 1u64
     }
-    let steps: u64 = core.insn_count - start_insn
     RunLoopResult {
         stopped: stopped,
         summary: summary,
         errors: errors,
         exceptions: exceptions,
         exceptions_omitted: exceptions_omitted,
-        steps: steps,
+        steps: retired,
         bp_id: bp_id,
         bp_kind: bp_kind,
         bp_addr: bp_addr,
@@ -1747,43 +1923,39 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
             message: "cannot tell the file kind of '${opts.firmware}': expected a .fwsc package or .elf, or pass --raw --entry HEX",
         }
     }
-    let program: LoadedProgram = if opts.raw {
+    let m: Machine = Machine.new(cpu.Cpu.boot_recorded(0u8, 0u32), chip.Chip.new(), board.Board.new())
+    if opts.raw {
         let raw_entry: u32 = if opts.has_entry { opts.entry } else { RAW_DEFAULT_ENTRY }
-        try { program_from_raw(file_bytes.view_of(), raw_entry)? } catch { e => {
+        m = try { Machine.from_raw(file_bytes.view_of(), raw_entry)? } catch { e => {
             fail OpError.Fail { code: 2u8, message: "${e.message()}; use --entry with an address in RAM (0x01C00000..0x01C80000) or XIP (0x02000000..0x02100000)" }
         } }
     } else {
-        try { program_from_fwsc(file_bytes.view_of())? } catch { e => {
+        m = try { Machine.from_fwsc(file_bytes.view_of())? } catch { e => {
             fail OpError.Fail { code: 1u8, message: "invalid .fwsc package '${opts.firmware}': $e" }
         } }
+        if opts.has_entry {
+            m.entry = opts.entry
+            m.cpu = cpu.Cpu.boot_recorded(0u8, opts.entry)
+        }
     }
-    let entry: u32 = if opts.raw {
-        program.entry
-    } else if opts.has_entry {
-        opts.entry
-    } else {
-        program.entry
-    }
+    let entry: u32 = m.cpu.pc
     let fw_hash: str = sha256_hex(file_bytes.view_of())
     let fw_len: u64 = file_bytes.len()
 
     reset_session_dir(dir)?
-    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
     let st: MachineState = MachineState {
-        core: core,
-        bus: program.bus,
-        flash: program.flash,
+        machine: m,
         profile: profile_id(opts.profile),
-        halt_code: 0u8,
+        halt_code: HALT_RUNNING,
         halt_pc: entry,
     }
-    let bytes: Vec<u8> = encode_state(st)
+    let bytes: Vec<u8> = encode_machine_state(st)
     let hash: str = state_bytes_hash(bytes.view_of())
     save_state(root, name, bytes.view_of())?
     let meta: SessionMeta = SessionMeta {
         session: name.clone(),
         emulator: EMULATOR_VERSION.clone(),
-        state_version: STATE_VERSION.to_u64(),
+        state_version: MACHINE_STATE_VERSION.to_u64(),
         firmware: FirmwareInfo {
             path: opts.firmware.clone(),
             hash: fw_hash.clone(),
@@ -1795,6 +1967,8 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
         options: SessionOptions { raw: opts.raw, entry: hex32(entry) },
         breakpoints: Vec.new<Breakpoint>(),
         next_breakpoint_id: 1u64,
+        last_stopped: "running",
+        last_screen_hash: "",
     }
     save_meta(root, name, meta)?
     let line: str = log_line(0u64, "open", "firmware=${opts.firmware} kind=${kind} entry=${hex32(entry)} profile=${opts.profile}")
@@ -1823,6 +1997,7 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
     }
 }
 
+
 pub fn op_close(root: str, opts: SimpleOptions) -> CloseResult needs { std.sys.Fs } fails { OpError } {
     let name: str = resolve_session(root, opts.session)?
     let dir: str = session_dir(root, name)
@@ -1830,7 +2005,7 @@ pub fn op_close(root: str, opts: SimpleOptions) -> CloseResult needs { std.sys.F
     defer std.sys.Fs.Lock.release(move lock)
     let data: SessionData = load_session_data(root, name)?
     let hash: str = state_bytes_hash(data.state_raw.view_of())
-    let cycle: u64 = data.state.core.insn_count
+    let cycle: u64 = data.state.machine.cycle()
     save_state(root, name, data.state_raw.view_of())?
     save_meta(root, name, data.meta)?
     let line: str = log_line(cycle, "close", "")
@@ -1881,6 +2056,7 @@ fn run_next_suggestions(stopped: str, pc: str, cond: RunCond, bp_addr: str) -> V
 }
 
 @overflow(wrap)
+@overflow(wrap)
 pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs } fails { OpError } {
     let name: str = resolve_session(root, opts.session)?
     let dir: str = session_dir(root, name)
@@ -1888,9 +2064,7 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     defer std.sys.Fs.Lock.release(move lock)
     let data: SessionData = load_session_data(root, name)?
     let meta: SessionMeta = data.meta
-    let core: cpu.Cpu = data.state.core
-    let bus: cpu.RamBus = data.state.bus
-    let flash: Vec<u8> = data.state.flash
+    let m: Machine = data.state.machine
     let profile: u8 = data.state.profile
 
     let has_s: bool = opts.steps.is_some()
@@ -1932,18 +2106,22 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
             addr: a,
         })
     }
+    m.bus.watches = watches
+    m.bus.hit = empty_watch_hit()
 
-    let wb: WatchBus = watch_bus_new(move bus, move watches)
-    let unknown_start: u64 = wb.bus.unknown_count
-    let lr: RunLoopResult = run_loop(mut core, mut wb, meta.breakpoints, opts.cond, limit_steps, unknown_start)
+    let unknown_start: u64 = m.unknown_count()
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let lr: RunLoopResult = run_loop(mut m, mut cache, meta.breakpoints, opts.cond, limit_steps, unknown_start)
     let stopped: str = lr.stopped.clone()
-    let pc_u32: u32 = core.pc
+    let pc_u32: u32 = m.cpu.pc
     let pc_str: str = hex32(pc_u32)
-    let cycle: u64 = core.insn_count
+    let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
-    let unknown_count: u64 = wb.bus.unknown_count
-    let unknown_first_str: str = unknown_first(wb.bus)
+    let unknown_count: u64 = m.unknown_count()
+    let unknown_first_str: str = m.unknown_first()
     let hit_addr: str = lr.bp_addr.clone()
+    m.bus.watches = Vec.new<Watch>()
+    m.bus.hit = empty_watch_hit()
 
     let bp_opt: Option<BreakpointHit> = .None
     if lr.bp_id != 0u64 {
@@ -1968,16 +2146,15 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     }
 
     let new_state: MachineState = MachineState {
-        core: core,
-        bus: wb.bus,
-        flash: flash,
+        machine: m,
         profile: profile,
         halt_code: halt_code_for_stopped(stopped),
         halt_pc: pc_u32,
     }
-    let bytes: Vec<u8> = encode_state(new_state)
+    let bytes: Vec<u8> = encode_machine_state(new_state)
     let hash: str = state_bytes_hash(bytes.view_of())
     save_state(root, name, bytes.view_of())?
+    meta.last_stopped = stopped.clone()
     save_meta(root, name, meta)?
     let detail: str = "until=${opts.cond_text} steps=${lr.steps} stopped=${stopped}"
     let line: str = log_line(cycle, "run", detail)
@@ -2006,10 +2183,11 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     }
 }
 
+
 // ---------------------------------------------------------------------------
 // step
 
-fn decode_at_bus(mut bus: cpu.RamBus, pc: u32) -> Option<isa.Decoded> {
+fn decode_at_bus<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<isa.Decoded> {
     let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
     let dec: isa.Decoded = try { isa.decode_window(parts.2)? } catch { isa.DecodeError { .. } => {
         return .None
@@ -2031,6 +2209,7 @@ fn step_next_suggestions(stopped: str, pc: str) -> Vec<str> {
 }
 
 @overflow(wrap)
+@overflow(wrap)
 pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs } fails { OpError } {
     let name: str = resolve_session(root, opts.session)?
     let dir: str = session_dir(root, name)
@@ -2038,13 +2217,10 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     defer std.sys.Fs.Lock.release(move lock)
     let data: SessionData = load_session_data(root, name)?
     let meta: SessionMeta = data.meta
-    let core: cpu.Cpu = data.state.core
-    let bus: cpu.RamBus = data.state.bus
-    let flash: Vec<u8> = data.state.flash
+    let m: Machine = data.state.machine
     let profile: u8 = data.state.profile
 
-    let start_insn: u64 = core.insn_count
-    let from_pc_u32: u32 = core.pc
+    let from_pc_u32: u32 = m.cpu.pc
     let cache: cpu.DecodeCache = cpu.DecodeCache.new()
     let exceptions = Vec.new<ExceptionInfo>()
     let exceptions_omitted: u64 = 0u64
@@ -2055,24 +2231,24 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     let mode: str = ""
 
     if opts.out {
-        if core.rets == 0u32 {
+        if m.cpu.rets == 0u32 {
             fail OpError.Fail {
                 code: 2u8,
                 message: "cannot step --out: return address register rets is 0; use step --count or run --until pc=HEX",
             }
         }
-        target_pc = core.rets
+        target_pc = m.cpu.rets
         mode = "until"
     } else if opts.over {
-        match decode_at_bus(mut bus, core.pc) {
+        match decode_at_bus(mut m.bus, m.cpu.pc) {
             .Some(dec) => {
                 let id: str = isa.form_id(dec.base)
-                let next: u32 = core.pc.wrapping_add(dec.length.to_u32())
+                let next: u32 = m.cpu.pc.wrapping_add(dec.length.to_u32())
                 if isa.block_then_field(dec.form).is_some() {
                     let then_u: u32 = match isa.block_then_units(dec) { .Some(v) => v.to_u32(), .None => 0u32 }
                     let else_u: u32 = match isa.block_else_units(dec) { .Some(v) => v.to_u32(), .None => 0u32 }
-                    let then_end: u32 = groups.control.scan_block_end(mut bus, next, then_u)
-                    let else_end: u32 = groups.control.scan_block_end(mut bus, then_end, else_u)
+                    let then_end: u32 = groups.control.scan_block_end(mut m.bus, next, then_u)
+                    let else_end: u32 = groups.control.scan_block_end(mut m.bus, then_end, else_u)
                     target_pc = else_end
                     mode = "if"
                 } else if id == "rep" || id == "rep.i" {
@@ -2100,16 +2276,16 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
             if units >= STEP_OVER_LIMIT {
                 stopped = "limit_guest"
                 if opts.out {
-                    summary = "Step out ran $STEP_OVER_LIMIT units without reaching ${hex32(target_pc)}; stopped at ${hex32(core.pc)}."
+                    summary = "Step out ran $STEP_OVER_LIMIT units without reaching ${hex32(target_pc)}; stopped at ${hex32(m.cpu.pc)}."
                 } else {
-                    summary = "Step over ran $STEP_OVER_LIMIT units without reaching ${hex32(target_pc)}; stopped at ${hex32(core.pc)}."
+                    summary = "Step over ran $STEP_OVER_LIMIT units without reaching ${hex32(target_pc)}; stopped at ${hex32(m.cpu.pc)}."
                 }
                 break
             }
             if units > 0u64 {
-                let at_target: bool = core.pc == target_pc
+                let at_target: bool = m.cpu.pc == target_pc
                 let done: bool = if mode == "rep" {
-                    at_target && core.rep_end == 0u32
+                    at_target && m.cpu.rep_end == 0u32
                 } else {
                     at_target
                 }
@@ -2118,7 +2294,8 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
                 }
             }
         }
-        let sr: cpu.StepResult = cpu.step(mut core, mut bus, mut cache)
+        let resets_before: u32 = m.bus.chip.resets
+        let sr: cpu.StepResult = m.step(mut cache)
         units += 1u64
         match sr.exception {
             .Some(ex) => {
@@ -2160,43 +2337,54 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
             errors.push(ErrorInfo { kind: "fault", pc: pc_str, raw: "", form: "", address: hex32(sr.fault_addr), message: "instruction-detected fault kind ${sr.fault_kind} at address ${hex32(sr.fault_addr)}" })
             break
         }
+        if m.bus.chip.resets != resets_before {
+            let cause: u8 = m.bus.chip.reset_cause
+            let pc_str: str = hex32(m.cpu.pc)
+            stopped = "watchdog_reset"
+            if cause == chip.P33_RST_WDT {
+                summary = "Watchdog reset at $pc_str (chip reset cause watchdog, resets=${m.bus.chip.resets})."
+            } else {
+                summary = "Chip reset at $pc_str (chip reset cause 0x${hex_width(cause.to_u64(), 2u64)}, resets=${m.bus.chip.resets})."
+            }
+            errors.push(ErrorInfo { kind: "reset", pc: pc_str, raw: "", form: "", address: "", message: summary.clone() })
+            break
+        }
     }
 
     let pi: u64 = 0u64
-    while pi < core.exceptions.len() {
+    while pi < m.cpu.exceptions.len() {
         if exceptions.len() < RESULT_LIST_CAP {
-            exceptions.push(pending_exception_info_op(core.exceptions[pi]))
+            exceptions.push(pending_exception_info_op(m.cpu.exceptions[pi]))
         } else {
             exceptions_omitted += 1u64
         }
         pi += 1u64
     }
     let steps: u64 = units
-    let retired: u64 = core.insn_count - start_insn
-    let pc_u32: u32 = core.pc
+    let retired: u64 = m.cpu.insn_count
+    let pc_u32: u32 = m.cpu.pc
     let pc_str: str = hex32(pc_u32)
-    let cycle: u64 = core.insn_count
+    let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
-    let unknown_count: u64 = bus.unknown_count
-    let unknown_first_str: str = unknown_first(bus)
-    let nd: (str, str) = next_disasm_at(mut bus, pc_u32)
+    let unknown_count: u64 = m.unknown_count()
+    let unknown_first_str: str = m.unknown_first()
+    let nd: (str, str) = next_disasm_at(mut m.bus, pc_u32)
     let local_summary: str = if stopped == "complete" {
-        "Stepped $retired unit(s) to $pc_str."
+        "Stepped $steps unit(s) to $pc_str."
     } else {
         summary
     }
 
     let new_state: MachineState = MachineState {
-        core: core,
-        bus: bus,
-        flash: flash,
+        machine: m,
         profile: profile,
         halt_code: halt_code_for_stopped(stopped),
         halt_pc: pc_u32,
     }
-    let bytes: Vec<u8> = encode_state(new_state)
+    let bytes: Vec<u8> = encode_machine_state(new_state)
     let hash: str = state_bytes_hash(bytes.view_of())
     save_state(root, name, bytes.view_of())?
+    meta.last_stopped = stopped.clone()
     save_meta(root, name, meta)?
     let detail: str = "count=${opts.count} over=${opts.over} out=${opts.out} steps=$steps retired=$retired stopped=${stopped}"
     let line: str = log_line(cycle, "step", detail)
@@ -2227,6 +2415,7 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
         next: next,
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // state
@@ -2276,14 +2465,14 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
     defer std.sys.Fs.Lock.release(move lock)
     let data: SessionData = load_session_data(root, name)?
     let meta: SessionMeta = data.meta
-    let core: cpu.Cpu = data.state.core
-    let bus: cpu.RamBus = data.state.bus
+    let m: Machine = data.state.machine
+    let core: cpu.Cpu = m.cpu
     let raw: Vec<u8> = data.state_raw
 
     let hash: str = state_bytes_hash(raw.view_of())
     let pc_str: str = hex32(core.pc)
-    let cycle: u64 = core.insn_count
-    let next_disasm: Vec<DisasmItem> = state_next_disasm(mut bus, core.pc)
+    let cycle: u64 = m.cycle()
+    let next_disasm: Vec<DisasmItem> = state_next_disasm(mut m.bus, core.pc)
     let pinfo: (Vec<PendingExceptionInfo>, u64) = pending_info_list(core.exceptions.view_of())
     let pending: Vec<PendingExceptionInfo> = pinfo.0
     let pending_omitted: u64 = pinfo.1
@@ -2291,6 +2480,16 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
     let bps_shown: Vec<Breakpoint> = cap_breakpoints(meta.breakpoints.view_of(), RESULT_LIST_CAP)
     let mode: str = if core.user { "user" } else { "supervisor" }
     let flags: str = hex_u8(core.flags & 15u8)
+    let scr_hash: str = "0x${hex_width(m.screen_hash(), 16u64)}"
+    let lit: bool = m.display_lit()
+    let iscreen_on: bool = m.bus.board.screen.display_on
+    let audio_peak_norm: f64 = m.bus.board.audio.peak.to_f64() / 8388608.0
+    let audio_dropouts: u64 = m.bus.board.audio.dropouts
+    let audio_halves: u64 = m.bus.board.audio.halves
+    let irq_total: u64 = m.irq_count
+    let last_irq_i: i64 = m.last_irq.to_i64()
+    let resets: u32 = m.bus.chip.resets
+    let unk_count: u64 = m.unknown_count()
 
     save_state(root, name, raw.view_of())?
     save_meta(root, name, meta)?
@@ -2300,6 +2499,7 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
     let next = Vec.new<str>()
     next.push("disassemble")
     next.push("memory --addr ${pc_str} --len 16".clone())
+    next.push("screen")
     next.push("step")
 
     StateOpResult {
@@ -2335,7 +2535,7 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
         icfg: hex32(core.get_sr(cpu.SR_ICFG)),
         ie: core.ie,
         user: core.user,
-        insn_count: cycle,
+        insn_count: core.insn_count,
         cycle: cycle,
         ms: cycle.to_f64() / 240000.0,
         profile: meta.profile,
@@ -2347,26 +2547,22 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
         next_disasm: next_disasm,
         state_hash: hash,
         next: next,
+        screen_hash: scr_hash,
+        display_on: iscreen_on,
+        display_lit: lit,
+        audio_peak: audio_peak_norm,
+        audio_dropouts: audio_dropouts,
+        audio_halves: audio_halves,
+        irq_count: irq_total,
+        last_irq: last_irq_i,
+        resets: resets,
+        unknown_count: unk_count,
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // memory
-
-@overflow(wrap)
-fn read_mapped(bus: cpu.RamBus, addr: u32, len: u64) -> Option<Vec<u8>> {
-    let out = Vec.new<u8>()
-    let i: u64 = 0u64
-    while i < len {
-        let a: u32 = addr.wrapping_add(i.to_u32())
-        match bus_read_byte(bus, a) {
-            .Some(b) => { out.push(b) }
-            .None => { return .None }
-        }
-        i += 1u64
-    }
-    .Some(out)
-}
 
 fn mem_matches_at(bytes: [u8], pos: u64, pattern: [u8]) -> bool {
     let i: u64 = 0u64
@@ -2409,12 +2605,14 @@ fn scan_segment(
     total
 }
 
-fn memory_range_error(bus: cpu.RamBus, action: str, addr: u32, len: u64) -> OpError {
-    let ram_end: u32 = bus.ram_base.wrapping_add(bus.ram.len().to_u32())
-    let xip_end: u32 = bus.xip_base.wrapping_add(bus.xip.len().to_u32())
+@overflow(wrap)
+fn memory_range_error_machine(m: Machine, action: str, addr: u32, len: u64) -> OpError {
+    let c: chip.Chip = m.bus.chip
+    let ram_end: u32 = c.ram_base.wrapping_add(c.ram.len().to_u32())
+    let xip_end: u32 = c.xip_base.wrapping_add(c.xip.len().to_u32())
     OpError.Fail {
         code: 2u8,
-        message: "cannot $action $len bytes at ${hex32(addr)}: step 2b maps RAM ${hex32(bus.ram_base)}..${hex32(ram_end)} and XIP ${hex32(bus.xip_base)}..${hex32(xip_end)}",
+        message: "cannot $action $len bytes at ${hex32(addr)}: machine maps RAM ${hex32(c.ram_base)}..${hex32(ram_end)} and XIP ${hex32(c.xip_base)}..${hex32(xip_end)}; MMIO registers are read-only through the debugger",
     }
 }
 
@@ -2426,19 +2624,17 @@ pub fn op_memory(root: str, opts: MemoryOptions) -> MemoryOpResult needs { std.s
     defer std.sys.Fs.Lock.release(move lock)
     let data: SessionData = load_session_data(root, name)?
     let meta: SessionMeta = data.meta
-    let core: cpu.Cpu = data.state.core
-    let bus: cpu.RamBus = data.state.bus
-    let flash: Vec<u8> = data.state.flash
+    let m: Machine = data.state.machine
     let profile: u8 = data.state.profile
     let raw: Vec<u8> = data.state_raw
-    let cycle: u64 = core.insn_count
+    let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
 
     if opts.has_search {
         let matches = Vec.new<MemoryMatch>()
         let pattern: [u8] = opts.search.view_of()
-        let total: u64 = scan_segment(bus.ram.view_of(), bus.ram_base, pattern, MEMORY_SEARCH_CAP, mut matches)
-            + scan_segment(bus.xip.view_of(), bus.xip_base, pattern, MEMORY_SEARCH_CAP, mut matches)
+        let total: u64 = scan_segment(m.bus.chip.ram.view_of(), m.bus.chip.ram_base, pattern, MEMORY_SEARCH_CAP, mut matches)
+            + scan_segment(m.bus.chip.xip.view_of(), m.bus.chip.xip_base, pattern, MEMORY_SEARCH_CAP, mut matches)
         let truncated: bool = total > matches.len()
         let note: str = if truncated {
             "showing first ${matches.len()} of $total matches; narrow the search".clone()
@@ -2503,32 +2699,30 @@ pub fn op_memory(root: str, opts: MemoryOptions) -> MemoryOpResult needs { std.s
             }
         }
         let n: u64 = payload.len()
-        let ro: u32 = waddr.wrapping_sub(bus.ram_base)
-        let fits: bool = ro.to_u64() < bus.ram.len() && n <= bus.ram.len() - ro.to_u64()
+        let ro: u32 = waddr.wrapping_sub(m.bus.chip.ram_base)
+        let fits: bool = ro.to_u64() < m.bus.chip.ram.len() && n <= m.bus.chip.ram.len() - ro.to_u64()
         if !fits {
-            let ram_end: u32 = bus.ram_base.wrapping_add(bus.ram.len().to_u32())
+            let ram_end: u32 = m.bus.chip.ram_base.wrapping_add(m.bus.chip.ram.len().to_u32())
             fail OpError.Fail {
                 code: 2u8,
-                message: "cannot write $n bytes at ${hex32(waddr)}: step 2b only writes RAM (${hex32(bus.ram_base)}..${hex32(ram_end)}); XIP/flash and MMIO are read-only until the chip memory map lands",
+                message: "cannot write $n bytes at ${hex32(waddr)}: debug memory writes only writes RAM (${hex32(m.bus.chip.ram_base)}..${hex32(ram_end)}); XIP/flash and MMIO are read-only",
             }
         }
         let base_off: u64 = ro.to_u64()
         let i: u64 = 0u64
         while i < n {
-            bus.ram[base_off + i] = payload[i]
-            bus.code_writes = bus.code_writes + 1u64
+            m.bus.chip.ram[base_off + i] = payload[i]
+            m.bus.chip.code_writes = m.bus.chip.code_writes + 1u64
             i += 1u64
         }
-        let pc_u32: u32 = core.pc
+        let pc_u32: u32 = m.cpu.pc
         let new_state: MachineState = MachineState {
-            core: core,
-            bus: bus,
-            flash: flash,
+            machine: m,
             profile: profile,
             halt_code: HALT_RUNNING,
             halt_pc: pc_u32,
         }
-        let bytes: Vec<u8> = encode_state(new_state)
+        let bytes: Vec<u8> = encode_machine_state(new_state)
         let hash: str = state_bytes_hash(bytes.view_of())
         save_state(root, name, bytes.view_of())?
         save_meta(root, name, meta)?
@@ -2560,13 +2754,13 @@ pub fn op_memory(root: str, opts: MemoryOptions) -> MemoryOpResult needs { std.s
     }
 
     // Read (default): addr defaults to pc, len to 16.
-    let raddr: u32 = match opts.addr { .Some(a) => a, .None => core.pc }
+    let raddr: u32 = match opts.addr { .Some(a) => a, .None => m.cpu.pc }
     let rlen: u64 = match opts.len { .Some(l) => l, .None => MEMORY_DEFAULT_LEN }
-    let bytes_opt: Option<Vec<u8>> = read_mapped(bus, raddr, rlen)
+    let bytes_opt: Option<Vec<u8>> = machine_read_mapped(m, raddr, rlen)
     let read_bytes: Vec<u8> = match bytes_opt {
         .Some(v) => v,
         .None => {
-            fail memory_range_error(bus, "read", raddr, rlen)
+            fail memory_range_error_machine(m, "read", raddr, rlen)
         }
     }
     let inline_len: u64 = if rlen > MEMORY_INLINE_CAP { MEMORY_INLINE_CAP } else { rlen }
@@ -2613,6 +2807,7 @@ pub fn op_memory(root: str, opts: MemoryOptions) -> MemoryOpResult needs { std.s
     }
 }
 
+
 // ---------------------------------------------------------------------------
 // disassemble
 
@@ -2623,25 +2818,25 @@ pub fn op_disassemble(root: str, opts: DisassembleOptions) -> DisassembleOpResul
     defer std.sys.Fs.Lock.release(move lock)
     let data: SessionData = load_session_data(root, name)?
     let meta: SessionMeta = data.meta
-    let core: cpu.Cpu = data.state.core
-    let bus: cpu.RamBus = data.state.bus
+    let m: Machine = data.state.machine
     let raw: Vec<u8> = data.state_raw
-    let at: u32 = match opts.at { .Some(a) => a, .None => core.pc }
-    if !bus_has_byte(bus, at) {
-        let ram_end: u32 = bus.ram_base.wrapping_add(bus.ram.len().to_u32())
-        let xip_end: u32 = bus.xip_base.wrapping_add(bus.xip.len().to_u32())
+    let at: u32 = match opts.at { .Some(a) => a, .None => m.cpu.pc }
+    if !machine_has_byte(m, at) {
+        let c: chip.Chip = m.bus.chip
+        let ram_end: u32 = c.ram_base.wrapping_add(c.ram.len().to_u32())
+        let xip_end: u32 = c.xip_base.wrapping_add(c.xip.len().to_u32())
         fail OpError.Fail {
             code: 2u8,
-            message: "cannot disassemble at ${hex32(at)}: address is outside RAM ${hex32(bus.ram_base)}..${hex32(ram_end)} and XIP ${hex32(bus.xip_base)}..${hex32(xip_end)}",
+            message: "cannot disassemble at ${hex32(at)}: address is outside RAM ${hex32(c.ram_base)}..${hex32(ram_end)} and XIP ${hex32(c.xip_base)}..${hex32(xip_end)}",
         }
     }
-    let seq: (Vec<DisasmItem>, str) = disasm_sequence(mut bus, at, opts.count)
+    let seq: (Vec<DisasmItem>, str) = disasm_sequence(mut m.bus, at, opts.count)
     let note: str = if opts.count_given > DISASM_MAX_COUNT {
         "count ${opts.count_given} capped to ${DISASM_MAX_COUNT}".clone()
     } else {
         ""
     }
-    let cycle: u64 = core.insn_count
+    let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
     let hash: str = state_bytes_hash(raw.view_of())
     save_state(root, name, raw.view_of())?
@@ -2666,6 +2861,7 @@ pub fn op_disassemble(root: str, opts: DisassembleOptions) -> DisassembleOpResul
         next: next,
     }
 }
+
 
 // ---------------------------------------------------------------------------
 // breakpoint
@@ -2693,9 +2889,8 @@ pub fn op_breakpoint(root: str, opts: BreakpointOptions) -> BreakpointOpResult n
     defer std.sys.Fs.Lock.release(move lock)
     let data: SessionData = load_session_data(root, name)?
     let meta: SessionMeta = data.meta
-    let core: cpu.Cpu = data.state.core
     let raw: Vec<u8> = data.state_raw
-    let cycle: u64 = core.insn_count
+    let cycle: u64 = data.state.machine.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
     let action: str = "list"
     let removed: u64 = 0u64
@@ -2876,6 +3071,673 @@ pub fn op_breakpoint(root: str, opts: BreakpointOptions) -> BreakpointOpResult n
         profile: meta.profile,
         state_hash: hash,
         next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PNG encoding (minimal deterministic stored-deflate writer, no host deps).
+
+fn png_crc_update(crc_in: u32, data: [u8]) -> u32 {
+    let crc: u32 = crc_in
+    let i: u64 = 0u64
+    while i < data.len() {
+        crc = crc ^ data[i].to_u32()
+        let b: u32 = 0u32
+        while b < 8u32 {
+            if (crc & 1u32) != 0u32 {
+                crc = (crc >> 1u32) ^ 0xEDB88320u32
+            } else {
+                crc = crc >> 1u32
+            }
+            b = b + 1u32
+        }
+        i = i + 1u64
+    }
+    crc
+}
+
+fn png_push_be32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte((v & 0xFFu32).to_u8())
+}
+
+fn png_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    let kb: Vec<u8> = std.bytes.of_str(kind)
+    png_push_be32(mut out, data.len().to_u32())
+    out.push_bytes(kb.view_of())
+    let crc0: u32 = png_crc_update(0xFFFFFFFFu32, kb.view_of())
+    let crc1: u32 = png_crc_update(crc0, data)
+    out.push_bytes(data)
+    png_push_be32(mut out, crc1 ^ 0xFFFFFFFFu32)
+}
+
+fn png_adler32(data: [u8]) -> u32 {
+    let s1: u64 = 1u64
+    let s2: u64 = 0u64
+    let i: u64 = 0u64
+    while i < data.len() {
+        s1 = (s1 + data[i].to_u64()) % 65521u64
+        s2 = (s2 + s1) % 65521u64
+        i += 1u64
+    }
+    ((s2 << 16u64) | s1).to_u32()
+}
+
+/// Encode the 240x240 RGBA framebuffer as a deterministic PNG.
+pub fn encode_screen_png(m: Machine) -> Vec<u8> {
+    let rgba: Vec<u8> = m.screen_rgba()
+    let stride: u64 = 240u64 * 4u64
+    let raw: Vec<u8> = Vec.with_capacity<u8>(240u64 * (1u64 + stride))
+    let y: u64 = 0u64
+    while y < 240u64 {
+        raw.push(0u8)
+        let base: u64 = y * stride
+        let x: u64 = 0u64
+        while x < stride {
+            raw.push(rgba[base + x])
+            x += 1u64
+        }
+        y += 1u64
+    }
+    let zl = std.bytes.Bytes.new()
+    zl.push_byte(0x78u8)
+    zl.push_byte(0x01u8)
+    let total: u64 = raw.len()
+    let off: u64 = 0u64
+    while off < total {
+        let remain: u64 = total - off
+        let chunk: u64 = if remain > 65535u64 { 65535u64 } else { remain }
+        let is_final: bool = off + chunk >= total
+        zl.push_byte(if is_final { 1u8 } else { 0u8 })
+        let len16: u16 = chunk.to_u16()
+        zl.push_byte((len16 & 0xFFu16).to_u8())
+        zl.push_byte(((len16 >> 8u16) & 0xFFu16).to_u8())
+        let nlen: u16 = len16 ^ 0xFFFFu16
+        zl.push_byte((nlen & 0xFFu16).to_u8())
+        zl.push_byte(((nlen >> 8u16) & 0xFFu16).to_u8())
+        zl.push_bytes(raw.view_of()[off..off + chunk])
+        off += chunk
+    }
+    png_push_be32(mut zl, png_adler32(raw.view_of()))
+    let zbytes: Vec<u8> = std.bytes.Bytes.into_vec(move zl)
+
+    let out = std.bytes.Bytes.new()
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    let si: u64 = 0u64
+    while si < 8u64 {
+        out.push_byte(sig[si])
+        si += 1u64
+    }
+    let ihdr = std.bytes.Bytes.new()
+    png_push_be32(mut ihdr, 240u32)
+    png_push_be32(mut ihdr, 240u32)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    let ihdr_v: Vec<u8> = std.bytes.Bytes.into_vec(move ihdr)
+    png_chunk(mut out, "IHDR", ihdr_v.view_of())
+    png_chunk(mut out, "IDAT", zbytes.view_of())
+    png_chunk(mut out, "IEND", Vec.new<u8>().view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Input spec parsing (fm1-emu script syntax plus control names).
+
+pub struct ParsedInput {
+    pub cycle: u64
+    pub kind: u8
+    pub arg: u32
+    pub arg2: i32
+    pub kind_name: str
+    pub detail: str
+}
+
+fn input_key_id(raw: str) -> Option<u8> {
+    let up: str = raw
+    // uppercase ASCII copy
+    let ub = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < up.len() {
+        let b: u8 = up.byte(i)
+        if b >= 97u8 && b <= 122u8 {
+            ub.push_byte(b - 32u8)
+        } else {
+            ub.push_byte(b)
+        }
+        i += 1u64
+    }
+    let n: str = ub.to_str() ?? ""
+    if n == "OCT-" || n == "OCTDN" || n == "OCT_DN" { return .Some(0u8) }
+    if n == "OCT+" || n == "OCTUP" || n == "OCT_UP" { return .Some(1u8) }
+    if n == "FX" { return .Some(2u8) }
+    if n == "SEL" || n == "SCL" { return .Some(3u8) }
+    if n == "ENV" { return .Some(4u8) }
+    if n == "LFO" { return .Some(5u8) }
+    if n == "EDIT" { return .Some(6u8) }
+    if n == "GLO" { return .Some(7u8) }
+    if n == "HOME" { return .Some(8u8) }
+    if n == "SAVE" { return .Some(9u8) }
+    if n == "ARP" { return .Some(10u8) }
+    if n == "SEQ" { return .Some(11u8) }
+    if n == "PLAY" { return .Some(12u8) }
+    if n == "REC" { return .Some(13u8) }
+    if n.starts_with("K") {
+        let rest: str = n[1..n.len()]
+        match parse_u64_dec(rest) {
+            .Some(k) => {
+                if k < 41u64 { return .Some(k.to_u8()) } else { return .None }
+            }
+            .None => { return .None }
+        }
+    }
+    if n.starts_with("N") {
+        let rest: str = n[1..n.len()]
+        match parse_u64_dec(rest) {
+            .Some(k) => {
+                if k < 27u64 { return .Some((14u64 + k).to_u8()) } else { return .None }
+            }
+            .None => { return .None }
+        }
+    }
+    if n.is_empty() {
+        return .None
+    }
+    let b0: u8 = n.byte(0u64)
+    let base: i64 = if b0 == 67u8 { 0i64 }
+        else if b0 == 68u8 { 2i64 }
+        else if b0 == 69u8 { 4i64 }
+        else if b0 == 70u8 { 5i64 }
+        else if b0 == 71u8 { 7i64 }
+        else if b0 == 65u8 { 9i64 }
+        else if b0 == 66u8 { 11i64 }
+        else { return .None }
+    let at: u64 = 1u64
+    let acc: i64 = 0i64
+    if at < n.len() {
+        let b1: u8 = n.byte(at)
+        if b1 == 35u8 {
+            acc = 1i64
+            at += 1u64
+        } else if b1 == 66u8 && at + 1u64 < n.len() {
+            acc = -1i64
+            at += 1u64
+        }
+    }
+    let oct_s: str = n[at..n.len()]
+    match parse_u64_dec(oct_s) {
+        .Some(o) => {
+            let oct: i64 = o.to_i64()
+            let midi: i64 = (oct + 1i64) * 12i64 + base + acc
+            let k: i64 = midi - 53i64
+            if k >= 0i64 && k < 27i64 {
+                .Some((14i64 + k).to_u8())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+fn input_encoder_id(raw: str) -> Option<u8> {
+    let up = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        if b >= 97u8 && b <= 122u8 { up.push_byte(b - 32u8) } else { up.push_byte(b) }
+        i += 1u64
+    }
+    let n: str = up.to_str() ?? ""
+    if n == "SELECT" { return .Some(0u8) }
+    if n == "ALGO" || n == "ALGORITHM" { return .Some(1u8) }
+    if n == "K1" { return .Some(2u8) }
+    if n == "K2" { return .Some(3u8) }
+    if n == "K3" { return .Some(4u8) }
+    if n == "K4" { return .Some(5u8) }
+    if n == "PRESET" || n == "PRESETS" { return .Some(6u8) }
+    if n.starts_with("ENC") {
+        let rest: str = n[3..n.len()]
+        match parse_u64_dec(rest) {
+            .Some(x) => { if x < 7u64 { return .Some(x.to_u8()) } else { return .None } }
+            .None => { return .None }
+        }
+    }
+    if n.starts_with("E") && n.len() > 1u64 {
+        let rest: str = n[1..n.len()]
+        match parse_u64_dec(rest) {
+            .Some(x) => { if x < 7u64 { return .Some(x.to_u8()) } else { return .None } }
+            .None => { return .None }
+        }
+    }
+    .None
+}
+
+fn parse_i32_text(s: str) -> Option<i32> {
+    if s.is_empty() {
+        return .None
+    }
+    let neg: bool = false
+    let t: str = s
+    if t.byte(0u64) == 45u8 {
+        neg = true
+        t = t[1..t.len()]
+    } else if t.byte(0u64) == 43u8 {
+        t = t[1..t.len()]
+    }
+    match parse_u64_dec(t) {
+        .Some(v) => {
+            if v > 2147483647u64 { return .None }
+            if neg { .Some((0i64 - v.to_i64()).to_i32()) } else { .Some(v.to_i32()) }
+        }
+        .None => .None,
+    }
+}
+
+fn push_key_events(mut out: Vec<ParsedInput>, raw_key: str, c0: u64, c1: Option<u64>) -> bool {
+    let key_part: str = raw_key
+    let release: bool = false
+    if key_part.ends_with("^") {
+        release = true
+        key_part = key_part[0..key_part.len() - 1u64]
+    }
+    // optional @velocity suffix
+    let at_i: u64 = key_part.find("@") ?? key_part.len()
+    let name: str = if at_i < key_part.len() { key_part[0..at_i] } else { key_part }
+    let id_opt: Option<u8> = input_key_id(name)
+    match id_opt {
+        .Some(id) => {
+            if c1 is .Some(up_c) {
+                if !release {
+                    out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_DOWN, arg: id.to_u32(), arg2: 0i32, kind_name: "key_down", detail: "key $id down".clone() })
+                    out.push(ParsedInput { cycle: up_c, kind: INPUT_KEY_UP, arg: id.to_u32(), arg2: 0i32, kind_name: "key_up", detail: "key $id up".clone() })
+                }
+            } else if release {
+                out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_UP, arg: id.to_u32(), arg2: 0i32, kind_name: "key_up", detail: "key $id up".clone() })
+            } else {
+                out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_DOWN, arg: id.to_u32(), arg2: 0i32, kind_name: "key_down", detail: "key $id down".clone() })
+            }
+            true
+        }
+        .None => false,
+    }
+}
+
+fn parse_input_spec(spec: str, now_cycle: u64) -> Option<Vec<ParsedInput>> {
+    let out = Vec.new<ParsedInput>()
+    let body: str = spec
+    let c0: u64 = now_cycle
+    let c1: Option<u64> = .None
+    let colon: u64 = spec.find(":") ?? spec.len()
+    if colon > 0u64 && colon < spec.len() {
+        let head: str = spec[0..colon]
+        let is_time: bool = head.byte(0u64) >= 48u8 && head.byte(0u64) <= 57u8
+        if is_time {
+            body = spec[colon + 1u64..spec.len()]
+            let dash: u64 = head.find("-") ?? head.len()
+            if dash < head.len() {
+                let a: str = head[0..dash]
+                let b: str = head[dash + 1u64..head.len()]
+                match parse_u64_dec(a) {
+                    .Some(ms0) => { c0 = ms0 * CYCLES_PER_MS }
+                    .None => { return .None }
+                }
+                match parse_u64_dec(b) {
+                    .Some(ms1) => { c1 = .Some(ms1 * CYCLES_PER_MS) }
+                    .None => { return .None }
+                }
+            } else {
+                match parse_u64_dec(head) {
+                    .Some(ms0) => { c0 = ms0 * CYCLES_PER_MS }
+                    .None => { return .None }
+                }
+            }
+        }
+    }
+    // MIDI: m<hex> or midi:<hex>
+    if body.starts_with("midi:") {
+        let hex: str = body[5..body.len()]
+        match parse_hex_bytes(hex) {
+            .Some(bytes) => {
+                let n: u64 = bytes.len()
+                let k: u64 = 0u64
+                while k < n {
+                    out.push(ParsedInput { cycle: c0, kind: INPUT_MIDI, arg: bytes[k].to_u32(), arg2: 0i32, kind_name: "midi", detail: "midi byte 0x${hex_width(bytes[k].to_u64(), 2u64)}".clone() })
+                    k += 1u64
+                }
+                return .Some(out)
+            }
+            .None => { return .None }
+        }
+    }
+    if body.len() >= 2u64 && body.byte(0u64) == 109u8 {
+        // m903c64 form
+        let hex: str = body[1..body.len()]
+        let is_hex: bool = hex.len() > 0u64 && (hex.len() & 1u64) == 0u64
+        let all_hex: bool = is_hex
+        let hi: u64 = 0u64
+        while hi < hex.len() {
+            let hb: u8 = hex.byte(hi)
+            let ok: bool = (hb >= 48u8 && hb <= 57u8) || (hb >= 97u8 && hb <= 102u8) || (hb >= 65u8 && hb <= 70u8)
+            if !ok { all_hex = false; break }
+            hi += 1u64
+        }
+        if all_hex {
+            match parse_hex_bytes(hex) {
+                .Some(bytes) => {
+                    let n: u64 = bytes.len()
+                    let k: u64 = 0u64
+                    while k < n {
+                        out.push(ParsedInput { cycle: c0, kind: INPUT_MIDI, arg: bytes[k].to_u32(), arg2: 0i32, kind_name: "midi", detail: "midi byte 0x${hex_width(bytes[k].to_u64(), 2u64)}".clone() })
+                        k += 1u64
+                    }
+                    return .Some(out)
+                }
+                .None => { return .None }
+            }
+        }
+    }
+    // pot:VALUE
+    let pot_colon: u64 = body.find(":") ?? body.len()
+    if pot_colon < body.len() {
+        let who: str = body[0..pot_colon]
+        if who == "pot" || who == "POT" {
+            let val_s: str = body[pot_colon + 1u64..body.len()]
+            match parse_u64_dec(val_s) {
+                .Some(v) => {
+                    if v > 1023u64 { return .None }
+                    out.push(ParsedInput { cycle: c0, kind: INPUT_POT, arg: v.to_u32(), arg2: 0i32, kind_name: "pot", detail: "pot $v".clone() })
+                    return .Some(out)
+                }
+                .None => { return .None }
+            }
+        }
+        // encoder: <name>:<clicks> (e6:-12, enc6:+3, SELECT:+1)
+        match input_encoder_id(who) {
+            .Some(eid) => {
+                let clicks_s: str = body[pot_colon + 1u64..body.len()]
+                match parse_i32_text(clicks_s) {
+                    .Some(cl) => {
+                        out.push(ParsedInput { cycle: c0, kind: INPUT_ENCODER, arg: eid.to_u32(), arg2: cl, kind_name: "encoder", detail: "encoder $eid delta $cl".clone() })
+                        return .Some(out)
+                    }
+                    .None => { return .None }
+                }
+            }
+            .None => {}
+        }
+        // Unknown colon form; fall through to key (will fail).
+    }
+    // key / button
+    if push_key_events(mut out, body, c0, c1) {
+        .Some(out)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// screen / input / audio / explain operations.
+
+pub fn op_screen(root: str, opts: ScreenOptions) -> ScreenResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let m: Machine = data.state.machine
+    let raw: Vec<u8> = data.state_raw
+    let h64: u64 = m.screen_hash()
+    let hash: str = "0x${hex_width(h64, 16u64)}"
+    let changed: bool = hash != meta.last_screen_hash
+    let png: Vec<u8> = encode_screen_png(m)
+    let path: str = if opts.has_out {
+        opts.out.clone()
+    } else {
+        let odir: str = out_dir(root, name)?
+        sjoin(odir, "screen.png")
+    }
+    fs_write_atomic(path, png.view_of(), "screen PNG")?
+    meta.last_screen_hash = hash.clone()
+    save_meta(root, name, meta)?
+    save_state(root, name, raw.view_of())?
+    let cycle: u64 = m.cycle()
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let line: str = log_line(cycle, "screen", "path=${path} hash=${hash} changed=$changed")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("input 2000:C4")
+    next.push("run --ms 3000")
+    next.push("audio")
+    ScreenResult {
+        session: name.clone(),
+        path: path,
+        hash: hash,
+        changed: changed,
+        dirty: m.bus.board.screen.dirty,
+        width: 240u64,
+        height: 240u64,
+        frames: m.bus.board.screen.frames,
+        revision: m.bus.board.screen.revision,
+        display_on: m.bus.board.screen.display_on,
+        lit: m.display_lit(),
+        cycle: cycle,
+        ms: ms,
+        profile: meta.profile,
+        state_hash: state_bytes_hash(raw.view_of()),
+        next: next,
+    }
+}
+
+@overflow(wrap)
+pub fn op_input(root: str, opts: InputOptions) -> InputResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let profile: u8 = data.state.profile
+    let m: Machine = data.state.machine
+    let now_cycle: u64 = m.cycle()
+    let items = Vec.new<InputItem>()
+    let spec_i: u64 = 0u64
+    let scheduled_total: u64 = 0u64
+    while spec_i < opts.specs.len() {
+        let spec: str = opts.specs[spec_i]
+        match parse_input_spec(spec, now_cycle) {
+            .Some(evs) => {
+                let ev_j: u64 = 0u64
+                while ev_j < evs.len() {
+                    let ev: ParsedInput = evs[ev_j]
+                    let _seq: u64 = m.schedule_event(ev.cycle, ev.kind, ev.arg, ev.arg2)
+                    scheduled_total += 1u64
+                    ev_j += 1u64
+                }
+                items.push(InputItem {
+                    spec: spec.clone(),
+                    cycle: if evs.len() > 0u64 { evs[0].cycle } else { now_cycle },
+                    kind: if evs.len() > 0u64 { evs[0].kind_name.clone() } else { "" },
+                    detail: if evs.len() > 0u64 { evs[0].detail.clone() } else { "" },
+                    count: evs.len(),
+                })
+                let line: str = log_line(now_cycle, "input", "spec=${spec} events=${evs.len()}")
+                append_log(root, name, line)?
+            }
+            .None => {
+                fail OpError.Fail {
+                    code: 2u8,
+                    message: "invalid input spec '$spec'; expected ms:KEY (C4, F#3, PLAY), ms:KEY^, ms:KEY@VEL, ms:eN:CLICKS, ms:pot:V, ms:mHEX or ms:midi:HEX; keys F3..G5 and buttons OCT-, OCT+, FX, SEL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC",
+                }
+            }
+        }
+        spec_i += 1u64
+    }
+    m.apply_due_events()
+    // Count how many of the just-scheduled events applied and how many remain pending.
+    let applied_n: u64 = m.events.len() - count_unapplied(m.events.view_of())
+    let pending_n: u64 = count_unapplied(m.events.view_of())
+    let new_applied: u64 = if applied_n > 0u64 { applied_n } else { 0u64 }
+    let pc_now: u32 = m.cpu.pc
+    let cycle_now: u64 = m.cycle()
+    let new_state: MachineState = MachineState {
+        machine: m,
+        profile: profile,
+        halt_code: HALT_RUNNING,
+        halt_pc: pc_now,
+    }
+    let bytes: Vec<u8> = encode_machine_state(new_state)
+    let hash: str = state_bytes_hash(bytes.view_of())
+    save_state(root, name, bytes.view_of())?
+    save_meta(root, name, meta)?
+    let cycle: u64 = cycle_now
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let next = Vec.new<str>()
+    next.push("run --ms 1000")
+    next.push("state")
+    next.push("screen")
+    InputResult {
+        session: name.clone(),
+        scheduled: scheduled_total,
+        pending: pending_n,
+        applied: new_applied,
+        items: items,
+        cycle: cycle,
+        ms: ms,
+        profile: if profile == 1u8 { PROFILE_DEVICE.clone() } else { PROFILE_COMPAT_240.clone() },
+        state_hash: hash,
+        next: next,
+    }
+}
+
+fn count_unapplied(events: [InputEvent]) -> u64 {
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < events.len() {
+        if !events[i].applied {
+            n += 1u64
+        }
+        i += 1u64
+    }
+    n
+}
+
+@overflow(wrap)
+pub fn op_audio(root: str, opts: AudioOptions) -> AudioResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let m: Machine = data.state.machine
+    let raw: Vec<u8> = data.state_raw
+    let cycle: u64 = m.cycle()
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let a: board.Audio = m.bus.board.audio
+    let peak: f64 = a.peak.to_f64() / 8388608.0
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let line: str = log_line(cycle, "audio", "peak=${peak} dropouts=${a.dropouts} halves=${a.halves}")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("run --ms 1000")
+    next.push("screen")
+    next.push("state")
+    AudioResult {
+        session: name.clone(),
+        window_ms: opts.window_ms,
+        peak: peak,
+        peak_raw: a.peak,
+        dropouts: a.dropouts,
+        halves: a.halves,
+        words: a.total_words,
+        overwritten: a.overwritten,
+        rate_hz: 44117u64,
+        cycle: cycle,
+        ms: ms,
+        profile: meta.profile,
+        state_hash: state_bytes_hash(raw.view_of()),
+        next: next,
+    }
+}
+
+pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let m: Machine = data.state.machine
+    let raw: Vec<u8> = data.state_raw
+    let cycle: u64 = m.cycle()
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let stopped: str = if !meta.last_stopped.is_empty() {
+        meta.last_stopped.clone()
+    } else if data.state.halt_code == HALT_UNKNOWN {
+        "unknown_instruction"
+    } else if data.state.halt_code == HALT_GAP {
+        "unimplemented"
+    } else if data.state.halt_code == HALT_FAULT {
+        "fault"
+    } else if data.state.halt_code == HALT_TRUNCATED {
+        "truncated"
+    } else {
+        "limit_guest"
+    }
+    let evidence = Vec.new<str>()
+    evidence.push("pc=${hex32(m.cpu.pc)} cycle=$cycle (${ms} ms) halt_code=${data.state.halt_code}".clone())
+    evidence.push("unknown_accesses=${m.unknown_count()}".clone())
+    if m.unknown_count() > 0u64 {
+        evidence.push("first unknown access: ${m.unknown_first()}".clone())
+    }
+    evidence.push("irq_count=${m.irq_count} last_irq=${m.last_irq} resets=${m.bus.chip.resets}".clone())
+    evidence.push("screen_hash=0x${hex_width(m.screen_hash(), 16u64)} display_on=${m.bus.board.screen.display_on} lit=${m.display_lit()}".clone())
+    evidence.push("audio_peak=${m.bus.board.audio.peak.to_f64() / 8388608.0} dropouts=${m.bus.board.audio.dropouts} halves=${m.bus.board.audio.halves}".clone())
+    if m.cpu.exceptions.len() > 0u64 {
+        let e: cpu.PendingException = m.cpu.exceptions[0]
+        evidence.push("pending exception: ${exception_name(e.kind)} ${exception_reason(e)}".clone())
+    }
+    let summary: str = if stopped == "fault" {
+        if m.unknown_count() > 0u64 {
+            "Machine faulted: ${m.unknown_first()} at pc ${hex32(m.cpu.pc)}."
+        } else {
+            "Machine faulted at pc ${hex32(m.cpu.pc)} (halt_pc ${hex32(data.state.halt_pc)}). Inspect state, disassemble and exceptions."
+        }
+    } else if stopped == "watchdog_reset" {
+        "Machine reset by the chip (last reset cause ${m.bus.chip.reset_cause}, resets=${m.bus.chip.resets}) at pc ${hex32(m.cpu.pc)}."
+    } else if stopped == "unknown_instruction" {
+        "Stopped on an unknown instruction at pc ${hex32(data.state.halt_pc)}."
+    } else if stopped == "unimplemented" {
+        "Stopped on an emulator gap (unimplemented instruction form) at pc ${hex32(data.state.halt_pc)}."
+    } else {
+        "Last stop was '$stopped' at pc ${hex32(m.cpu.pc)}; no fault is recorded."
+    }
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let line: str = log_line(cycle, "explain", "stopped=$stopped")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("state")
+    next.push("disassemble")
+    next.push("run --ms 1000")
+    ExplainResult {
+        session: name.clone(),
+        stopped: stopped,
+        pc: hex32(m.cpu.pc),
+        cycle: cycle,
+        ms: ms,
+        summary: summary,
+        evidence: evidence,
+        next: next,
+        profile: meta.profile,
+        state_hash: state_bytes_hash(raw.view_of()),
     }
 }
 
@@ -3283,6 +4145,160 @@ pub fn close_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 emit_json<CloseResult>(res)
             } else {
                 let _ = say(human_close(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub const SCREEN_USAGE: str = "usage: fm1 screen [--session S] [--out FILE] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --out FILE           write the 240x240 RGBA PNG here (default .fm1/<S>/out/screen.png)\n  --json               print one JSON object\n  --help, -h           show this help\nWrites a deterministic PNG of the ST7789 framebuffer; state_hash is unchanged.\n"
+
+pub const INPUT_USAGE: str = "usage: fm1 input [--session S] SPEC... [--json]\n  SPEC                 fm1-emu script syntax: 2000:C4 (press), 2500:C4^ (release), 2000:C4@90 (velocity),\n                       600:e6:-12 (encoder), 500:pot:800 (master pot), 2000:m903c64 (MIDI bytes),\n                       or an untimed control/key name applied now (C4, F#3, PLAY, OCT- ...)\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nTimed specs are guest milliseconds from session start and are stored in the machine state.\n"
+
+pub const AUDIO_USAGE: str = "usage: fm1 audio [--session S] [--ms N] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --ms N               optional guest time window label echoed in the result\n  --json               print one JSON object\n  --help, -h           show this help\nReports peak, dropouts, halves, captured words and overflow of the ALNK0 audio sink.\n"
+
+pub const EXPLAIN_USAGE: str = "usage: fm1 explain [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nExplains why the machine last stopped, with evidence from the current state.\n"
+
+pub fn human_screen(r: ScreenResult) -> str {
+    let s: str = "screen ${r.session} ${r.width}x${r.height}: hash ${r.hash} changed=${r.changed} lit=${r.lit} frames=${r.frames} revision=${r.revision}\n"
+    s.push("path: ${r.path}\n")
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn human_input(r: InputResult) -> str {
+    let s: str = "input ${r.session}: scheduled=${r.scheduled} applied=${r.applied} pending=${r.pending}\n"
+    let i: u64 = 0u64
+    while i < r.items.len() {
+        let it: InputItem = r.items[i]
+        s.push("  ${it.spec}: ${it.kind} cycle=${it.cycle} events=${it.count}\n")
+        i += 1u64
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn human_audio(r: AudioResult) -> str {
+    let s: str = "audio ${r.session}: peak=${r.peak} (raw ${r.peak_raw}) dropouts=${r.dropouts} halves=${r.halves} words=${r.words} overwritten=${r.overwritten}\n"
+    s.push("rate: ${r.rate_hz} Hz, cycle: ${r.cycle} (${r.ms} ms)\n")
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn human_explain(r: ExplainResult) -> str {
+    let s: str = "explain ${r.session}: ${r.stopped} at ${r.pc}\n"
+    s.push("${r.summary}\n")
+    let i: u64 = 0u64
+    while i < r.evidence.len() {
+        s.push("  - ${r.evidence[i]}\n")
+        i += 1u64
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn screen_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_screen_args(args) {
+        ScreenParse.Help => {
+            let _ = say(SCREEN_USAGE)
+            0u8
+        }
+        ScreenParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 screen: $message")
+            std.sys.Stdio.eprintln(SCREEN_USAGE)
+            2u8
+        }
+        ScreenParse.Go { options } => {
+            let json: bool = options.json
+            let res: ScreenResult = try { op_screen(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 screen: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<ScreenResult>(res)
+            } else {
+                let _ = say(human_screen(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn input_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_input_args(args) {
+        InputParse.Help => {
+            let _ = say(INPUT_USAGE)
+            0u8
+        }
+        InputParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 input: $message")
+            std.sys.Stdio.eprintln(INPUT_USAGE)
+            2u8
+        }
+        InputParse.Go { options } => {
+            let json: bool = options.json
+            let res: InputResult = try { op_input(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 input: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<InputResult>(res)
+            } else {
+                let _ = say(human_input(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn audio_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_audio_args(args) {
+        AudioParse.Help => {
+            let _ = say(AUDIO_USAGE)
+            0u8
+        }
+        AudioParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 audio: $message")
+            std.sys.Stdio.eprintln(AUDIO_USAGE)
+            2u8
+        }
+        AudioParse.Go { options } => {
+            let json: bool = options.json
+            let res: AudioResult = try { op_audio(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 audio: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<AudioResult>(res)
+            } else {
+                let _ = say(human_audio(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn explain_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_explain_args(args) {
+        SimpleParse.Help => {
+            let _ = say(EXPLAIN_USAGE)
+            0u8
+        }
+        SimpleParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 explain: $message")
+            std.sys.Stdio.eprintln(EXPLAIN_USAGE)
+            2u8
+        }
+        SimpleParse.Go { options } => {
+            let json: bool = options.json
+            let res: ExplainResult = try { op_explain(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 explain: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<ExplainResult>(res)
+            } else {
+                let _ = say(human_explain(res))
             }
             0u8
         }
