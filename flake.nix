@@ -63,8 +63,9 @@
     in
     {
       packages = forEach (
-        pkgs: system: {
-          default = blood-nix.lib.${system}.mkBloodPackage {
+        pkgs: system:
+        let
+          fm1 = blood-nix.lib.${system}.mkBloodPackage {
             pname = "fm1-emulator";
             version = "0.1.0";
             src = ./.;
@@ -75,6 +76,35 @@
             # `pkgCacheHash = pkgs.lib.fakeHash;`, then paste the hash Nix prints.
             # pkgCacheHash = "sha256-…";
           };
+          firmware-blink = pkgs.stdenvNoCC.mkDerivation {
+            pname = "fm1-firmware-blink";
+            version = "0.1.0";
+            src = ./.;
+            nativeBuildInputs = [
+              fm1
+              blood-nix.packages.${system}.blood
+              (pi32v2Llvm system)
+            ];
+            buildPhase = ''
+              runHook preBuild
+              export HOME=$TMPDIR
+              export BLOOD_CACHE_DIR=$TMPDIR/blood-cache
+              export BLOOD_OFFLINE=1
+              export BLOOD_TOOLCHAIN=local
+              fm1 fw build firmware.blink.entry --out "$TMPDIR/fwout" --fwsc \
+                --blood ${blood-nix.packages.${system}.blood}/bin/blood \
+                --toolchain ${pi32v2Llvm system}
+              mkdir -p "$out"
+              cp "$TMPDIR/fwout/fw.elf" "$TMPDIR/fwout/fw.bin" "$TMPDIR/fwout/fw.fwsc" "$out/"
+              runHook postBuild
+            '';
+            dontInstall = true;
+            dontFixup = true;
+          };
+        in
+        {
+          default = fm1;
+          inherit firmware-blink;
           pi32v2-llvm = pi32v2Llvm system;
         }
       );
