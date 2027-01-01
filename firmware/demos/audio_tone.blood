@@ -1,0 +1,75 @@
+namespace firmware.demos.audio_tone
+
+// FM-1 hardware demo: ALNK0 stereo DMA double buffer playing a ~2.2 kHz
+// square wave.  Two halves of 64 32-bit stereo words (32 stereo frames) live
+// in RAM; the firmware polls the half-complete pending bit and refills the
+// half that just played with the next 32 frames, so no half repeats and the
+// board counts zero dropouts.
+
+// One stereo frame (2 words) of a 20-frame square wave at 24-bit amplitude
+// 0x400000 (half scale).  Both channels carry the same sample.
+fn frame_word(frame: u32) -> u32 {
+    let phase: u32 = frame % 20u32
+    if phase < 10u32 {
+        0x00400000u32 // +0x400000 in the low 24 bits
+    } else {
+        0x00C00000u32 // -0x400000 in the low 24 bits
+    }
+}
+
+// Fill one 64-word half buffer (32 frames starting at start_frame).
+@overflow(wrap)
+fn fill_half(addr: u32, start_frame: u32, frames: u32) needs { firmware.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < frames {
+        let w: u32 = frame_word(start_frame + i)
+        let at: u32 = addr + i * 8u32
+        firmware.mmio.poke32(at, w)
+        firmware.mmio.poke32(at + 4u32, w)
+        i = i + 1u32
+    }
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let base: u32 = 0x01C50000u32
+        let len_words: u32 = 64u32
+        let half_bytes: u32 = len_words * 4u32
+        let frames: u32 = len_words / 2u32
+
+        // Initial contents for halves A (0..31) and B (32..63).
+        fill_half(base, 0u32, frames)
+        fill_half(base + half_bytes, 32u32, frames)
+
+        firmware.mmio.poke32(0x00012E04u32, 0x5000u32) // CON1: channel 3
+        firmware.mmio.poke32(0x00012E0Cu32, 0x83u32)   // CON3: 24-bit stereo
+        firmware.mmio.poke32(0x00012E1Cu32, base)      // ADR
+        firmware.mmio.poke32(0x00012E20u32, len_words) // LEN words per half
+        firmware.mmio.poke32(0x00012E08u32, 0x08u32)   // clear pending
+        firmware.mmio.barrier()
+        firmware.mmio.poke32(0x00012E00u32, 0x800u32)  // CON0: enable DMA
+
+        let next_frame: u32 = frames * 2u32 // 64: frames after A and B
+        let which: u32 = 0u32 // which half just finished (A first)
+        while true {
+            if (firmware.mmio.peek32(0x00012E08u32) & 0x80u32) != 0u32 {
+                firmware.mmio.poke32(0x00012E08u32, 0x08u32) // ack
+                let addr: u32 = base + which * half_bytes
+                fill_half(addr, next_frame, frames)
+                next_frame = next_frame + frames
+                which = which ^ 1u32
+            }
+        }
+    }
+    0u8
+}
+
+test "tone frame square wave and amplitude" {
+    assert frame_word(0u32) == 0x00400000u32
+    assert frame_word(9u32) == 0x00400000u32
+    assert frame_word(10u32) == 0x00C00000u32
+    assert frame_word(19u32) == 0x00C00000u32
+    assert frame_word(20u32) == 0x00400000u32
+}

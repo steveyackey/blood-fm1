@@ -1,0 +1,164 @@
+namespace firmware.demos.led_blink
+
+// FM-1 hardware demo: key-matrix scan through the two 74HC595 column shift
+// registers (PA4 SER, PA3 SRCLK, PA1 RCLK) with row inputs (PA0, PA5..PA8,
+// PB7) and column/row multiplexed LEDs (PA9, PA10, PH6, PH9).
+//
+// When no key is held the LED lines show a 4-row chaser; a held key lights its
+// own LED and its control id (1-based) is published in RAM at 0x01C48000 so a
+// debugger/CLI can read it.  Scan count is at 0x01C48004.
+
+// KEYMAP rows 1..4, columns 0..10; 0xFFFF means no key at that matrix cell.
+@overflow(wrap)
+fn key_at(row: u32, col: u32) -> u32 {
+    if row == 1u32 {
+        if col == 0u32 { 5u32 } else if col == 1u32 { 11u32 }
+        else if col == 2u32 { 4u32 } else if col == 3u32 { 10u32 }
+        else if col == 4u32 { 3u32 } else if col == 5u32 { 9u32 }
+        else if col == 6u32 { 2u32 } else if col == 7u32 { 8u32 }
+        else { 0xFFFFu32 }
+    } else if row == 2u32 {
+        if col == 0u32 { 34u32 } else if col == 1u32 { 35u32 }
+        else if col == 2u32 { 36u32 } else if col == 3u32 { 37u32 }
+        else if col == 4u32 { 38u32 } else if col == 5u32 { 40u32 }
+        else if col == 6u32 { 39u32 } else if col == 7u32 { 13u32 }
+        else if col == 8u32 { 7u32 } else if col == 9u32 { 6u32 }
+        else if col == 10u32 { 12u32 } else { 0xFFFFu32 }
+    } else if row == 3u32 {
+        if col < 11u32 { 23u32 + col } else { 0xFFFFu32 }
+    } else if row == 4u32 {
+        if col == 0u32 { 0u32 } else if col == 1u32 { 1u32 }
+        else if col == 2u32 { 15u32 } else if col == 3u32 { 14u32 }
+        else if col == 4u32 { 17u32 } else if col == 5u32 { 16u32 }
+        else if col == 6u32 { 19u32 } else if col == 7u32 { 18u32 }
+        else if col == 8u32 { 20u32 } else if col == 9u32 { 21u32 }
+        else if col == 10u32 { 22u32 } else { 0xFFFFu32 }
+    } else {
+        0xFFFFu32
+    }
+}
+
+// One 16-bit 74HC595 word, MSB first: PA4 is SER, PA3 rising edge shifts.
+@overflow(wrap)
+fn shift_word(word: u32) needs { firmware.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let bit: u32 = (word >> (15u32 - i)) & 1u32
+        let ser: u32 = bit << 4u32
+        firmware.mmio.poke32(0x00050000u32, ser) // PA3 low, SER set
+        firmware.mmio.poke32(0x00050000u32, ser | 8u32) // PA3 rising edge
+        i = i + 1u32
+    }
+    firmware.mmio.poke32(0x00050000u32, 0u32)
+}
+
+// Latch the shifted columns into the 74HC595 outputs with a PA1 pulse.
+fn latch_columns() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x00050000u32, 0u32)
+    firmware.mmio.poke32(0x00050000u32, 2u32)
+    firmware.mmio.poke32(0x00050000u32, 0u32)
+}
+
+// Select one active-low column (bit col clear, all others set).
+fn select_column(col: u32) needs { firmware.mmio.Mmio } {
+    let word: u32 = 0xFFFFu32 ^ (1u32 << col)
+    shift_word(word)
+    latch_columns()
+}
+
+// Busy wait that keeps a real volatile read so it cannot be optimised away.
+@overflow(wrap)
+fn delay(iterations: u32) needs { firmware.mmio.Mmio } {
+    let i: u32 = 0u32
+    let sink: u32 = 0u32
+    while i < iterations {
+        sink = sink ^ firmware.mmio.peek32(0x00050004u32)
+        i = i + 1u32
+    }
+    if sink == 0x12345678u32 {
+        firmware.mmio.poke32(0x01C48008u32, sink)
+    }
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let scans: u32 = 0u32
+        let chase: u32 = 0u32
+        while true {
+            let last: u32 = 0u32
+            let col: u32 = 0u32
+            while col < 11u32 {
+                select_column(col)
+                let pa_in: u32 = firmware.mmio.peek32(0x00050004u32) & 0xFFFFu32
+                let pb_in: u32 = firmware.mmio.peek32(0x00050044u32) & 0xFFu32
+
+                let key: u32 = 0xFFFFu32
+                let key_row: u32 = 0u32
+                if (pa_in & 0x20u32) == 0u32 { // PA5 = row 1
+                    let k: u32 = key_at(1u32, col)
+                    if k != 0xFFFFu32 { key = k; key_row = 1u32 }
+                }
+                if (pa_in & 0x40u32) == 0u32 { // PA6 = row 2
+                    let k: u32 = key_at(2u32, col)
+                    if k != 0xFFFFu32 { key = k; key_row = 2u32 }
+                }
+                if (pa_in & 0x80u32) == 0u32 { // PA7 = row 3
+                    let k: u32 = key_at(3u32, col)
+                    if k != 0xFFFFu32 { key = k; key_row = 3u32 }
+                }
+                if (pa_in & 0x100u32) == 0u32 { // PA8 = row 4
+                    let k: u32 = key_at(4u32, col)
+                    if k != 0xFFFFu32 { key = k; key_row = 4u32 }
+                }
+                let _row5: u32 = pb_in & 0x80u32 // PB7 = row 5 (encoders only)
+
+                let led_row: u32 = 0u32
+                if key != 0xFFFFu32 {
+                    last = key + 1u32
+                    led_row = key_row
+                } else {
+                    led_row = ((chase + col) & 3u32) + 1u32
+                }
+
+                let pa_led: u32 = 0u32
+                let ph_led: u32 = 0u32
+                if led_row == 1u32 {
+                    pa_led = 1u32 << 9u32 // PA9
+                } else if led_row == 2u32 {
+                    pa_led = 1u32 << 10u32 // PA10
+                } else if led_row == 3u32 {
+                    ph_led = 1u32 << 6u32 // PH6
+                } else if led_row == 4u32 {
+                    ph_led = 1u32 << 9u32 // PH9
+                }
+                firmware.mmio.poke32(0x000501C0u32, ph_led)
+                firmware.mmio.poke32(0x00050000u32, pa_led)
+                delay(120u32)
+                firmware.mmio.poke32(0x00050000u32, 0u32)
+                firmware.mmio.poke32(0x000501C0u32, 0u32)
+                col = col + 1u32
+            }
+            scans = scans + 1u32
+            chase = chase + 1u32
+            firmware.mmio.poke32(0x01C48000u32, last)
+            firmware.mmio.poke32(0x01C48004u32, scans)
+        }
+    }
+    0u8
+}
+
+test "key map rows 1 to 4" {
+    assert key_at(1u32, 0u32) == 5u32
+    assert key_at(1u32, 7u32) == 8u32
+    assert key_at(1u32, 8u32) == 0xFFFFu32
+    assert key_at(2u32, 0u32) == 34u32
+    assert key_at(2u32, 10u32) == 12u32
+    assert key_at(3u32, 0u32) == 23u32
+    assert key_at(3u32, 10u32) == 33u32
+    assert key_at(4u32, 0u32) == 0u32
+    assert key_at(4u32, 9u32) == 21u32 // C4
+    assert key_at(4u32, 10u32) == 22u32
+    assert key_at(0u32, 0u32) == 0xFFFFu32
+}

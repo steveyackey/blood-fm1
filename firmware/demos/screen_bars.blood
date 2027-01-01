@@ -1,0 +1,133 @@
+namespace firmware.demos.screen_bars
+
+// FM-1 hardware demo: bring up the ST7789 240x240 panel on SPI1 and draw
+// eight vertical RGB565 colour bars.  Everything goes through firmware.mmio:
+// PC8 (port C bit 8) is the panel D/C line, SPI1 BUF sends command/argument
+// bytes, and SPI1 CNT DMAs the whole framebuffer out of RAM in one go.
+
+@overflow(wrap)
+fn swap16(v: u32) -> u32 {
+    ((v >> 8u32) & 0xFFu32) | ((v & 0xFFu32) << 8u32)
+}
+
+// RGB565 colour of vertical bar x/30 (8 bars, each 30 pixels wide).
+fn bar_color(x: u32) -> u32 {
+    let bar: u32 = x / 30u32
+    if bar == 0u32 {
+        0xFFFFu32 // white
+    } else if bar == 1u32 {
+        0xFFE0u32 // yellow
+    } else if bar == 2u32 {
+        0x07FFu32 // cyan
+    } else if bar == 3u32 {
+        0x07E0u32 // green
+    } else if bar == 4u32 {
+        0xF81Fu32 // magenta
+    } else if bar == 5u32 {
+        0xF800u32 // red
+    } else if bar == 6u32 {
+        0x001Fu32 // blue
+    } else {
+        0xFD20u32 // orange
+    }
+}
+
+// PC8 = panel D/C (0 command, 1 data); PC7 is ignored by the board model.
+fn set_dc(high: bool) needs { firmware.mmio.Mmio } {
+    if high {
+        firmware.mmio.poke32(0x00050080u32, 0x100u32)
+    } else {
+        firmware.mmio.poke32(0x00050080u32, 0u32)
+    }
+}
+
+// SPI1 CON / BAUD: keep IRQ disabled (CON bit 13 clear) so BUF/CNT transfers
+// complete synchronously in the chip model.
+fn spi1_init() needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(0x00011D04u32, 4u32) // BAUD = 4 (60 MHz / 5 = 12 MHz)
+    firmware.mmio.poke32(0x00011D00u32, 0u32) // CON: no IRQ, transfers immediate
+}
+
+fn send_cmd(cmd: u32) needs { firmware.mmio.Mmio } {
+    set_dc(false)
+    firmware.mmio.poke32(0x00011D08u32, cmd & 0xFFu32)
+}
+
+fn send_data(value: u32) needs { firmware.mmio.Mmio } {
+    set_dc(true)
+    firmware.mmio.poke32(0x00011D08u32, value & 0xFFu32)
+}
+
+fn send_cmd1(cmd: u32, arg: u32) needs { firmware.mmio.Mmio } {
+    send_cmd(cmd)
+    send_data(arg)
+}
+
+fn set_window(x0: u32, y0: u32, x1: u32, y1: u32) needs { firmware.mmio.Mmio } {
+    send_cmd(0x2Au32)
+    send_data((x0 >> 8u32) & 0xFFu32)
+    send_data(x0 & 0xFFu32)
+    send_data((x1 >> 8u32) & 0xFFu32)
+    send_data(x1 & 0xFFu32)
+    send_cmd(0x2Bu32)
+    send_data((y0 >> 8u32) & 0xFFu32)
+    send_data(y0 & 0xFFu32)
+    send_data((y1 >> 8u32) & 0xFFu32)
+    send_data(y1 & 0xFFu32)
+}
+
+// Write 240x240 RGB565 pixels, high byte first, into RAM at base.
+@overflow(wrap)
+fn fill_bars(base: u32) needs { firmware.mmio.Mmio } {
+    let y: u32 = 0u32
+    while y < 240u32 {
+        let pair: u32 = 0u32
+        while pair < 120u32 {
+            let x0: u32 = pair * 2u32
+            let p0: u32 = bar_color(x0)
+            let p1: u32 = bar_color(x0 + 1u32)
+            let word: u32 = swap16(p0) | (swap16(p1) << 16u32)
+            let addr: u32 = base + (y * 120u32 + pair) * 4u32
+            firmware.mmio.poke32(addr, word)
+            pair = pair + 1u32
+        }
+        y = y + 1u32
+    }
+}
+
+fn st7789_init() needs { firmware.mmio.Mmio } {
+    send_cmd(0x01u32)          // SWRESET
+    send_cmd(0x11u32)          // SLPOUT
+    send_cmd1(0x3Au32, 0x55u32) // COLMOD: 16-bit RGB565
+    send_cmd1(0x36u32, 0x00u32) // MADCTL
+    send_cmd(0x21u32)          // INVON
+    send_cmd(0x29u32)          // DISPON
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let buf: u32 = 0x01C50000u32
+        spi1_init()
+        st7789_init()
+        fill_bars(buf)
+        set_window(0u32, 0u32, 239u32, 239u32)
+        send_cmd(0x2Cu32) // RAMWR
+        set_dc(true)
+        firmware.mmio.poke32(0x00011D0Cu32, buf) // ADR
+        firmware.mmio.poke32(0x00011D10u32, 115200u32) // CNT: 240*240*2 bytes
+        firmware.mmio.barrier()
+        while true {
+        }
+    }
+    0u8
+}
+
+test "bars are eight distinct RGB565 colours" {
+    assert bar_color(0u32) == 0xFFFFu32
+    assert bar_color(29u32) == 0xFFFFu32
+    assert bar_color(30u32) == 0xFFE0u32
+    assert bar_color(90u32) == 0x07E0u32
+    assert bar_color(239u32) == 0xFD20u32
+    assert swap16(0xF800u32) == 0x00F8u32
+}
