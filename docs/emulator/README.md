@@ -93,7 +93,7 @@ The emulator loads finished packages and ELF files, so the compiler that made a 
 ```text
 emulator   program: the `fm1` command, session files, PNG/WAV. `fm1 mcp` for the A/B test. Later a window
    |
-debug      sessions, run-until, breakpoints, trace, snapshots, rewind, symbols   caps: []
+debug      pure in-memory: run-until, breakpoints, trace, snapshots, rewind, symbols   caps: []
    |
 board      FM-1: screen, keys, encoders, LEDs, pot, flash chip, MIDI jack        caps: []
    |
@@ -109,9 +109,14 @@ package    .fwsc reader, flash image, scrambling, CRC (used by emulator)        
 Each box is a workspace member. `emulator` keeps its name and entry, which `flake.nix` uses.
 
 - **State is plain data.** One `Machine` value holds both cores, RAM, flash, every device, and the event queue.
-  Copying it is a snapshot, and hashing it is the state hash. No device keeps state anywhere else.
+  Copying it is a snapshot, and hashing it is the state hash. No device keeps state anywhere else. The predecode
+  cache is derived state: it is not part of `Machine`, the state hash or a snapshot. The snapshot/hash encoding is
+  canonical and versioned: little-endian, fixed field order, no padding. Flash is copy-on-write so a rewind ring
+  does not copy 1 MiB per entry. The session files and their lock live in `emulator`; `debug` only transforms
+  values.
 - **Time.** One `now` in cycles. Devices ask for a wake-up at a cycle, kept in a small ordered list. `idle` and
-  polling loops may skip to the next event, but only with the same result as not skipping.
+  polling loops may skip to the next event, but only with the same result as not skipping. A stop caused by the
+  wall-time limit is reported as `limit_wall` and is not covered by the determinism promise.
 - **Timing profiles.** `compat`: 240 MHz, one cycle per instruction, core 0 in slices of 1,024 instructions, as
   fm1-emu does, so results can be compared. `device`: 360 or 320 MHz with measured costs and flash cache misses.
   Start with `compat`. Put the profile in every result.
@@ -152,7 +157,8 @@ table from `isa/pi32v2.toml`.
 *Check:* every example in the table disassembles to its listed text. Every catalogue package unpacks with good CRCs.
 
 **2. CPU, with `fm1 run` and JSON output.** Implement instruction behaviour and exceptions. Import the chip recordings as
-tests.
+tests. Define the canonical `Machine` state/hash format and the result JSON contract here, so step 2b does not
+retrofit them. Use bit-exact integer/softfloat operations for pi32v2 floats, not host `f32`.
 *Check:* all replayable single-instruction recordings match (about 14,000 exist). Each exception is listed with a
 reason. Speed is measured on the Mac.
 
@@ -210,7 +216,8 @@ This is a reading of the licence files, not legal advice.
 | M-VAVE V16 | Proprietary | User supplies it. Never commit it |
 
 Do not commit firmware packages of any kind. This repo has no licence file yet, which Steve needs to choose
-before outside code is ported in.
+before outside code is ported in. See [plan-review.md](plan-review.md) for the review blockers, including this
+one and the meaning of `firmware/`.
 
 ## Not verified
 

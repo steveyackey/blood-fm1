@@ -13,6 +13,8 @@ This is a design. Names may change while building, but keep the rules.
 ## Rules
 
 1. **No call can hang.** Every run has a limit in guest time and in wall time. Reaching one is a normal stop.
+   A `limit_wall` stop is the one result not guaranteed to repeat, so determinism checks compare only equal
+   guest-time stop causes.
 2. **Every run says why it stopped,** where, and what to look at next.
 3. **Results are small.** Lists are capped, and say how many items were left out and how to get them. Long output goes
    to a file, with its path in the result.
@@ -159,6 +161,7 @@ snapshot and run forward. RAM is 512 KiB, so 200 snapshots cost about 100 MB and
 when it changed. Thin out older snapshots to reach further back.
 
 `who_wrote` replays from a snapshot with a write watch on the address. If it finds nothing, try an earlier one.
+When the write predates retained history, say so and give the horizon in cycles; do not report "never written".
 Changing memory or registers by hand starts a new branch of history. Put the edit in the log so replay still works.
 
 ## The skill
