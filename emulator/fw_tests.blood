@@ -3,13 +3,14 @@ namespace emulator
 test "fw parse build defaults" {
     let p = parse_fw_args(["build", "firmware.blink.entry"])
     match p {
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
             assert entry == "firmware.blink.entry"
             assert out == "build/fw"
             assert blood == ""
             assert toolchain == ""
             assert opt == "2"
             assert quiet == false
+            assert fwsc == false
         }
         _ => {
             assert false
@@ -27,18 +28,52 @@ test "fw parse build options" {
         "--quiet",
     ])
     match p {
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
             assert entry == "firmware.screen.entry"
             assert out == "out/fw"
             assert blood == "blood-0.0.30"
             assert toolchain == "/opt/pi32v2"
             assert opt == "z"
             assert quiet == true
+            assert fwsc == false
         }
         _ => {
             assert false
         }
     }
+}
+
+test "fw parse --fwsc option and help" {
+    match parse_fw_args(["build", "firmware.blink.entry", "--fwsc"]) {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
+            assert entry == "firmware.blink.entry"
+            assert out == "build/fw"
+            assert blood == ""
+            assert toolchain == ""
+            assert opt == "2"
+            assert quiet == false
+            assert fwsc == true
+        }
+        _ => {
+            assert false
+        }
+    }
+    match parse_fw_args(["build", "firmware.blink.entry", "--fwsc", "--out=out/fw", "--quiet"]) {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
+            assert entry == "firmware.blink.entry"
+            assert out == "out/fw"
+            assert blood == ""
+            assert toolchain == ""
+            assert opt == "2"
+            assert quiet == true
+            assert fwsc == true
+        }
+        _ => {
+            assert false
+        }
+    }
+    assert FW_USAGE.contains("--fwsc")
+    assert FW_USAGE.contains("fw.fwsc")
 }
 
 test "fw parse help and errors" {

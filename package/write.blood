@@ -1,0 +1,318 @@
+namespace package
+
+// Pure .fwsc package writer for a flat FM-1 application image.
+//
+// The package layout follows the MIT-0 reference tools/hwtest/fm1app.py
+// (`app.fwsc --from-elf app.elf`) with the boot-area records that the FM-1
+// catalogue packages and this package's reader require:
+//
+//   * 20-container-block header (`FM-1_901` default identity), UFW header and
+//     one type-0 entry named `flash.bin`, both masked with 0xFFFF;
+//   * a flash image with an 0x4000-byte boot area holding isd_config.ini (with
+//     a CRC-checked 32-byte blob that decodes to the chip key 0x980F) and an
+//     0x81 app_dir_head pointing at the app area at 0x4000;
+//   * the app area (`app_area_head` 0x83 + `app.bin` 0x82 at offset 0x120,
+//     application bytes from 0x120, padded to a 0x1000 sector) scrambled in
+//     32-byte blocks with the chip key, as fm1app.py's flash_image does.
+//
+// It emits no type-100 loader, type-101 resource or type-102 extra region;
+// those are optional and unnecessary for a self-contained app image. Unlike
+// fm1app.py, app.bin's directory record sets its last flag so the directory
+// terminates cleanly instead of relying on the 0xFF sentinel after it.
+
+pub const FWSC_BLOCK_PAYLOAD: u64 = 0x2Fu64
+pub const FWSC_BLOCK_SIZE: u64 = 0x30u64
+pub const FWSC_BLOCKS: u64 = 20u64
+pub const FWSC_HEADER_SIZE: u64 = 0x40u64
+pub const FWSC_ENTRY_SIZE: u64 = 0x50u64
+pub const FWSC_DATA_START: u64 = 0x400u64
+
+pub const APP_BOOT_AREA: u64 = 0x4000u64
+pub const APP_AREA_OFFSET: u64 = 0x4000u64
+pub const APP_BIN_OFFSET: u64 = 0x120u64
+pub const APP_ENTRY: u32 = 0x02000120u32
+pub const APP_MAX: u64 = 0x8EEE0u64 // 0x93000 - 0x4000 - 0x120, matching firmware/platform/fm1.ld
+pub const APP_KEY: u16 = 0x980Fu16
+pub const APP_IDENTITY: str = "FM-1_901"
+
+pub struct AppOptions {
+    pub identity: str
+    pub key: u16
+    pub entry: u32
+}
+
+/// Defaults for an installable FM-1 application package: `FM-1_901`,
+/// chip key 0x980F and entry 0x02000120 (XIP_BASE + 0x120).
+pub fn AppOptions.new() -> AppOptions {
+    AppOptions {
+        identity: APP_IDENTITY,
+        key: APP_KEY,
+        entry: APP_ENTRY,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WriteError {
+    EmptyImage
+    ImageTooLarge { size: u64, max: u64 }
+    EntryOutsideImage { entry: u64, start: u64, end: u64 }
+    IdentityTooLong { length: u64 }
+    IdentityMarker { index: u64 }
+}
+
+fn hex_lower(v: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_hex(v, 0u64, std.enc.Case.Lower)
+    b.finish()
+}
+
+pub fn WriteError.message(e: WriteError) -> str {
+    match e {
+        WriteError.EmptyImage => {
+            "cannot build a .fwsc package from an empty application image"
+        }
+        WriteError.ImageTooLarge { size, max } => {
+            "application image is $size bytes, larger than the $max-byte app area"
+        }
+        WriteError.EntryOutsideImage { entry, start, end } => {
+            "application entry 0x${hex_lower(entry)} is outside the app.bin image range 0x${hex_lower(start)}..0x${hex_lower(end)}"
+        }
+        WriteError.IdentityTooLong { length } => {
+            "package identity is $length bytes, longer than the 20 container blocks"
+        }
+        WriteError.IdentityMarker { index } => {
+            "package identity byte $index would produce marker 0x7D and confuse package identity decoding"
+        }
+    }
+}
+
+impl std.Show for WriteError {
+    fn show(e: WriteError, mut s: str) {
+        s.push(e.message())
+    }
+}
+
+fn put_bytes(mut dst: Vec<u8>, at: u64, src: [u8]) {
+    let i = 0u64
+    while i < src.len() {
+        std.bytes.set_byte(mut dst, at + i, src[i])
+        i = i + 1u64
+    }
+}
+
+fn put_name(mut dst: Vec<u8>, at: u64, name: str) {
+    let nb = std.bytes.of_str(name)
+    let nv = nb.view_of()
+    let i = 0u64
+    while i < nv.len() && i < 16u64 {
+        std.bytes.set_byte(mut dst, at + i, nv[i])
+        i = i + 1u64
+    }
+}
+
+// A 32-byte package record/head: crc16(+2..32) at +0, data CRC at +2,
+// address/offset at +4, length/size at +8, attribute/flags at +12, 0xFF at
+// +13, last flag at +14, 16-byte NUL-padded name at +16. Matches fm1app.py's
+// `record` and the catalogue directory heads.
+fn make_record(name: str, address: u32, length: u32, attribute: u8, data_crc: u16, last: bool) -> Vec<u8> {
+    let h = Vec.filled(32u64, 0u8)
+    h.put_u16_le(2u64, data_crc)
+    h.put_u32_le(4u64, address)
+    h.put_u32_le(8u64, length)
+    std.bytes.set_byte(mut h, 12u64, attribute)
+    std.bytes.set_byte(mut h, 13u64, 0xFFu8)
+    let l: u16 = if last { 1u16 } else { 0u16 }
+    h.put_u16_le(14u64, l)
+    put_name(mut h, 16u64, name)
+    let crc = crc16(h.view_of()[2u64..32u64])
+    h.put_u16_le(0u64, crc)
+    h
+}
+
+// A 32-byte isd_config.ini blob whose CRC-16 checks and whose chip_key() is
+// exactly `key`. Bytes 0..16 are 0x10 (sum 0x100 -> reduced to 0x55); each
+// bit i is set when blob[16+i] ^ blob[15-i] < 0x55, so 0x10 sets and
+// 0x10 ^ 0xFF clears the bit.
+fn config_blob(key: u16) -> Vec<u8> {
+    let blob = Vec.filled(34u64, 0u8)
+    let i = 0u64
+    while i < 16u64 {
+        std.bytes.set_byte(mut blob, i, 0x10u8)
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 16u64 {
+        let old = blob[15u64 - i]
+        let set = ((key.to_u64() >> i) & 1u64) != 0u64
+        let x: u8 = if set { old } else { old ^ 0xFFu8 }
+        std.bytes.set_byte(mut blob, 16u64 + i, x)
+        i = i + 1u64
+    }
+    let crc = crc16(blob.view_of()[0u64..32u64])
+    blob.put_u16_le(32u64, crc)
+    blob
+}
+
+fn make_flash(image: [u8], options: AppOptions) -> Vec<u8> {
+    let image_len = image.len()
+    let area_size = APP_BIN_OFFSET + image_len
+    let padded = ((area_size + 0xFFFu64) / 0x1000u64) * 0x1000u64
+    let flash_len = APP_BOOT_AREA + padded
+    let raw = Vec.filled(flash_len, 0xFFu8)
+
+    // Boot area: masked main directory heads at 0x20/0x40, plaintext config
+    // blob at 0x80.
+    let blob = config_blob(options.key)
+    let isd = make_record(
+        "isd_config.ini",
+        0x80u32,
+        blob.len().to_u32(),
+        0x02u8,
+        crc16(blob.view_of()),
+        false,
+    )
+    let area_head_ref = make_record(
+        "app_dir_head",
+        APP_AREA_OFFSET.to_u32(),
+        0xFFFFFFFFu32,
+        0x81u8,
+        0xFFFFu16,
+        true,
+    )
+    let isd_masked = unmask(isd.view_of(), HEADER_MASK_KEY)
+    let area_ref_masked = unmask(area_head_ref.view_of(), HEADER_MASK_KEY)
+    put_bytes(mut raw, 0x20u64, isd_masked.view_of())
+    put_bytes(mut raw, 0x40u64, area_ref_masked.view_of())
+    put_bytes(mut raw, 0x80u64, blob.view_of())
+
+    // App area plaintext padded to whole sectors.
+    let area = Vec.filled(padded, 0xFFu8)
+    put_bytes(mut area, APP_BIN_OFFSET, image)
+    let app_rec = make_record(
+        "app.bin",
+        APP_BIN_OFFSET.to_u32(),
+        image_len.to_u32(),
+        0x82u8,
+        crc16(image),
+        true,
+    )
+    put_bytes(mut area, 32u64, app_rec.view_of())
+    let body_crc = crc16(area.view_of()[32u64..area_size])
+    let area_rec = make_record(
+        "app_area_head",
+        options.entry,
+        area_size.to_u32(),
+        0x83u8,
+        body_crc,
+        false,
+    )
+    put_bytes(mut area, 0u64, area_rec.view_of())
+    scramble_range(mut area.view_of_mut(), 0u64, padded, 0u64, options.key)
+    put_bytes(mut raw, APP_AREA_OFFSET, area.view_of())
+    raw
+}
+
+fn validate(image: [u8], options: AppOptions) fails { WriteError } {
+    let size = image.len()
+    if size == 0u64 {
+        fail .EmptyImage
+    }
+    if size > APP_MAX {
+        fail .ImageTooLarge { size: size, max: APP_MAX }
+    }
+    let start = XIP_BASE + APP_BIN_OFFSET
+    let end = start + size
+    let entry = options.entry.to_u64()
+    if entry < start || entry >= end {
+        fail .EntryOutsideImage { entry: entry, start: start, end: end }
+    }
+    let ib = std.bytes.of_str(options.identity)
+    let iv = ib.view_of()
+    let ilen = iv.len()
+    if ilen > 20u64 {
+        fail .IdentityTooLong { length: ilen }
+    }
+    let i = 0u64
+    while i < ilen {
+        let marker = (iv[i].to_u64() + i + 1u64) & 0xFFu64
+        if marker == 0x7Du64 {
+            fail .IdentityMarker { index: i }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Build an FM-1 `.fwsc` package from a flat application image loaded at XIP
+/// offset 0x120, with explicit options. The image must be non-empty and at
+/// most `APP_MAX` bytes; `options.entry` must point inside it.
+pub fn build_app_fwsc(image: [u8], options: AppOptions) -> Vec<u8> fails { WriteError } {
+    validate(image, options)?
+    let flash = make_flash(image, options)
+    let flash_len = flash.len()
+
+    // One masked type-0 entry (`flash.bin`) at stream offset 0x400.
+    let entry = Vec.filled(FWSC_ENTRY_SIZE, 0u8)
+    entry.put_u16_le(0u64, 0u16)
+    entry.put_u16_le(4u64, crc16(flash.view_of()))
+    entry.put_u32_le(8u64, FWSC_DATA_START.to_u32())
+    entry.put_u32_le(12u64, flash_len.to_u32())
+    entry.put_u32_le(16u64, flash_len.to_u32())
+    put_name(mut entry, 0x40u64, "flash.bin")
+    unmask_in_place(mut entry, HEADER_MASK_KEY)
+
+    let total = FWSC_DATA_START + flash_len
+    let header = Vec.filled(FWSC_HEADER_SIZE, 0u8)
+    header.put_u16_le(2u64, crc16(entry.view_of()))
+    header.put_u32_le(4u64, total.to_u32())
+    header.put_u16_le(8u64, 1u16)
+    header.put_u16_le(10u64, 0x0004u16)
+    header.put_u16_le(12u64, 0x0200u16)
+    put_name(mut header, 16u64, "AC791N")
+    let hcrc = crc16(header.view_of()[2u64..FWSC_HEADER_SIZE])
+    header.put_u16_le(0u64, hcrc)
+    unmask_in_place(mut header, HEADER_MASK_KEY)
+
+    // Stream image: 0x400-byte header/entry area (0xFF padded like fm1app.py),
+    // then the flash image.
+    let image_stream = Vec.filled(FWSC_DATA_START, 0xFFu8)
+    put_bytes(mut image_stream, 0u64, header.view_of())
+    put_bytes(mut image_stream, FWSC_HEADER_SIZE, entry.view_of())
+    image_stream.push_bytes(flash.view_of())
+
+    // Split the first 20*0x2F bytes into marker blocks, append the rest.
+    let ident_bytes = std.bytes.of_str(options.identity)
+    let ident = ident_bytes.view_of()
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < FWSC_BLOCKS {
+        let from = i * FWSC_BLOCK_PAYLOAD
+        out.push_bytes(image_stream.view_of()[from..from + FWSC_BLOCK_PAYLOAD])
+        let marker: u8 = if i < ident.len() {
+            ((ident[i].to_u64() + i + 1u64) & 0xFFu64).to_u8()
+        } else {
+            0x7Du8
+        }
+        out.push_byte(marker)
+        i = i + 1u64
+    }
+    let tail_from = FWSC_BLOCKS * FWSC_BLOCK_PAYLOAD
+    out.push_bytes(image_stream.view_of()[tail_from..image_stream.len()])
+    out
+}
+
+/// Build a `.fwsc` package with the supplied `entry` (e.g. 0x02000120) and
+/// default FM-1 identity/key. The application image is placed at app.bin
+/// offset 0x120; the entry, like fm1app.py's flash_image, must lie inside it.
+pub fn wrap_app(image: [u8], entry: u32) -> Vec<u8> fails { WriteError } {
+    let options = AppOptions {
+        identity: APP_IDENTITY,
+        key: APP_KEY,
+        entry: entry,
+    }
+    build_app_fwsc(image, options)?
+}
+
+/// Build a `.fwsc` package with the default FM-1 entry 0x02000120.
+pub fn wrap_app_default(image: [u8]) -> Vec<u8> fails { WriteError } {
+    wrap_app(image, APP_ENTRY)?
+}

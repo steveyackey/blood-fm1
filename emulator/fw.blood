@@ -8,7 +8,7 @@ namespace emulator
 // the user shards with the pinned open pi32v2 LLVM toolchain, links them with
 // firmware/platform/crt0.S and fm1.ld, and writes fw.elf + fw.bin.
 
-pub const FW_USAGE: str = "usage: fm1 fw build <ENTRY> [options]\n  ENTRY                Blood entry function, e.g. firmware.blink.entry\n  -o, --out DIR        output directory (default: build/fw)\n  --blood BIN          Blood compiler to run (default: $$FM1_BLOOD or 'blood')\n  --toolchain DIR      pi32v2 LLVM toolchain root (default: $$FM1_PI32V2_LLVM)\n  --opt LEVEL          clang optimisation (default: 2)\n  --quiet              suppress progress lines\n  --help, -h           show this help\nOutputs DIR/fw.elf and DIR/fw.bin (load fw.bin with 'fm1 run --raw --entry 0x02000120').\n"
+pub const FW_USAGE: str = "usage: fm1 fw build <ENTRY> [options]\n  ENTRY                Blood entry function, e.g. firmware.blink.entry\n  -o, --out DIR        output directory (default: build/fw)\n  --blood BIN          Blood compiler to run (default: $$FM1_BLOOD or 'blood')\n  --toolchain DIR      pi32v2 LLVM toolchain root (default: $$FM1_PI32V2_LLVM)\n  --opt LEVEL          clang optimisation (default: 2)\n  --fwsc               also write DIR/fw.fwsc (an installable FM-1 app package)\n  --quiet              suppress progress lines\n  --help, -h           show this help\nOutputs DIR/fw.elf and DIR/fw.bin (load fw.bin with 'fm1 run --raw --entry 0x02000120').\nWith --fwsc also writes DIR/fw.fwsc (load with 'fm1 run DIR/fw.fwsc').\n"
 
 pub enum FwParse {
     Help
@@ -20,6 +20,7 @@ pub enum FwParse {
         toolchain: str
         opt: str
         quiet: bool
+        fwsc: bool
     }
 }
 
@@ -42,6 +43,7 @@ pub fn parse_fw_args(args: [str]) -> FwParse {
     let toolchain: str = ""
     let opt: str = "2"
     let quiet: bool = false
+    let fwsc: bool = false
     let i: u64 = 1u64
     while i < n {
         let a: str = args[i]
@@ -49,6 +51,8 @@ pub fn parse_fw_args(args: [str]) -> FwParse {
             return FwParse.Help
         } else if a == "--quiet" {
             quiet = true
+        } else if a == "--fwsc" {
+            fwsc = true
         } else if a == "-o" || a == "--out" || a.starts_with("--out=") {
             if a == "--out=" {
                 return FwParse.Usage { message: "--out needs a directory" }
@@ -115,6 +119,7 @@ pub fn parse_fw_args(args: [str]) -> FwParse {
         toolchain: toolchain,
         opt: opt,
         quiet: quiet,
+        fwsc: fwsc,
     }
 }
 
@@ -244,6 +249,7 @@ struct BuildConfig {
     toolchain: str
     opt: str
     quiet: bool
+    fwsc: bool
 }
 
 fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -253,6 +259,7 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     let toolchain: str = cfg.toolchain
     let opt: str = cfg.opt
     let quiet: bool = cfg.quiet
+    let fwsc: bool = cfg.fwsc
     let bin_dir: str = join2(toolchain, "bin")
     let clang: str = join2(bin_dir, "pi32v2-clang")
     let objcopy: str = join2(bin_dir, "pi32v2-objcopy")
@@ -431,11 +438,33 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         return fail_cmd("pi32v2-objcopy", or)
     }
 
+    let fwsc_path: str = join2(out, "fw.fwsc")
+    if fwsc {
+        let image: Vec<u8> = try { std.sys.Fs.read(bin_path)? } catch { e => {
+            std.sys.Stdio.eprintln("fm1 fw: cannot read $bin_path: $e")
+            return 1u8
+        } }
+        let packed: Vec<u8> = try { package.wrap_app(image.view_of(), package.APP_ENTRY)? } catch { e => {
+            std.sys.Stdio.eprintln("fm1 fw: cannot pack $bin_path: $e")
+            return 1u8
+        } }
+        try { std.sys.Fs.write_atomic(fwsc_path, packed.view_of())? } catch { e => {
+            std.sys.Stdio.eprintln("fm1 fw: cannot write $fwsc_path: $e")
+            return 1u8
+        } }
+    }
+
     if !quiet {
         say("fm1 fw: built $entry ($compiled shards, $skipped skipped)\n")
         say("fm1 fw: $elf_path\n")
         say("fm1 fw: $bin_path\n")
+        if fwsc {
+            say("fm1 fw: $fwsc_path\n")
+        }
         say("  run: fm1 run $bin_path --raw --entry 0x02000120 --steps 1000000 --json\n")
+        if fwsc {
+            say("  run: fm1 run $fwsc_path --steps 1000000 --json\n")
+        }
     }
     0u8
 }
@@ -451,7 +480,7 @@ pub fn fw_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
             std.sys.Stdio.eprintln(FW_USAGE)
             2u8
         }
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
             let blood_bin: str = blood
             if blood_bin.is_empty() {
                 if std.sys.Env.var_non_empty("FM1_BLOOD") is .Some(v) {
@@ -477,6 +506,7 @@ pub fn fw_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
                 toolchain: tc,
                 opt: opt,
                 quiet: quiet,
+                fwsc: fwsc,
             })
         }
     }

@@ -1,0 +1,243 @@
+namespace package
+
+// Hermetic tests for package/write.blood. Synthetic images only; no cache or
+// firmware bytes are read.
+
+fn w_image(len: u64, seed: u8) -> Vec<u8> {
+    let v = Vec.filled(len, 0u8)
+    let i = 0u64
+    while i < len {
+        std.bytes.set_byte(mut v, i, ((seed.to_u64() + i * 7u64) & 0xFFu64).to_u8())
+        i = i + 1u64
+    }
+    v
+}
+
+fn w_stream(file: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < 20u64 {
+        let from = i * 0x30u64
+        out.push_bytes(file[from..from + 0x2Fu64])
+        i = i + 1u64
+    }
+    let tail = 20u64 * 0x30u64
+    out.push_bytes(file[tail..file.len()])
+    out
+}
+
+test "wrap_app builds a parseable package and boots at 0x02000120" {
+    let image = w_image(0x40u64, 0x5Au8)
+    let file = wrap_app(image.view_of(), APP_ENTRY)?
+    assert file.len() == 0x5414u64
+
+    let c = container(file.view_of())
+    assert c.blocks == 20u64
+    assert c.identity == "FM-1_901"
+
+    let pkg = parse_package(file.view_of())?
+    assert pkg.identity == "FM-1_901"
+    assert pkg.blocks == 20u64
+    assert pkg.area == 0x4000u64
+    assert pkg.size == 0x160u64
+    assert pkg.end == 0x4160u64
+    assert pkg.key == 0x980Fu16
+    assert pkg.key_checked
+    assert pkg.raw.len() == 0x5000u64
+    assert pkg.dir.len() == 1u64
+    assert pkg.dir[0].name == "app.bin"
+    assert pkg.dir[0].offset == 0x120u64
+    assert pkg.dir[0].size == 0x40u64
+    assert pkg.dir[0].flags == 0x82u8
+    assert pkg.dir[0].last
+    assert pkg.resource is .None
+    assert pkg.resource_issue is .None
+    assert pkg.type102_entries == 0u64
+    assert app_entry(pkg) is .Some(0x02000120u64)
+
+    // The XIP window is the unscrambled app area; image bytes are at 0x120.
+    let i = 0u64
+    while i < 0x40u64 {
+        assert pkg.xip[0x120u64 + i] == image[i]
+        i = i + 1u64
+    }
+    // App-area head is plaintext in xip and references the entry/size.
+    let xv = pkg.xip.view_of()
+    assert std.bytes.load_u16_le(xv, 0u64) == crc16(xv[2u64..32u64])
+    assert std.bytes.load_u32_le(xv, 4u64) == 0x02000120u32
+    assert std.bytes.load_u32_le(xv, 8u64) == 0x160u32
+    assert xv[12u64] == 0x83u8
+    assert std.bytes.load_u16_le(xv, 14u64) == 0u16
+    let name = std.text.from_utf8_lossy(xv[16u64..32u64])
+    assert name.starts_with("app_area_head")
+
+    let flash = build_flash(pkg)?
+    assert flash.len() == FLASH_SIZE
+    let rl = pkg.raw.len()
+    assert flash.view_of()[0u64..rl] == pkg.raw.view_of()
+    let fi = rl
+    while fi < FLASH_SIZE {
+        assert flash[fi] == 0xFFu8
+        fi = fi + 1u64
+    }
+}
+
+test "package container header and type-0 entry match fm1app layout" {
+    let image = w_image(0x33u64, 0x21u8)
+    let file = wrap_app(image.view_of(), APP_ENTRY)?
+    let stream = w_stream(file.view_of())
+
+    // 0x400 header/entry area padded with 0xFF up to the flash image.
+    let pad = 0x90u64
+    while pad < 0x400u64 {
+        assert stream[pad] == 0xFFu8
+        pad = pad + 1u64
+    }
+
+    let header = unmask(stream.view_of()[0u64..0x40u64], HEADER_MASK_KEY)
+    assert std.bytes.load_u16_le(header.view_of(), 0u64) == crc16(header.view_of()[2u64..0x40u64])
+    assert std.bytes.load_u32_le(header.view_of(), 4u64) == (0x400u64 + 0x5000u64).to_u32()
+    assert std.bytes.load_u16_le(header.view_of(), 8u64) == 1u16
+    assert std.bytes.load_u16_le(header.view_of(), 10u64) == 4u16
+    assert std.bytes.load_u16_le(header.view_of(), 12u64) == 0x0200u16
+    let mag = std.text.from_utf8_lossy(header.view_of()[16u64..22u64])
+    assert mag == "AC791N"
+
+    let entry = unmask(stream.view_of()[0x40u64..0x90u64], HEADER_MASK_KEY)
+    assert std.bytes.load_u16_le(entry.view_of(), 0u64) == 0u16
+    assert std.bytes.load_u16_le(entry.view_of(), 4u64) == crc16(stream.view_of()[0x400u64..0x5400u64])
+    assert std.bytes.load_u32_le(entry.view_of(), 8u64) == 0x400u32
+    assert std.bytes.load_u32_le(entry.view_of(), 12u64) == 0x5000u32
+    assert std.bytes.load_u32_le(entry.view_of(), 16u64) == 0x5000u32
+    assert std.bytes.load_u32_le(entry.view_of(), 20u64) == 0u32
+    let ename = std.text.from_utf8_lossy(entry.view_of()[0x40u64..0x49u64])
+    assert ename == "flash.bin"
+
+    // The stored flash image is exactly the package stream's type-0 bytes.
+    let pkg = parse_package(file.view_of())?
+    assert stream.view_of()[0x400u64..0x5400u64] == pkg.raw.view_of()
+
+    // Stored app area is scrambled; decode with the parsed key to get the image.
+    let decoded = pkg.raw.slice(0x4000u64, 0x5000u64)
+    scramble_range(mut decoded.view_of_mut(), 0u64, 0x1000u64, 0u64, 0x980Fu16)
+    let i = 0u64
+    while i < 0x33u64 {
+        assert decoded[0x120u64 + i] == image[i]
+        i = i + 1u64
+    }
+}
+
+test "wrap with custom identity, key and entry records all head fields" {
+    let image = w_image(0x80u64, 0x10u8)
+    let opts = AppOptions {
+        identity: "FM-1_TEST",
+        key: 0x55AAu16,
+        entry: 0x02000124u32,
+    }
+    let file = build_app_fwsc(image.view_of(), opts)?
+    let pkg = parse_package(file.view_of())?
+    assert pkg.identity == "FM-1_TEST"
+    assert pkg.key == 0x55AAu16
+    assert pkg.key_checked
+    assert pkg.dir.len() == 1u64
+    assert pkg.dir[0].name == "app.bin"
+    assert pkg.dir[0].offset == 0x120u64
+    assert pkg.dir[0].size == 0x80u64
+    assert pkg.dir[0].flags == 0x82u8
+    assert pkg.dir[0].last
+    assert app_entry(pkg) is .Some(0x02000120u64)
+
+    let xv = pkg.xip.view_of()
+    assert std.bytes.load_u32_le(xv, 4u64) == 0x02000124u32
+    assert std.bytes.load_u32_le(xv, 8u64) == 0x1A0u32
+    assert std.bytes.load_u16_le(xv, 0u64) == crc16(xv[2u64..32u64])
+    // app.bin record header at area+32 carries app.bin CRC-16 at +2.
+    assert std.bytes.load_u16_le(xv, 32u64) == crc16(xv[34u64..64u64])
+    assert std.bytes.load_u16_le(xv, 34u64) == crc16(image.view_of())
+    assert std.bytes.load_u32_le(xv, 36u64) == 0x120u32
+    assert std.bytes.load_u32_le(xv, 40u64) == 0x80u32
+    assert xv[44u64] == 0x82u8
+    assert std.bytes.load_u16_le(xv, 46u64) != 0u16
+    let app_name = std.text.from_utf8_lossy(xv[48u64..64u64])
+    assert app_name.starts_with("app.bin")
+
+    let i = 0u64
+    while i < 0x80u64 {
+        assert pkg.xip[0x120u64 + i] == image[i]
+        i = i + 1u64
+    }
+}
+
+test "wrap_app rejects empty, oversized, misplaced-entry and bad-identity inputs" {
+    let empty = Vec.new<u8>()
+    let r0 = try wrap_app(empty.view_of(), APP_ENTRY)
+    assert match r0 {
+        .Err(WriteError.EmptyImage) => true,
+        _ => false,
+    }
+
+    let big = Vec.filled(APP_MAX + 1u64, 0xAAu8)
+    let r1 = try wrap_app(big.view_of(), APP_ENTRY)
+    let ok1 = match r1 {
+        .Err(WriteError.ImageTooLarge { size, max }) => size == APP_MAX + 1u64 && max == APP_MAX,
+        _ => false,
+    }
+    assert ok1
+
+    let image = w_image(0x20u64, 0x40u8)
+    let r2 = try wrap_app(image.view_of(), 0x0200011Fu32)
+    let ok2 = match r2 {
+        .Err(WriteError.EntryOutsideImage { entry, start, end }) => {
+            entry == 0x0200011Fu64 && start == 0x02000120u64 && end == 0x02000140u64
+        }
+        _ => false,
+    }
+    assert ok2
+
+    let r3 = try wrap_app(image.view_of(), 0x02000140u32)
+    assert match r3 {
+        .Err(WriteError.EntryOutsideImage { .. }) => true,
+        _ => false,
+    }
+
+    // Last byte of app.bin is a valid entry.
+    let edge = wrap_app(image.view_of(), 0x0200013Fu32)?
+    let edge_pkg = parse_package(edge.view_of())?
+    assert app_entry(edge_pkg) is .Some(0x02000120u64)
+
+    let long_identity = "FM-1_0123456789ABCDEF"
+    let opts_long = AppOptions {
+        identity: long_identity,
+        key: APP_KEY,
+        entry: APP_ENTRY,
+    }
+    let r4 = try build_app_fwsc(image.view_of(), opts_long)
+    let ok4 = match r4 {
+        .Err(WriteError.IdentityTooLong { length }) => length == 21u64,
+        _ => false,
+    }
+    assert ok4
+
+    // Byte 0x7C at index 0 produces marker 0x7D.
+    let opts_mark = AppOptions {
+        identity: "|",
+        key: APP_KEY,
+        entry: APP_ENTRY,
+    }
+    let r5 = try build_app_fwsc(image.view_of(), opts_mark)
+    assert match r5 {
+        .Err(WriteError.IdentityMarker { index }) => index == 0u64,
+        _ => false,
+    }
+
+    // Error messages explain the rejected input.
+    let msg = try wrap_app(empty.view_of(), APP_ENTRY)
+    match msg {
+        .Err(e) => {
+            assert e.message().contains("empty")
+        }
+        .Ok(_) => {
+            assert false
+        }
+    }
+}
