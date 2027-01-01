@@ -1,0 +1,214 @@
+// Audio helpers for `fm1 check` and `fm1 audio --wav`: convert the FM-1
+// ALNK0 32-bit words (24-bit signed sample in the low bits) to s16le, write
+// 44.1 kHz stereo WAV, hash raw PCM for the catalogue, and summarize a stream.
+//
+// The sample conversion matches fm1-emu's `((w as i32) >> 8).clamp(-32768, 32767)`
+// (crates/fm1-soc/src/lib.rs): one 32-bit ALNK word becomes one i16 sample;
+// consecutive words are interleaved left/right stereo frames.
+
+namespace emulator
+
+pub const WAV_SAMPLE_RATE_HZ: u32 = 44100u32
+pub const WAV_CHANNELS: u16 = 2u16
+pub const WAV_BITS: u16 = 16u16
+pub const WAV_HEADER_BYTES: u64 = 44u64;
+
+@derive(Copy, Eq)
+pub struct WavHeader {
+    pub riff_bytes: u32,
+    pub format: u16,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub byte_rate: u32,
+    pub block_align: u16,
+    pub bits: u16,
+    pub data_bytes: u32,
+}
+
+/// Convert one ALNK0 32-bit stereo-channel word to the clamped 16-bit sample.
+pub fn audio_sample_from_word(w: u32) -> i32 {
+    let s: i32 = w.to_i32() >> 8i32
+    if s > 32767i32 {
+        32767i32
+    } else if s < -32768i32 {
+        -32768i32
+    } else {
+        s
+    }
+}
+
+/// Append one ALNK0 word as a little-endian i16 sample.
+pub fn append_sample_le(mut out: Vec<u8>, w: u32) {
+    let s: i32 = audio_sample_from_word(w)
+    let u: u32 = s.to_u32() & 0xFFFFu32
+    out.push((u & 0xFFu32).to_u8())
+    out.push(((u >> 8u32) & 0xFFu32).to_u8())
+}
+
+pub fn pcm_from_words(words: [u32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(words.len() * 2u64)
+    let i: u64 = 0u64
+    while i < words.len() {
+        append_sample_le(mut out, words[i])
+        i += 1u64
+    }
+    out
+}
+
+@overflow(wrap)
+fn push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 0xFFu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+@overflow(wrap)
+fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// 44-byte RIFF/WAVE PCM header for 16-bit stereo data of `data_bytes` bytes.
+@overflow(wrap)
+pub fn wav_header(data_bytes: u64, rate_hz: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"RIFF")
+    push_u32_le(mut out, (36u64 + data_bytes).to_u32())
+    out.push_bytes(b"WAVEfmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 2u16)
+    push_u32_le(mut out, rate_hz)
+    push_u32_le(mut out, rate_hz * 4u32)
+    push_u16_le(mut out, 4u16)
+    push_u16_le(mut out, 16u16)
+    out.push_bytes(b"data")
+    push_u32_le(mut out, data_bytes.to_u32())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn wav_from_pcm(pcm: [u8], rate_hz: u32) -> Vec<u8> {
+    let h: Vec<u8> = wav_header(pcm.len(), rate_hz)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(h.view_of())
+    out.push_bytes(pcm)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn words_to_wav(words: [u32], rate_hz: u32) -> Vec<u8> {
+    let pcm: Vec<u8> = pcm_from_words(words)
+    wav_from_pcm(pcm.view_of(), rate_hz)
+}
+
+@overflow(wrap)
+fn rd_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+fn rd_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+fn tag_at(bytes: [u8], at: u64, tag: str) -> bool {
+    if at + tag.len() > bytes.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < tag.len() {
+        if bytes[at + i] != tag.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Parse the 44-byte RIFF/WAVE PCM header produced by `wav_header`.
+fn parse_wav_header(bytes: [u8]) -> Option<WavHeader> {
+    if bytes.len() < 44u64 {
+        return .None
+    }
+    if !tag_at(bytes, 0u64, "RIFF") || !tag_at(bytes, 8u64, "WAVE")
+        || !tag_at(bytes, 12u64, "fmt ") || !tag_at(bytes, 36u64, "data") {
+        return .None
+    }
+    let fmt_len: u32 = rd_u32_le(bytes, 16u64)
+    if fmt_len != 16u32 {
+        return .None
+    }
+    .Some(WavHeader {
+        riff_bytes: rd_u32_le(bytes, 4u64),
+        format: rd_u16_le(bytes, 20u64),
+        channels: rd_u16_le(bytes, 22u64),
+        sample_rate: rd_u32_le(bytes, 24u64),
+        byte_rate: rd_u32_le(bytes, 28u64),
+        block_align: rd_u16_le(bytes, 32u64),
+        bits: rd_u16_le(bytes, 34u64),
+        data_bytes: rd_u32_le(bytes, 40u64),
+    })
+}
+
+@derive(Copy)
+pub struct PcmAnalysis {
+    pub samples: u64,
+    pub frames: u64,
+    pub peak_raw: u32,
+    pub peak: f64,
+    pub nonzero_samples: u64,
+    pub zero_crossings: u64,
+    pub clipped_samples: u64,
+    pub silent: bool,
+}
+
+/// Peak, non-zero count, zero crossings and rail samples of s16le stereo PCM.
+@overflow(wrap)
+pub fn analyze_pcm(pcm: [u8]) -> PcmAnalysis {
+    let samples: u64 = pcm.len() / 2u64
+    let frames: u64 = samples / 2u64
+    let peak_raw: u32 = 0u32
+    let nonzero_samples: u64 = 0u64
+    let zero_crossings: u64 = 0u64
+    let clipped_samples: u64 = 0u64
+    let prev_sign: i32 = 0i32
+    let i: u64 = 0u64
+    while i + 1u64 < pcm.len() {
+        let raw: u32 = pcm[i].to_u32() | (pcm[i + 1u64].to_u32() << 8u32)
+        let v: i32 = if raw >= 32768u32 {
+            raw.to_i32() - 65536i32
+        } else {
+            raw.to_i32()
+        }
+        let ab: u32 = if v < 0i32 { (0i32 - v).to_u32() } else { v.to_u32() }
+        if ab > peak_raw {
+            peak_raw = ab
+        }
+        if v != 0i32 {
+            nonzero_samples = nonzero_samples + 1u64
+            let sign: i32 = if v > 0i32 { 1i32 } else { -1i32 }
+            if prev_sign != 0i32 && sign != prev_sign {
+                zero_crossings = zero_crossings + 1u64
+            }
+            prev_sign = sign
+        }
+        if v == 32767i32 || v == -32768i32 {
+            clipped_samples = clipped_samples + 1u64
+        }
+        i += 2u64
+    }
+    let peak: f64 = peak_raw.to_f64() / 32768.0
+    PcmAnalysis {
+        samples: samples,
+        frames: frames,
+        peak_raw: peak_raw,
+        peak: peak,
+        nonzero_samples: nonzero_samples,
+        zero_crossings: zero_crossings,
+        clipped_samples: clipped_samples,
+        silent: peak_raw == 0u32,
+    }
+}

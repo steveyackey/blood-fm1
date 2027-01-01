@@ -1,0 +1,554 @@
+namespace emulator
+
+// Hermetic tests for `fm1 check`, catalogue audio hashes/WAV helpers and
+// `fm1 audio --wav`. No cache or network access.
+
+fn ct_expect_usage(args: [str], needle: str) {
+    match parse_check_args(args) {
+        CheckParse.Usage { message } => { assert message.contains(needle) }
+        _ => { assert false }
+    }
+}
+
+fn ct_write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+fn ct_plan(move ids: Vec<str>, ms: u64) -> CheckPlan {
+    CheckPlan {
+        ids: move ids,
+        all: false,
+        ms: ms,
+        shard_i: 0u64,
+        shard_n: 1u64,
+        has_shard: false,
+        cache: .None,
+        out: .None,
+        json: true,
+        quiet: true,
+    }
+}
+
+fn ct_wrap(image: [u8]) -> Vec<u8> fails { package.WriteError } {
+    package.wrap_app(image, package.APP_ENTRY)?
+}
+
+// Hand-assembled tiny program: rX = imm32 (form 25), st.w [r0+0] = r1 (form 31).
+fn ct_emit_imm(mut p: Vec<u8>, reg: u8, val: u32) {
+    p.push(0xC0u8 | reg)
+    p.push(0xFFu8)
+    p.push((val & 0xFFu32).to_u8())
+    p.push(((val >> 8u32) & 0xFFu32).to_u8())
+    p.push(((val >> 16u32) & 0xFFu32).to_u8())
+    p.push(((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn ct_emit_store(mut p: Vec<u8>, addr: u32, val: u32) {
+    ct_emit_imm(mut p, 0u8, addr)
+    ct_emit_imm(mut p, 1u8, val)
+    p.push(0x81u8) // [r0+0] = r1
+    p.push(0x60u8)
+}
+
+// Draws one red pixel (window 0..0, 0..0, one frame) and displays it, then loops.
+fn ct_draw_image() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    // D/C low, display on / window commands.
+    ct_emit_store(mut p, 0x50080u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0x29u32) // display on
+    ct_emit_store(mut p, 0x11D08u32, 0x2Au32) // column window
+    ct_emit_store(mut p, 0x50080u32, 0x100u32) // D/C high
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x50080u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0x2Bu32) // row window
+    ct_emit_store(mut p, 0x50080u32, 0x100u32)
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0u32)
+    ct_emit_store(mut p, 0x50080u32, 0u32)
+    ct_emit_store(mut p, 0x11D08u32, 0x2Cu32) // RAMWR
+    ct_emit_store(mut p, 0x50080u32, 0x100u32)
+    ct_emit_store(mut p, 0x11D08u32, 0xF8u32) // RGB565 red high byte
+    ct_emit_store(mut p, 0x11D08u32, 0x00u32) // low byte: one frame complete
+    // add.rrr r1 = r1 + r1; bnez r0, -4 (r0 boot value is nonzero).
+    p.push(0x19u8)
+    p.push(0x1Cu8)
+    p.push(0xF0u8)
+    p.push(0x5Eu8)
+    p
+}
+
+fn ct_sample_entry(pkg: str) -> CatalogueEntry {
+    CatalogueEntry {
+        id: "tiny",
+        name: "Tiny",
+        version: "1",
+        author: "test",
+        license: "MIT",
+        repo: "",
+        url: "",
+        installer: "",
+        embedded: "",
+        hub: "",
+        package: pkg.clone(),
+        audio: "",
+        audio_bytes: 0u64,
+    }
+}
+
+test "check argument parsing and sharding determinism" {
+    match parse_check_args(["--help"]) {
+        CheckParse.Help => {}
+        _ => { assert false }
+    }
+    ct_expect_usage([], "missing package ID or FILE")
+    ct_expect_usage(["felucca", "--ms"], "--ms needs")
+    ct_expect_usage(["felucca", "--ms", "abc"], "invalid --ms")
+    ct_expect_usage(["felucca", "--shard"], "--shard needs")
+    ct_expect_usage(["felucca", "--shard=4/4"], "0 <= i < n")
+    ct_expect_usage(["felucca", "--shard=1/0"], "0 <= i < n")
+    ct_expect_usage(["felucca", "--shard=0/2/3"], "invalid --shard")
+    ct_expect_usage(["--all", "felucca"], "--all cannot be combined")
+    ct_expect_usage(["felucca", "--cache"], "--cache needs")
+    ct_expect_usage(["felucca", "--out="], "--out needs")
+    ct_expect_usage(["felucca", "--nope"], "unknown option")
+
+    match parse_check_args(["felucca", "a22", "--ms", "200", "--shard=1/4", "--json", "--quiet", "--cache=/tmp/c", "--out", "/tmp/o"]) {
+        CheckParse.Check { plan } => {
+            assert plan.ids.len() == 2u64
+            assert plan.ms == 200u64
+            assert plan.has_shard && plan.shard_i == 1u64 && plan.shard_n == 4u64
+            assert plan.json && plan.quiet
+            assert plan.cache is .Some
+            assert plan.out is .Some
+            assert !plan.all
+        }
+        _ => { assert false }
+    }
+    match parse_check_args(["--all"]) {
+        CheckParse.Check { plan } => {
+            assert plan.all && plan.ms == 8000u64 && !plan.has_shard
+        }
+        _ => { assert false }
+    }
+
+    // Cache location precedence: --cache, FM1_CACHE, XDG_CACHE_HOME/fm1/packages, HOME/.cache/fm1/packages.
+    assert check_cache_from(.Some("/flag"), .Some("/fm1"), .Some("/xdg"), .Some("/home")) == .Some("/flag")
+    assert check_cache_from(.None, .Some("/fm1"), .Some("/xdg"), .Some("/home")) == .Some("/fm1")
+    assert check_cache_from(.None, .None, .Some("/xdg"), .Some("/home")) == .Some("/xdg/fm1/packages")
+    assert check_cache_from(.None, .None, .None, .Some("/home")) == .Some("/home/.cache/fm1/packages")
+    match check_cache_from(.None, .None, .None, .None) {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+
+    // Sharding sorts labels and is deterministic across input order.
+    let labels = Vec.new<str>()
+    labels.push("zeta")
+    labels.push("alpha")
+    labels.push("mu")
+    labels.push("beta")
+    labels.push("omega")
+    labels.push("gamma")
+    let s0: Vec<str> = check_shard_labels(labels.view_of(), 0u64, 2u64)
+    let s1: Vec<str> = check_shard_labels(labels.view_of(), 1u64, 2u64)
+    assert s0.len() == 3u64 && s1.len() == 3u64
+    assert s0[0] == "alpha" && s0[1] == "gamma" && s0[2] == "omega"
+    assert s1[0] == "beta" && s1[1] == "mu" && s1[2] == "zeta"
+    let reversed = Vec.new<str>()
+    reversed.push("gamma")
+    reversed.push("alpha")
+    reversed.push("mu")
+    let r0: Vec<str> = check_shard_labels(reversed.view_of(), 0u64, 2u64)
+    assert r0[0] == "alpha" && r0[1] == "mu"
+    let all: Vec<str> = check_shard_labels(labels.view_of(), 0u64, 1u64)
+    assert all[0] == "alpha" && all[5] == "zeta"
+    // Every shard together covers the sorted labels once.
+    let seen = Map.new<str, u32>()
+    let sh: u64 = 0u64
+    while sh < 3u64 {
+        let part: Vec<str> = check_shard_labels(labels.view_of(), sh, 3u64)
+        let k: u64 = 0u64
+        while k < part.len() {
+            assert !seen.contains(part[k])
+            seen.insert(part[k].clone(), 1u32)
+            k += 1u64
+        }
+        sh += 1u64
+    }
+    assert seen.len() == 6u64
+}
+
+test "WAV header sample conversion and PCM analysis round trip" {
+    // Conversion: full signed word >> 8 clamped to i16.
+    assert audio_sample_from_word(0u32) == 0i32
+    assert audio_sample_from_word(0x00000100u32) == 1i32
+    assert audio_sample_from_word(0xFFFFFF00u32) == -1i32
+    assert audio_sample_from_word(0x7FFFFFFFu32) == 32767i32
+    assert audio_sample_from_word(0x80000000u32) == -32768i32
+
+    let words: [u32; 4] = [0x00000100u32, 0xFFFFFF00u32, 0x00000200u32, 0x80000000u32]
+    let pcm: Vec<u8> = pcm_from_words(words)
+    assert pcm.len() == 8u64
+    assert pcm[0] == 1u8 && pcm[1] == 0u8
+    assert pcm[2] == 0xFFu8 && pcm[3] == 0xFFu8
+    assert pcm[4] == 2u8 && pcm[5] == 0u8
+    assert pcm[6] == 0x00u8 && pcm[7] == 0x80u8
+
+    let wav: Vec<u8> = words_to_wav(words, WAV_SAMPLE_RATE_HZ)
+    assert wav.len() == 44u64 + 8u64
+    match parse_wav_header(wav.view_of()) {
+        .Some(h) => {
+            assert h.riff_bytes == 36u32 + 8u32
+            assert h.format == 1u16
+            assert h.channels == 2u16
+            assert h.sample_rate == 44100u32
+            assert h.byte_rate == 176400u32
+            assert h.block_align == 4u16
+            assert h.bits == 16u16
+            assert h.data_bytes == 8u32
+        }
+        .None => { assert false }
+    }
+    // Data bytes survive untouched.
+    let di: u64 = 0u64
+    while di < 8u64 {
+        assert wav[44u64 + di] == pcm[di]
+        di += 1u64
+    }
+    match parse_wav_header(b"\x00\x01\x02") {
+        .None => {}
+        .Some(_) => { assert false }
+    }
+
+    let an: PcmAnalysis = analyze_pcm(pcm.view_of())
+    assert an.samples == 4u64 && an.frames == 2u64
+    assert an.peak_raw == 32768u32
+    assert an.peak > 0.99 && an.peak <= 1.0
+    assert an.nonzero_samples == 4u64
+    assert an.clipped_samples == 1u64
+    assert an.zero_crossings == 3u64
+    assert !an.silent
+    let silence: Vec<u8> = pcm_from_words([0u32, 0u32])
+    let an2: PcmAnalysis = analyze_pcm(silence.view_of())
+    assert an2.silent && an2.peak_raw == 0u32 && an2.frames == 1u64
+
+    // WAV written from synthetic machine board audio ring (no session needed).
+    let b: board.Board = board.Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    c.put32(chip.RAM_BASE, 0x00000100u32)
+    c.put32(chip.RAM_BASE + 4u32, 0xFFFFFF00u32)
+    c.write32(0x12E1Cu32, chip.RAM_BASE)
+    c.write32(0x12E20u32, 4u32)
+    c.audio_events.push(chip.AudioHalf {
+        addr: chip.RAM_BASE,
+        words: 2u32,
+        cycle: 1u64,
+    })
+    b.sync(mut c)
+    assert b.audio.count == 2u64
+    let filled: Vec<u8> = words_to_wav([b.audio.word_at(0u64), b.audio.word_at(1u64)], WAV_SAMPLE_RATE_HZ)
+    match parse_wav_header(filled.view_of()) {
+        .Some(h) => { assert h.data_bytes == 4u32 }
+        .None => { assert false }
+    }
+}
+
+test "check catalogue audio hash match mismatch short partial updated two-core" {
+    // Known SHA-256 prefix on synthetic bytes ("abc").
+    let abc: Vec<u8> = std.bytes.of_str("abc")
+    assert sha256_prefix(abc.view_of()) == "ba7816bf8f01cfea"
+
+    let words: [u32; 4] = [0x00000100u32, 0xFFFFFF00u32, 0x00000200u32, 0xFFFFFF00u32]
+    let pcm: Vec<u8> = pcm_from_words(words)
+    let an: PcmAnalysis = analyze_pcm(pcm.view_of())
+    let good_hash: str = sha256_prefix(pcm.view_of())
+    let info = CheckCatalogInfo {
+        present: true,
+        id: "tiny",
+        package: "pkgprefix",
+        audio: good_hash.clone(),
+        audio_bytes: pcm.len(),
+    }
+    let ok: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    assert ok.status == "match"
+    assert ok.hash == good_hash
+    assert ok.hash_bytes == 8u64
+    assert ok.expected == good_hash
+    assert ok.expected_bytes == 8u64
+    assert ok.bytes == 8u64 && ok.frames == 2u64
+    assert ok.halves == 2u64 && ok.words == 4u64
+    assert !ok.silent && ok.peak_raw == 2u32
+
+    let bad_info = CheckCatalogInfo {
+        present: true,
+        id: "tiny",
+        package: "pkgprefix",
+        audio: "0000000000000000",
+        audio_bytes: pcm.len(),
+    }
+    let bad: CheckAudioInfo = evaluate_check_audio(bad_info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    assert bad.status == "mismatch"
+    assert bad.reason.contains("!=")
+
+    let short_info = CheckCatalogInfo {
+        present: true,
+        id: "tiny",
+        package: "pkgprefix",
+        audio: good_hash.clone(),
+        audio_bytes: 12u64,
+    }
+    let short: CheckAudioInfo = evaluate_check_audio(short_info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    assert short.status == "mismatch"
+    assert short.reason.contains("audio short")
+
+    let partial: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 200u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    assert partial.status == "unchecked"
+    assert partial.reason.contains("partial run")
+    assert partial.hash == good_hash
+
+    let updated: CheckAudioInfo = evaluate_check_audio(info, "otherprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    assert updated.status == "unchecked"
+    assert updated.reason.contains("differs from catalogued")
+
+    let two: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, true)
+    assert two.status == "unchecked"
+    assert two.reason.contains("two-core")
+
+    let unlisted: CheckAudioInfo = evaluate_check_audio(no_check_catalog_info(), "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    assert unlisted.status == "unchecked"
+    assert unlisted.reason.contains("no catalogue entry")
+    assert unlisted.hash == good_hash
+}
+
+test "check runner on tiny synthetic firmware packages" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1check")?
+        defer std.test.TempDir.close_quiet(move t)
+
+        // 1. Tiny drawing firmware: passes at --ms 1 (partial run, audio unchecked).
+        let draw_file: Vec<u8> = ct_wrap(ct_draw_image().view_of())?
+        let draw_path: str = std.path.join(t.path(), "draw.fwsc")
+        ct_write_file(draw_path, draw_file.view_of())?
+        let p1_ids = Vec.new<str>()
+        p1_ids.push(draw_path.clone())
+        let plan1 = ct_plan(move p1_ids, 1u64)
+        let empty_entries: Vec<CatalogueEntry> = Vec.new<CatalogueEntry>()
+        let s1: CheckSummary = check_execute(plan1, "", empty_entries.view_of())
+        assert s1.total == 1u64 && s1.checked == 1u64 && s1.pass == 1u64 && s1.fail == 0u64
+        assert s1.screen_ok == 1u64 && s1.screen_blank == 0u64
+        assert s1.audio_unchecked == 1u64 && s1.audio_match == 0u64
+        let r1: CheckPackageResult = s1.results[0]
+        assert r1.status == "pass"
+        assert r1.package_status == "unlisted"
+        assert r1.stopped == "limit_guest"
+        assert r1.cores == 1u64 && !r1.core1_released
+        assert r1.screen.ok && r1.screen.status == "ok"
+        assert r1.screen.nonblack_pixels == 1u64 && r1.screen.unique_colors == 2u64
+        assert r1.screen.frames == 1u64
+        assert r1.screen.display_on && r1.screen.lit
+        assert r1.screen.hash.starts_with("0x")
+        assert r1.audio.status == "unchecked"
+        assert r1.audio.reason.contains("no catalogue entry") || r1.audio.reason.contains("partial run")
+        assert r1.audio.silent
+        assert r1.steps == 240000u64 || r1.steps == 1u64 * CYCLES_PER_MS
+        assert r1.inputs_scheduled == 9u64
+        assert s1.shard == "0/1"
+
+        // 2. Unknown instruction fails.
+        let unk_file: Vec<u8> = ct_wrap(b"\x04\x00")?
+        let unk_path: str = std.path.join(t.path(), "unknown.fwsc")
+        ct_write_file(unk_path, unk_file.view_of())?
+        let p2_ids = Vec.new<str>()
+        p2_ids.push(unk_path.clone())
+        let s2: CheckSummary = check_execute(ct_plan(move p2_ids, 5u64), "", empty_entries.view_of())
+        assert s2.fail == 1u64 && s2.pass == 0u64 && s2.checked == 1u64
+        assert s2.results[0].status == "fail"
+        assert s2.results[0].stopped == "unknown_instruction"
+        assert s2.results[0].reason.contains("unknown instruction")
+        assert s2.failures.len() == 1u64 && s2.failures_total == 1u64
+        assert check_exit_code(s2) == 1u8
+
+        // 3. Unimplemented instruction is a gap.
+        let gap_file: Vec<u8> = ct_wrap(b"\x70\xec\x00\x00")?
+        let gap_path: str = std.path.join(t.path(), "gap.fwsc")
+        ct_write_file(gap_path, gap_file.view_of())?
+        let p3_ids = Vec.new<str>()
+        p3_ids.push(gap_path.clone())
+        let s3: CheckSummary = check_execute(ct_plan(move p3_ids, 5u64), "", empty_entries.view_of())
+        assert s3.gaps == 1u64 && s3.fail == 0u64 && s3.checked == 1u64
+        assert s3.results[0].status == "gap"
+        assert s3.results[0].reason.contains("unimplemented")
+        assert check_exit_code(s3) == 3u8
+
+        // 4. Missing file and unknown catalogue id are reported missing, not crashes.
+        let missing_path: str = std.path.join(t.path(), "nope.fwsc")
+        let p4_ids = Vec.new<str>()
+        p4_ids.push(missing_path.clone())
+        p4_ids.push("no-such-id")
+        let s4: CheckSummary = check_execute(ct_plan(move p4_ids, 1u64), "", empty_entries.view_of())
+        assert s4.total == 2u64 && s4.checked == 0u64 && s4.missing == 2u64
+        assert s4.results[0].status == "missing"
+        assert s4.results[1].status == "missing"
+        assert s4.results[0].reason.contains("file not found")
+        assert s4.results[1].reason.contains("unknown package id")
+        assert check_exit_code(s4) == 3u8
+
+        // 5. Cache lookup by catalogue id: pinned match and updated rebuild.
+        let cache_dir: str = std.path.join(t.path(), "cache")
+        std.sys.Fs.make_dir_all(cache_dir)?
+        let prefix: str = sha256_prefix(draw_file.view_of())
+        let cache_name: str = cache_file_name_for("tiny", prefix)
+        let cache_path: str = std.path.join(cache_dir, cache_name)
+        ct_write_file(cache_path, draw_file.view_of())?
+        let entries = Vec.new<CatalogueEntry>()
+        entries.push(ct_sample_entry(prefix.clone()))
+        let p5_ids = Vec.new<str>()
+        p5_ids.push("tiny")
+        let s5: CheckSummary = check_execute(ct_plan(move p5_ids, 1u64), cache_dir, entries.view_of())
+        assert s5.total == 1u64 && s5.pass == 1u64 && s5.missing == 0u64
+        assert s5.results[0].status == "pass"
+        assert s5.results[0].package_status == "match"
+        assert s5.results[0].expected_package == prefix
+        assert s5.results[0].package == prefix
+
+        // An updated cache file with a different actual prefix is run but audio unchecked.
+        let cache2: str = std.path.join(t.path(), "cache2")
+        std.sys.Fs.make_dir_all(cache2)?
+        let mut_img = ct_draw_image()
+        mut_img.push(0x00u8)
+        let upd_file: Vec<u8> = ct_wrap(mut_img.view_of())?
+        let upd_prefix: str = sha256_prefix(upd_file.view_of())
+        assert upd_prefix != prefix
+        let upd_path: str = std.path.join(cache2, cache_file_name_for("tiny", upd_prefix))
+        ct_write_file(upd_path, upd_file.view_of())?
+        let p6_ids = Vec.new<str>()
+        p6_ids.push("tiny")
+        let s6: CheckSummary = check_execute(ct_plan(move p6_ids, 1u64), cache2, entries.view_of())
+        assert s6.pass == 1u64
+        assert s6.results[0].package_status == "updated"
+        assert s6.results[0].package == upd_prefix
+        assert s6.results[0].audio.status == "unchecked"
+        assert s6.results[0].audio.reason.contains("differs from catalogued")
+
+        // 6. --out writes one JSON file per package.
+        let out_dir: str = std.path.join(t.path(), "results")
+        std.sys.Fs.make_dir_all(out_dir)?
+        let p7_ids = Vec.new<str>()
+        p7_ids.push(draw_path.clone())
+        let plan7 = ct_plan(move p7_ids, 1u64)
+        plan7.out = .Some(out_dir.clone())
+        let s7: CheckSummary = check_execute(plan7, "", empty_entries.view_of())
+        assert s7.pass == 1u64
+        let out_file: str = check_result_path(out_dir, draw_path)
+        assert std.sys.Fs.exists(out_file) ?? false
+        let out_text: str = std.sys.Fs.read_text(out_file)?
+        assert out_text.contains("draw.fwsc") || out_text.contains("\"status\":\"pass\"")
+    }
+}
+
+test "audio --wav writes WAV from a synthetic session ring" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1wav")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), ".fm1")
+
+        // Create a session with a tiny raw loop firmware.
+        let bin: str = std.path.join(t.path(), "loop.bin")
+        let loop_bytes: [u8; 4] = [0x19u8, 0x1Cu8, 0xF0u8, 0x5Eu8]
+        ct_write_file(bin, loop_bytes)?
+        let open_opts = OpenOptions {
+            firmware: bin.clone(),
+            session: .Some("s1"),
+            raw: true,
+            has_entry: true,
+            entry: 0x01C30000u32,
+            profile: PROFILE_COMPAT_240.clone(),
+            json: true,
+        }
+        let _o: OpenResult = op_open(root, open_opts)?
+
+        // Put synthetic audio words into the session's board ring and save state.
+        let data: SessionData = load_session_data(root, "s1")?
+        let st: MachineState = data.state
+        let m: Machine = st.machine
+        m.bus.board.audio.ring[0] = 0x00000100u32
+        m.bus.board.audio.ring[1] = 0xFFFFFF00u32
+        m.bus.board.audio.ring[2] = 0x00000200u32
+        m.bus.board.audio.ring[3] = 0xFFFFFF00u32
+        m.bus.board.audio.head = 0u64
+        m.bus.board.audio.count = 4u64
+        m.bus.board.audio.total_words = 4u64
+        let st2: MachineState = MachineState {
+            machine: m,
+            profile: st.profile,
+            halt_code: st.halt_code,
+            halt_pc: st.halt_pc,
+        }
+        let state_bytes: Vec<u8> = encode_machine_state(st2)
+        save_state(root, "s1", state_bytes.view_of())?
+
+        let wav_path: str = std.path.join(t.path(), "out.wav")
+        let aopts = AudioOptions { session: .Some("s1"), json: true, window_ms: 0u64 }
+        let res: AudioResult = op_audio_wav(root, aopts, .Some(wav_path.clone()))?
+        assert res.wav == wav_path
+        assert res.wav_bytes == 44u64 + 8u64
+        assert res.wav_frames == 2u64
+        assert !res.wav_limited
+        assert res.words == 4u64
+        assert std.sys.Fs.exists(wav_path) ?? false
+        let wav_data: Vec<u8> = std.sys.Fs.read(wav_path)?
+        assert wav_data.len() == 44u64 + 8u64
+        match parse_wav_header(wav_data.view_of()) {
+            .Some(h) => {
+                assert h.sample_rate == 44100u32
+                assert h.channels == 2u16 && h.bits == 16u16
+                assert h.data_bytes == 8u32
+            }
+            .None => { assert false }
+        }
+        assert wav_data[44u64] == 1u8 && wav_data[45u64] == 0u8
+        assert wav_data[46u64] == 0xFFu8 && wav_data[47u64] == 0xFFu8
+
+        // Parser: --wav accepts path and rejects missing/empty.
+        match parse_audio_full_args(["--wav", wav_path.clone(), "--ms", "25", "--json"]) {
+            AudioFullParse.Go { options } => {
+                assert options.wav is .Some
+                assert options.window_ms == 25u64
+                assert options.json
+            }
+            _ => { assert false }
+        }
+        match parse_audio_full_args(["--wav"]) {
+            AudioFullParse.Usage { message } => { assert message.contains("--wav needs") }
+            _ => { assert false }
+        }
+        match parse_audio_full_args(["--wav="]) {
+            AudioFullParse.Usage { message } => { assert message.contains("non-empty") }
+            _ => { assert false }
+        }
+
+        // Ring overflow is reported as limited.
+        let data2: SessionData = load_session_data(root, "s1")?
+        let st3: MachineState = data2.state
+        let m2: Machine = st3.machine
+        m2.bus.board.audio.overwritten = 5u64
+        let st4: MachineState = MachineState {
+            machine: m2,
+            profile: st3.profile,
+            halt_code: st3.halt_code,
+            halt_pc: st3.halt_pc,
+        }
+        let sb4: Vec<u8> = encode_machine_state(st4)
+        save_state(root, "s1", sb4.view_of())?
+        let wav2: str = std.path.join(t.path(), "limited.wav")
+        let aopts2 = AudioOptions { session: .Some("s1"), json: true, window_ms: 0u64 }
+        let res2: AudioResult = op_audio_wav(root, aopts2, .Some(wav2.clone()))?
+        assert res2.wav_limited
+        assert res2.note.contains("older words were overwritten")
+    }
+}

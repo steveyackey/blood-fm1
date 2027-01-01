@@ -489,6 +489,11 @@ pub struct AudioResult {
     pub halves: u64,
     pub words: u64,
     pub overwritten: u64,
+    @std.Json(omit_empty) pub wav: str,
+    pub wav_bytes: u64,
+    pub wav_frames: u64,
+    pub wav_limited: bool,
+    @std.Json(omit_empty) pub note: str,
     pub rate_hz: u64,
     pub cycle: u64,
     pub ms: f64,
@@ -1527,23 +1532,52 @@ pub enum AudioParse {
     Go { options: AudioOptions }
 }
 
-pub fn parse_audio_args(args: [str]) -> AudioParse {
+pub struct AudioFullOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub window_ms: u64
+    pub wav: Option<str>
+}
+
+pub enum AudioFullParse {
+    Help
+    Usage { message: str }
+    Go { options: AudioFullOptions }
+}
+
+pub fn parse_audio_full_args(args: [str]) -> AudioFullParse {
     let session: Option<str> = .None
     let json: bool = false
     let window_ms: u64 = 0u64
+    let wav: Option<str> = .None
     let i: u64 = 0u64
     let n: u64 = args.len()
     while i < n {
         let a: str = args[i]
         if a == "--help" || a == "-h" {
-            return AudioParse.Help
+            return AudioFullParse.Help
         } else if a == "--json" {
             json = true
+        } else if a == "--wav" || a.starts_with("--wav=") {
+            let v: str = ""
+            if a == "--wav" {
+                if i + 1u64 >= n {
+                    return AudioFullParse.Usage { message: "--wav needs a file path such as out/audio.wav" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            if v.is_empty() {
+                return AudioFullParse.Usage { message: "--wav needs a non-empty file path such as out/audio.wav" }
+            }
+            wav = .Some(v.clone())
         } else if a == "--ms" || a.starts_with("--ms=") {
             let v: str = ""
             if a == "--ms" {
                 if i + 1u64 >= n {
-                    return AudioParse.Usage { message: "--ms needs a non-negative integer" }
+                    return AudioFullParse.Usage { message: "--ms needs a non-negative integer" }
                 }
                 i += 1u64
                 v = args[i]
@@ -1552,13 +1586,13 @@ pub fn parse_audio_args(args: [str]) -> AudioParse {
             }
             match parse_u64_dec(v) {
                 .Some(x) => { window_ms = x }
-                .None => { return AudioParse.Usage { message: "invalid --ms '$v': expected a non-negative integer" } }
+                .None => { return AudioFullParse.Usage { message: "invalid --ms '$v': expected a non-negative integer" } }
             }
         } else if a == "--session" || a.starts_with("--session=") {
             let v: str = ""
             if a == "--session" {
                 if i + 1u64 >= n {
-                    return AudioParse.Usage { message: "--session needs a name such as s1" }
+                    return AudioFullParse.Usage { message: "--session needs a name such as s1" }
                 }
                 i += 1u64
                 v = args[i]
@@ -1567,13 +1601,29 @@ pub fn parse_audio_args(args: [str]) -> AudioParse {
             }
             session = .Some(v.clone())
         } else if a.starts_with("-") {
-            return AudioParse.Usage { message: "unknown option '$a'" }
+            return AudioFullParse.Usage { message: "unknown option '$a'" }
         } else {
-            return AudioParse.Usage { message: "unexpected argument '$a' (audio takes no positional arguments)" }
+            return AudioFullParse.Usage { message: "unexpected argument '$a' (audio takes no positional arguments)" }
         }
         i += 1u64
     }
-    AudioParse.Go { options: AudioOptions { session: session, json: json, window_ms: window_ms } }
+    AudioFullParse.Go {
+        options: AudioFullOptions { session: session, json: json, window_ms: window_ms, wav: wav }
+    }
+}
+
+fn parse_audio_args(args: [str]) -> AudioParse {
+    match parse_audio_full_args(args) {
+        AudioFullParse.Help => AudioParse.Help,
+        AudioFullParse.Usage { message } => AudioParse.Usage { message: message },
+        AudioFullParse.Go { options } => AudioParse.Go {
+            options: AudioOptions {
+                session: options.session,
+                json: options.json,
+                window_ms: options.window_ms,
+            }
+        },
+    }
 }
 
 pub fn parse_explain_args(args: [str]) -> SimpleParse {
@@ -3627,8 +3677,12 @@ fn count_unapplied(events: [InputEvent]) -> u64 {
     n
 }
 
+fn op_audio(root: str, opts: AudioOptions) -> AudioResult needs { std.sys.Fs } fails { OpError } {
+    op_audio_wav(root, opts, .None)?
+}
+
 @overflow(wrap)
-pub fn op_audio(root: str, opts: AudioOptions) -> AudioResult needs { std.sys.Fs } fails { OpError } {
+pub fn op_audio_wav(root: str, opts: AudioOptions, wav: Option<str>) -> AudioResult needs { std.sys.Fs } fails { OpError } {
     let name: str = resolve_session(root, opts.session)?
     let dir: str = session_dir(root, name)
     let lock = lock_session(dir)?
@@ -3641,9 +3695,38 @@ pub fn op_audio(root: str, opts: AudioOptions) -> AudioResult needs { std.sys.Fs
     let ms: f64 = cycle.to_f64() / 240000.0
     let a: board.Audio = m.bus.board.audio
     let peak: f64 = a.peak.to_f64() / 8388608.0
+    let wav_path: str = ""
+    let wav_bytes: u64 = 0u64
+    let wav_frames: u64 = 0u64
+    let wav_limited: bool = false
+    let note: str = ""
+    if wav is .Some(path) {
+        let words = Vec.new<u32>()
+        let wi: u64 = 0u64
+        while wi < a.count {
+            words.push(board.Audio.word_at(a, wi))
+            wi += 1u64
+        }
+        let wdata: Vec<u8> = words_to_wav(words.view_of(), WAV_SAMPLE_RATE_HZ)
+        fs_write_atomic(path, wdata.view_of(), "audio WAV")?
+        wav_path = path.clone()
+        wav_bytes = wdata.len()
+        match parse_wav_header(wdata.view_of()) {
+            .Some(h) => {
+                wav_frames = h.data_bytes.to_u64() / 4u64
+            }
+            .None => {
+                wav_frames = words.len() / 2u64
+            }
+        }
+        wav_limited = a.overwritten > 0u64
+        if wav_limited {
+            note = "audio ring is bounded: WAV holds the last ${words.len()} words; ${a.overwritten} older words were overwritten"
+        }
+    }
     save_state(root, name, raw.view_of())?
     save_meta(root, name, meta)?
-    let line: str = log_line(cycle, "audio", "peak=${peak} dropouts=${a.dropouts} halves=${a.halves}")
+    let line: str = log_line(cycle, "audio", "peak=${peak} dropouts=${a.dropouts} halves=${a.halves} wav=${wav_path}")
     append_log(root, name, line)?
     let next = Vec.new<str>()
     next.push("run --ms 1000")
@@ -3658,6 +3741,11 @@ pub fn op_audio(root: str, opts: AudioOptions) -> AudioResult needs { std.sys.Fs
         halves: a.halves,
         words: a.total_words,
         overwritten: a.overwritten,
+        wav: wav_path,
+        wav_bytes: wav_bytes,
+        wav_frames: wav_frames,
+        wav_limited: wav_limited,
+        note: note,
         rate_hz: 44117u64,
         cycle: cycle,
         ms: ms,
@@ -4155,7 +4243,7 @@ pub const SCREEN_USAGE: str = "usage: fm1 screen [--session S] [--out FILE] [--j
 
 pub const INPUT_USAGE: str = "usage: fm1 input [--session S] SPEC... [--json]\n  SPEC                 fm1-emu script syntax: 2000:C4 (press), 2500:C4^ (release), 2000:C4@90 (velocity),\n                       600:e6:-12 (encoder), 500:pot:800 (master pot), 2000:m903c64 (MIDI bytes),\n                       or an untimed control/key name applied now (C4, F#3, PLAY, OCT- ...)\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nTimed specs are guest milliseconds from session start and are stored in the machine state.\n"
 
-pub const AUDIO_USAGE: str = "usage: fm1 audio [--session S] [--ms N] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --ms N               optional guest time window label echoed in the result\n  --json               print one JSON object\n  --help, -h           show this help\nReports peak, dropouts, halves, captured words and overflow of the ALNK0 audio sink.\n"
+pub const AUDIO_USAGE: str = "usage: fm1 audio [--session S] [--ms N] [--wav PATH] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --ms N               optional guest time window label echoed in the result\n  --wav PATH           write the captured ring as a 44.1 kHz 16-bit stereo WAV\n  --json               print one JSON object\n  --help, -h           show this help\nReports peak, dropouts, halves, captured words and overflow of the ALNK0 audio sink.\nThe session ring is bounded (65536 words ~ 0.74 s); --wav writes what it still holds and reports overflow.\n"
 
 pub const EXPLAIN_USAGE: str = "usage: fm1 explain [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nExplains why the machine last stopped, with evidence from the current state.\n"
 
@@ -4181,6 +4269,12 @@ pub fn human_input(r: InputResult) -> str {
 pub fn human_audio(r: AudioResult) -> str {
     let s: str = "audio ${r.session}: peak=${r.peak} (raw ${r.peak_raw}) dropouts=${r.dropouts} halves=${r.halves} words=${r.words} overwritten=${r.overwritten}\n"
     s.push("rate: ${r.rate_hz} Hz, cycle: ${r.cycle} (${r.ms} ms)\n")
+    if !r.wav.is_empty() {
+        s.push("wav: ${r.wav} (${r.wav_bytes} bytes, ${r.wav_frames} frames, limited=${r.wav_limited})\n")
+    }
+    if !r.note.is_empty() {
+        s.push("note: ${r.note}\n")
+    }
     s.push("state_hash: ${r.state_hash}\n")
     s
 }
@@ -4251,20 +4345,64 @@ pub fn input_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+fn audio_args_have_wav(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--wav" || a.starts_with("--wav=") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn audio_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    match parse_audio_args(args) {
-        AudioParse.Help => {
+    if !audio_args_have_wav(args) {
+        match parse_audio_args(args) {
+            AudioParse.Help => {
+                let _ = say(AUDIO_USAGE)
+                return 0u8
+            }
+            AudioParse.Usage { message } => {
+                std.sys.Stdio.eprintln("fm1 audio: $message")
+                std.sys.Stdio.eprintln(AUDIO_USAGE)
+                return 2u8
+            }
+            AudioParse.Go { options } => {
+                let json: bool = options.json
+                let res: AudioResult = try { op_audio(SESSION_ROOT, options)? } catch { e => {
+                    std.sys.Stdio.eprintln("fm1 audio: ${e.message()}")
+                    return e.code()
+                } }
+                if json {
+                    emit_json<AudioResult>(res)
+                } else {
+                    let _ = say(human_audio(res))
+                }
+                return 0u8
+            }
+        }
+    }
+    match parse_audio_full_args(args) {
+        AudioFullParse.Help => {
             let _ = say(AUDIO_USAGE)
             0u8
         }
-        AudioParse.Usage { message } => {
+        AudioFullParse.Usage { message } => {
             std.sys.Stdio.eprintln("fm1 audio: $message")
             std.sys.Stdio.eprintln(AUDIO_USAGE)
             2u8
         }
-        AudioParse.Go { options } => {
+        AudioFullParse.Go { options } => {
             let json: bool = options.json
-            let res: AudioResult = try { op_audio(SESSION_ROOT, options)? } catch { e => {
+            let wav_opt: Option<str> = options.wav
+            let base: AudioOptions = AudioOptions {
+                session: options.session,
+                json: options.json,
+                window_ms: options.window_ms,
+            }
+            let res: AudioResult = try { op_audio_wav(SESSION_ROOT, base, wav_opt)? } catch { e => {
                 std.sys.Stdio.eprintln("fm1 audio: ${e.message()}")
                 return e.code()
             } }

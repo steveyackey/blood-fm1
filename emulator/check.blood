@@ -1,0 +1,1445 @@
+// Step-4 catalogue check: boot a firmware package on the compat-240 Machine
+// with fm1-emu's fixed 8 s script (keys, MIDI, PLAY), capture all ALNK0 audio
+// from the board ring while stepping, summarize the screen, and compare the
+// catalogue audio hash and package hash. Results stay small; --out writes one
+// JSON file per package.
+
+namespace emulator
+
+pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalogue package id (from the cache) or path to a .fwsc package\n  --all                check every catalogue package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz (default 8000; the catalogue script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz).\nA package whose cached hash differs from the catalogue (updated/rebuild) is run but its catalogue audio hash is unchecked.\nTwo-core packages (core 1 released) are reported not_ready; core 1 is not modelled at step 4.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match (not silent), no fault/unknown/gap.\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, two-core not_ready, or nothing checked.\n"
+
+pub const CHECK_FULL_MS: u64 = 8000u64
+pub const CHECK_DEFAULT_MS: u64 = CHECK_FULL_MS
+pub const CHECK_MIN_AUDIO_BYTES: u64 = 176400u64
+pub const CHECK_RESULT_CAP: u64 = 128u64
+pub const CHECK_FAILURE_CAP: u64 = 32u64
+pub const CHECK_CHUNK_STEPS: u64 = 4096u64
+pub const CHECK_WALL_LIMIT_NS: u64 = 600000000000u64
+pub const CHECK_KEY_C4: u8 = 21u8
+pub const CHECK_KEY_PLAY: u8 = 12u8
+pub const CHECK_INPUTS_COUNT: u64 = 9u64
+
+pub struct CheckPlan {
+    pub ids: Vec<str>
+    pub all: bool
+    pub ms: u64
+    pub shard_i: u64
+    pub shard_n: u64
+    pub has_shard: bool
+    pub cache: Option<str>
+    pub out: Option<str>
+    pub json: bool
+    pub quiet: bool
+}
+
+pub enum CheckParse {
+    Help
+    Usage { message: str }
+    Check { plan: CheckPlan }
+}
+
+pub fn parse_check_shard(s: str) -> Option<(u64, u64)> {
+    let slash: u64 = s.find("/") ?? s.len()
+    if slash >= s.len() || slash == 0u64 || slash + 1u64 >= s.len() {
+        return .None
+    }
+    let left: str = s[0..slash]
+    let right: str = s[slash + 1u64..s.len()]
+    // Reject a second slash or signs/spaces: both sides must be decimal digits.
+    let si: u64 = 0u64
+    while si < s.len() {
+        if si == slash {
+            si += 1u64
+            continue
+        }
+        let b: u8 = s.byte(si)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        si += 1u64
+    }
+    match parse_u64_dec(left) {
+        .Some(i) => {
+            match parse_u64_dec(right) {
+                .Some(n) => {
+                    if n == 0u64 || i >= n {
+                        .None
+                    } else {
+                        .Some((i, n))
+                    }
+                }
+                .None => .None,
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn parse_check_args(args: [str]) -> CheckParse {
+    let ids = Vec.new<str>()
+    let all: bool = false
+    let ms: u64 = CHECK_DEFAULT_MS
+    let shard_i: u64 = 0u64
+    let shard_n: u64 = 1u64
+    let has_shard: bool = false
+    let cache: Option<str> = .None
+    let out: Option<str> = .None
+    let json: bool = false
+    let quiet: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return CheckParse.Help
+        } else if a == "--all" {
+            all = true
+        } else if a == "--json" {
+            json = true
+        } else if a == "--quiet" {
+            quiet = true
+        } else if a == "--ms" || a.starts_with("--ms=") {
+            let v: str = ""
+            if a == "--ms" {
+                if i + 1u64 >= n {
+                    return CheckParse.Usage { message: "--ms needs a non-negative integer (guest milliseconds at 240 MHz)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[5..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x > MAX_MS {
+                        return CheckParse.Usage { message: "--ms $x is too large (max $MAX_MS)" }
+                    }
+                    ms = x
+                }
+                .None => {
+                    return CheckParse.Usage { message: "invalid --ms '$v': expected a non-negative integer" }
+                }
+            }
+        } else if a == "--shard" || a.starts_with("--shard=") {
+            let v: str = ""
+            if a == "--shard" {
+                if i + 1u64 >= n {
+                    return CheckParse.Usage { message: "--shard needs i/n such as 0/8" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_check_shard(v) {
+                .Some(pair) => {
+                    shard_i = pair.0
+                    shard_n = pair.1
+                    has_shard = true
+                }
+                .None => {
+                    return CheckParse.Usage { message: "invalid --shard '$v': expected i/n with 0 <= i < n and n > 0 (e.g. 0/8)" }
+                }
+            }
+        } else if a == "--cache" || a.starts_with("--cache=") {
+            let v: str = ""
+            if a == "--cache" {
+                if i + 1u64 >= n {
+                    return CheckParse.Usage { message: "--cache needs a directory" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            if v.is_empty() {
+                return CheckParse.Usage { message: "--cache needs a non-empty directory" }
+            }
+            cache = .Some(v.clone())
+        } else if a == "--out" || a.starts_with("--out=") {
+            let v: str = ""
+            if a == "--out" {
+                if i + 1u64 >= n {
+                    return CheckParse.Usage { message: "--out needs a directory such as check-out" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            if v.is_empty() {
+                return CheckParse.Usage { message: "--out needs a non-empty directory" }
+            }
+            out = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return CheckParse.Usage { message: "unknown option '$a'" }
+        } else {
+            ids.push(a.clone())
+        }
+        i += 1u64
+    }
+    if all && !ids.is_empty() {
+        return CheckParse.Usage { message: "--all cannot be combined with package IDs or files" }
+    }
+    if !all && ids.is_empty() {
+        return CheckParse.Usage { message: "missing package ID or FILE (or pass --all)" }
+    }
+    CheckParse.Check {
+        plan: CheckPlan {
+            ids: ids,
+            all: all,
+            ms: ms,
+            shard_i: shard_i,
+            shard_n: shard_n,
+            has_shard: has_shard,
+            cache: cache,
+            out: out,
+            json: json,
+            quiet: quiet,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache location and target selection.
+
+pub fn check_cache_from(
+    flag: Option<str>,
+    fm1_cache: Option<str>,
+    xdg_cache: Option<str>,
+    home: Option<str>,
+) -> Option<str> {
+    if flag is .Some(dir) {
+        return .Some(dir.clone())
+    }
+    if fm1_cache is .Some(dir) {
+        return .Some(dir.clone())
+    }
+    if xdg_cache is .Some(base) {
+        return .Some(std.path.join(base, "fm1/packages"))
+    }
+    if home is .Some(base) {
+        return .Some(std.path.join(base, ".cache/fm1/packages"))
+    }
+    .None
+}
+
+pub fn check_resolve_cache_dir(flag: Option<str>) -> Option<str> needs { std.sys.Env } {
+    check_cache_from(
+        flag,
+        std.sys.Env.var_non_empty("FM1_CACHE"),
+        std.sys.Env.var_non_empty("XDG_CACHE_HOME"),
+        std.sys.Env.var_non_empty("HOME"),
+    )
+}
+
+fn check_str_cmp(a: str, b: str) -> i32 {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x < y {
+            return -1i32
+        }
+        if x > y {
+            return 1i32
+        }
+        i += 1u64
+    }
+    if na < nb {
+        -1i32
+    } else if na > nb {
+        1i32
+    } else {
+        0i32
+    }
+}
+
+fn sort_check_strs(mut v: Vec<str>) {
+    let n: u64 = v.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: str = v[i].clone()
+        let j: u64 = i
+        while j > 0u64 && check_str_cmp(v[j - 1u64], key) > 0i32 {
+            v[j] = v[j - 1u64].clone()
+            j -= 1u64
+        }
+        v[j] = key
+        i += 1u64
+    }
+}
+
+pub fn check_sort_labels(labels: [str]) -> Vec<str> {
+    let v = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < labels.len() {
+        v.push(labels[i].clone())
+        i += 1u64
+    }
+    sort_check_strs(mut v)
+    v
+}
+
+/// Deterministic shard: sort labels lexicographically, keep index % n == i.
+fn check_shard_labels(labels: [str], shard_i: u64, shard_n: u64) -> Vec<str> {
+    let sorted: Vec<str> = check_sort_labels(labels)
+    let out = Vec.new<str>()
+    if shard_n == 0u64 {
+        return out
+    }
+    let i: u64 = 0u64
+    while i < sorted.len() {
+        if (i % shard_n) == shard_i {
+            out.push(sorted[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub struct CheckCatalogInfo {
+    pub present: bool
+    pub id: str
+    pub package: str
+    pub audio: str
+    pub audio_bytes: u64
+}
+
+pub fn no_check_catalog_info() -> CheckCatalogInfo {
+    CheckCatalogInfo {
+        present: false,
+        id: "",
+        package: "",
+        audio: "",
+        audio_bytes: 0u64,
+    }
+}
+
+fn catalogue_check_info(entries: [CatalogueEntry], idx: u64) -> CheckCatalogInfo {
+    let e: CatalogueEntry = entries[idx]
+    CheckCatalogInfo {
+        present: true,
+        id: e.id.clone(),
+        package: e.package.clone(),
+        audio: e.audio.clone(),
+        audio_bytes: e.audio_bytes,
+    }
+}
+
+fn check_looks_like_file(arg: str) -> bool {
+    arg.contains("/") || arg.ends_with(".fwsc") || arg.ends_with(".bin") || arg.ends_with(".elf")
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+fn is_updated_cache_name(name: str, id: str) -> bool {
+    let prefix: str = "${id}-"
+    let need: u64 = prefix.len() + 16u64 + 5u64
+    if name.len() != need || !name.starts_with(prefix) || !name.ends_with(".fwsc") {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if !is_hex_digit(name.byte(prefix.len() + i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn list_cache_names(cache_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    if cache_dir.is_empty() || !(std.sys.Fs.exists(cache_dir) ?? false) {
+        return out
+    }
+    let listed: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try { std.sys.Fs.list(cache_dir)? }
+    match listed {
+        .Ok(entries) => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let e: std.sys.DirEntry = entries[i]
+                let is_dir: bool = match e.kind {
+                    std.sys.FileKind.Dir => true,
+                    _ => false,
+                }
+                if !is_dir {
+                    out.push(e.name.clone())
+                }
+                i += 1u64
+            }
+        }
+        .Err(e) => {}
+    }
+    sort_check_strs(mut out)
+    out
+}
+
+pub struct CheckTarget {
+    pub label: str
+    pub is_id: bool
+    pub file: str
+    pub entry_index: Option<u64>
+    pub expected_package: str
+    pub missing: str
+    pub pinned: bool
+}
+
+fn clone_check_target(t: CheckTarget) -> CheckTarget {
+    CheckTarget {
+        label: t.label.clone(),
+        is_id: t.is_id,
+        file: t.file.clone(),
+        entry_index: t.entry_index,
+        expected_package: t.expected_package.clone(),
+        missing: t.missing.clone(),
+        pinned: t.pinned,
+    }
+}
+
+fn sort_check_targets(mut targets: Vec<CheckTarget>) {
+    let n: u64 = targets.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: CheckTarget = clone_check_target(targets[i])
+        let j: u64 = i
+        while j > 0u64 && check_str_cmp(targets[j - 1u64].label, key.label) > 0i32 {
+            targets[j] = clone_check_target(targets[j - 1u64])
+            j -= 1u64
+        }
+        targets[j] = key
+        i += 1u64
+    }
+}
+
+fn resolve_check_targets(
+    plan: CheckPlan,
+    entries: [CatalogueEntry],
+    cache_dir: str,
+) -> Vec<CheckTarget> needs { std.sys.Fs } {
+    let all_targets = Vec.new<CheckTarget>()
+    if plan.all {
+        let i: u64 = 0u64
+        while i < entries.len() {
+            let e: CatalogueEntry = entries[i]
+            all_targets.push(CheckTarget {
+                label: e.id.clone(),
+                is_id: true,
+                file: "",
+                entry_index: .Some(i),
+                expected_package: e.package.clone(),
+                missing: "",
+                pinned: false,
+            })
+            i += 1u64
+        }
+    } else {
+        let i: u64 = 0u64
+        while i < plan.ids.len() {
+            let arg: str = plan.ids[i]
+            match find_entry_index(entries, arg) {
+                .Some(idx) => {
+                    let e: CatalogueEntry = entries[idx]
+                    all_targets.push(CheckTarget {
+                        label: arg.clone(),
+                        is_id: true,
+                        file: "",
+                        entry_index: .Some(idx),
+                        expected_package: e.package.clone(),
+                        missing: "",
+                        pinned: false,
+                    })
+                }
+                .None => {
+                    let exists: bool = std.sys.Fs.exists(arg) ?? false
+                    if check_looks_like_file(arg) || exists {
+                        all_targets.push(CheckTarget {
+                            label: arg.clone(),
+                            is_id: false,
+                            file: arg.clone(),
+                            entry_index: .None,
+                            expected_package: "",
+                            missing: "",
+                            pinned: false,
+                        })
+                    } else {
+                        all_targets.push(CheckTarget {
+                            label: arg.clone(),
+                            is_id: true,
+                            file: "",
+                            entry_index: .None,
+                            expected_package: "",
+                            missing: "unknown package id '$arg' (not in catalogue and no such file)",
+                            pinned: false,
+                        })
+                    }
+                }
+            }
+            i += 1u64
+        }
+    }
+    sort_check_targets(mut all_targets)
+    let selected = Vec.new<CheckTarget>()
+    if plan.has_shard {
+        let labels = Vec.new<str>()
+        let li: u64 = 0u64
+        while li < all_targets.len() {
+            labels.push(all_targets[li].label.clone())
+            li += 1u64
+        }
+        let kept: Vec<str> = check_shard_labels(labels.view_of(), plan.shard_i, plan.shard_n)
+        let k: u64 = 0u64
+        while k < all_targets.len() {
+            if kept.contains(all_targets[k].label) {
+                selected.push(clone_check_target(all_targets[k]))
+            }
+            k += 1u64
+        }
+    } else {
+        let k: u64 = 0u64
+        while k < all_targets.len() {
+            selected.push(clone_check_target(all_targets[k]))
+            k += 1u64
+        }
+    }
+
+    let cache_names: Vec<str> = list_cache_names(cache_dir)
+    let resolved = Vec.new<CheckTarget>()
+    let ti: u64 = 0u64
+    while ti < selected.len() {
+        let t: CheckTarget = clone_check_target(selected[ti])
+        if t.is_id && t.missing.is_empty() {
+            match t.entry_index {
+                .Some(idx) => {
+                    if cache_dir.is_empty() {
+                        t.missing = "cannot determine cache directory; use --cache DIR or set FM1_CACHE, XDG_CACHE_HOME or HOME"
+                    } else {
+                        let e: CatalogueEntry = entries[idx]
+                        let pinned_name: str = cache_file_name_for(e.id, e.package)
+                        let pinned_path: str = std.path.join(cache_dir, pinned_name)
+                        if std.sys.Fs.exists(pinned_path) ?? false {
+                            t.file = pinned_path
+                            t.pinned = true
+                            t.expected_package = e.package.clone()
+                        } else {
+                            let found: str = ""
+                            let ci: u64 = 0u64
+                            while ci < cache_names.len() {
+                                if is_updated_cache_name(cache_names[ci], e.id) {
+                                    found = cache_names[ci].clone()
+                                    break
+                                }
+                                ci += 1u64
+                            }
+                            if found.is_empty() {
+                                t.missing = "not in cache: expected ${pinned_name} or updated ${e.id}-<hash>.fwsc (run 'fm1 fetch ${e.id}')"
+                            } else {
+                                t.file = std.path.join(cache_dir, found)
+                                t.pinned = false
+                                t.expected_package = e.package.clone()
+                            }
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        resolved.push(t)
+        ti += 1u64
+    }
+    resolved
+}
+
+// ---------------------------------------------------------------------------
+// Result structs.
+
+@derive(std.Json)
+pub struct CheckScreenInfo {
+    pub ok: bool
+    pub status: str
+    pub hash: str
+    pub width: u64,
+    pub height: u64,
+    pub nonblack_pixels: u64,
+    pub unique_colors: u64,
+    pub frames: u64,
+    pub revision: u32,
+    pub display_on: bool,
+    pub lit: bool,
+}
+
+@derive(std.Json)
+pub struct CheckAudioInfo {
+    pub status: str,
+    pub hash: str,
+    pub hash_bytes: u64,
+    @std.Json(omit_empty) pub expected: str,
+    pub expected_bytes: u64,
+    @std.Json(omit_empty) pub reason: str,
+    pub bytes: u64,
+    pub frames: u64,
+    pub peak: f64,
+    pub peak_raw: u32,
+    pub silent: bool,
+    pub nonzero_samples: u64,
+    pub zero_crossings: u64,
+    pub clipped_samples: u64,
+    pub dropouts: u64,
+    pub halves: u64,
+    pub words: u64,
+    pub overwritten: u64,
+}
+
+@derive(std.Json)
+pub struct CheckPackageResult {
+    pub id: str,
+    pub path: str,
+    pub status: str,
+    @std.Json(omit_empty) pub reason: str,
+    @std.Json(omit_empty) pub package: str,
+    @std.Json(omit_empty) pub expected_package: str,
+    pub package_status: str,
+    pub cores: u64,
+    pub core1_released: bool,
+    pub stopped: str,
+    @std.Json(omit_empty) pub pc: str,
+    pub cycle: u64,
+    pub ms: f64,
+    pub steps: u64,
+    pub inputs_scheduled: u64,
+    pub wall_ms: f64,
+    pub state_hash: str,
+    pub resets: u64,
+    pub unknown_accesses: u64,
+    @std.Json(omit_empty) pub unknown_first: str,
+    pub exceptions: u64,
+    pub screen: CheckScreenInfo,
+    pub audio: CheckAudioInfo,
+}
+
+@derive(std.Json)
+pub struct CheckFailure {
+    pub id: str,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct CheckSummary {
+    pub shard: str,
+    pub cache: str,
+    @std.Json(omit_empty) pub out: str,
+    pub requested_ms: u64,
+    pub total: u64,
+    pub checked: u64,
+    pub pass: u64,
+    pub fail: u64,
+    pub gaps: u64,
+    pub not_ready: u64,
+    pub missing: u64,
+    pub audio_match: u64,
+    pub audio_mismatch: u64,
+    pub audio_unchecked: u64,
+    pub screen_ok: u64,
+    pub screen_blank: u64,
+    pub failures: Vec<CheckFailure>,
+    pub failures_total: u64,
+    pub results: Vec<CheckPackageResult>,
+    pub results_omitted: u64,
+    @std.Json(omit_empty) pub note: str,
+}
+
+// ---------------------------------------------------------------------------
+// Screen, audio and result helpers.
+
+pub fn blank_check_screen() -> CheckScreenInfo {
+    CheckScreenInfo {
+        ok: false,
+        status: "blank",
+        hash: "0x0000000000000000",
+        width: 240u64,
+        height: 240u64,
+        nonblack_pixels: 0u64,
+        unique_colors: 0u64,
+        frames: 0u64,
+        revision: 0u32,
+        display_on: false,
+        lit: false,
+    }
+}
+
+pub fn blank_check_audio(status: str, reason: str) -> CheckAudioInfo {
+    CheckAudioInfo {
+        status: status.clone(),
+        hash: "",
+        hash_bytes: 0u64,
+        expected: "",
+        expected_bytes: 0u64,
+        reason: reason.clone(),
+        bytes: 0u64,
+        frames: 0u64,
+        peak: 0.0,
+        peak_raw: 0u32,
+        silent: true,
+        nonzero_samples: 0u64,
+        zero_crossings: 0u64,
+        clipped_samples: 0u64,
+        dropouts: 0u64,
+        halves: 0u64,
+        words: 0u64,
+        overwritten: 0u64,
+    }
+}
+
+fn analyze_check_screen(m: Machine) -> CheckScreenInfo {
+    let sc: board.Screen = m.bus.board.screen
+    let nonblack: u64 = 0u64
+    let unique: u64 = 0u64
+    let seen = Map.new<u16, u32>()
+    let i: u64 = 0u64
+    while i < sc.fb.len() {
+        let px: u16 = sc.fb[i]
+        if px != 0u16 {
+            nonblack += 1u64
+        }
+        if !seen.contains(px) {
+            seen.insert(px, 1u32)
+            unique += 1u64
+        }
+        i += 1u64
+    }
+    let incomplete_arg: bool = sc.phase == board.PHASE_ARG && sc.arg_next < sc.arg_need
+    let incomplete_pixel: bool = sc.phase == board.PHASE_PIXEL && sc.pixel_has_hi
+    let protocol_error: bool = incomplete_arg || incomplete_pixel
+    let status: str = if protocol_error {
+        "protocol_error"
+    } else if nonblack == 0u64 {
+        if sc.frames == 0u64 && sc.revision == 0u32 {
+            "no_spi"
+        } else {
+            "blank"
+        }
+    } else if sc.frames == 0u64 {
+        "incomplete"
+    } else {
+        "ok"
+    }
+    let ok: bool = status == "ok"
+    CheckScreenInfo {
+        ok: ok,
+        status: status,
+        hash: "0x${hex_width(m.screen_hash(), 16u64)}",
+        width: board.SCREEN_W,
+        height: board.SCREEN_H,
+        nonblack_pixels: nonblack,
+        unique_colors: unique,
+        frames: sc.frames,
+        revision: sc.revision,
+        display_on: sc.display_on,
+        lit: m.display_lit(),
+    }
+}
+
+/// Compare captured raw PCM with the catalogue entry's expected audio hash.
+pub fn evaluate_check_audio(
+    info: CheckCatalogInfo,
+    actual_package: str,
+    requested_ms: u64,
+    analysis: PcmAnalysis,
+    pcm: [u8],
+    dropouts: u64,
+    halves: u64,
+    words: u64,
+    overwritten: u64,
+    core1_released: bool,
+) -> CheckAudioInfo {
+    let status: str = "unchecked"
+    let reason: str = ""
+    let hash: str = ""
+    let hash_bytes: u64 = 0u64
+    let expected: str = if info.present && !(core1_released && info.package != actual_package) {
+        info.audio.clone()
+    } else {
+        ""
+    }
+    let expected_bytes: u64 = if info.present { info.audio_bytes } else { 0u64 }
+
+    if !info.present {
+        hash = sha256_prefix(pcm)
+        hash_bytes = pcm.len()
+        reason = "no catalogue entry for this file; audio hash is informational"
+    } else if actual_package != info.package {
+        hash = sha256_prefix(pcm)
+        hash_bytes = pcm.len()
+        reason = "package hash ${actual_package} differs from catalogued ${info.package} (updated/rebuild); catalogue audio hash unchecked"
+    } else if core1_released {
+        let cut: u64 = info.audio_bytes
+        if cut > 0u64 && cut <= pcm.len() {
+            hash = sha256_prefix(pcm[0..cut])
+            hash_bytes = cut
+        } else {
+            hash = sha256_prefix(pcm)
+            hash_bytes = pcm.len()
+        }
+        reason = "two-core firmware (core 1 released): audio hash informational at step 4"
+    } else if info.audio.is_empty() || info.audio_bytes == 0u64 {
+        hash = sha256_prefix(pcm)
+        hash_bytes = pcm.len()
+        reason = "catalogue entry has no audio hash"
+    } else if requested_ms < CHECK_FULL_MS {
+        hash = sha256_prefix(pcm)
+        hash_bytes = pcm.len()
+        reason = "partial run (--ms $requested_ms < $CHECK_FULL_MS): catalogue audio hash checked only at $CHECK_FULL_MS ms"
+    } else {
+        let cut: u64 = info.audio_bytes
+        if pcm.len() < cut {
+            hash = sha256_prefix(pcm)
+            hash_bytes = pcm.len()
+            status = "mismatch"
+            reason = "audio short: got ${pcm.len()} bytes, need $cut"
+        } else {
+            hash = sha256_prefix(pcm[0..cut])
+            hash_bytes = cut
+            if hash == info.audio {
+                status = "match"
+                reason = ""
+            } else {
+                status = "mismatch"
+                reason = "audio hash $hash != expected ${info.audio} (first $cut bytes)"
+            }
+        }
+    }
+    CheckAudioInfo {
+        status: status,
+        hash: hash,
+        hash_bytes: hash_bytes,
+        expected: expected,
+        expected_bytes: expected_bytes,
+        reason: reason,
+        bytes: pcm.len(),
+        frames: analysis.frames,
+        peak: analysis.peak,
+        peak_raw: analysis.peak_raw,
+        silent: analysis.silent,
+        nonzero_samples: analysis.nonzero_samples,
+        zero_crossings: analysis.zero_crossings,
+        clipped_samples: analysis.clipped_samples,
+        dropouts: dropouts,
+        halves: halves,
+        words: words,
+        overwritten: overwritten,
+    }
+}
+
+fn check_missing_result(label: str, reason: str, info: CheckCatalogInfo) -> CheckPackageResult {
+    let expected_pkg: str = if info.present { info.package.clone() } else { "" }
+    CheckPackageResult {
+        id: label.clone(),
+        path: "",
+        status: "missing",
+        reason: reason.clone(),
+        package: "",
+        expected_package: expected_pkg,
+        package_status: "missing",
+        cores: 0u64,
+        core1_released: false,
+        stopped: "missing",
+        pc: "",
+        cycle: 0u64,
+        ms: 0.0,
+        steps: 0u64,
+        inputs_scheduled: 0u64,
+        wall_ms: 0.0,
+        state_hash: "",
+        resets: 0u64,
+        unknown_accesses: 0u64,
+        unknown_first: "",
+        exceptions: 0u64,
+        screen: blank_check_screen(),
+        audio: blank_check_audio("unchecked", "package missing"),
+    }
+}
+
+struct CheckFailParts {
+    label: str,
+    path: str,
+    package_hash: str,
+    expected_package: str,
+    package_status: str,
+    reason: str,
+}
+
+fn check_fail_simple(parts: CheckFailParts) -> CheckPackageResult {
+    CheckPackageResult {
+        id: parts.label.clone(),
+        path: parts.path.clone(),
+        status: "fail",
+        reason: parts.reason.clone(),
+        package: parts.package_hash.clone(),
+        expected_package: parts.expected_package.clone(),
+        package_status: parts.package_status.clone(),
+        cores: 0u64,
+        core1_released: false,
+        stopped: "load_error",
+        pc: "",
+        cycle: 0u64,
+        ms: 0.0,
+        steps: 0u64,
+        inputs_scheduled: 0u64,
+        wall_ms: 0.0,
+        state_hash: "",
+        resets: 0u64,
+        unknown_accesses: 0u64,
+        unknown_first: "",
+        exceptions: 0u64,
+        screen: blank_check_screen(),
+        audio: blank_check_audio("unchecked", parts.reason),
+    }
+}
+
+fn schedule_check_script(mut m: Machine) -> u64 {
+    let at_c4: u64 = 2000u64 * CYCLES_PER_MS
+    let at_up: u64 = 3500u64 * CYCLES_PER_MS
+    let at_play: u64 = 5000u64 * CYCLES_PER_MS
+    let _s0: u64 = m.schedule_event(at_c4, INPUT_KEY_DOWN, CHECK_KEY_C4.to_u32(), 0i32)
+    let _s1: u64 = m.schedule_event(at_c4, INPUT_MIDI, 0x90u32, 0i32)
+    let _s2: u64 = m.schedule_event(at_c4, INPUT_MIDI, 0x3cu32, 0i32)
+    let _s3: u64 = m.schedule_event(at_c4, INPUT_MIDI, 0x64u32, 0i32)
+    let _s4: u64 = m.schedule_event(at_up, INPUT_KEY_UP, CHECK_KEY_C4.to_u32(), 0i32)
+    let _s5: u64 = m.schedule_event(at_up, INPUT_MIDI, 0x80u32, 0i32)
+    let _s6: u64 = m.schedule_event(at_up, INPUT_MIDI, 0x3cu32, 0i32)
+    let _s7: u64 = m.schedule_event(at_up, INPUT_MIDI, 0x00u32, 0i32)
+    let _s8: u64 = m.schedule_event(at_play, INPUT_KEY_DOWN, CHECK_KEY_PLAY.to_u32(), 0i32)
+    CHECK_INPUTS_COUNT
+}
+
+fn drain_check_audio(mut m: Machine, mut pcm: Vec<u8>) {
+    let n: u64 = m.bus.board.audio.count
+    let i: u64 = 0u64
+    while i < n {
+        let w_opt: Option<u32> = board.Audio.pop_word(mut m.bus.board.audio)
+        if w_opt is .Some(w) {
+            append_sample_le(mut pcm, w)
+        }
+        i += 1u64
+    }
+}
+
+fn check_run_machine(
+    move m: Machine,
+    label: str,
+    path: str,
+    actual_package: str,
+    info: CheckCatalogInfo,
+    package_status: str,
+    requested_ms: u64,
+) -> CheckPackageResult {
+    let expected_pkg: str = if info.present { info.package.clone() } else { "" }
+    let _inputs: u64 = schedule_check_script(mut m)
+    let limit_steps: u64 = requested_ms * CYCLES_PER_MS
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let pcm = Vec.new<u8>()
+    let started_ns: u64 = std.perf.now_ns()
+    let stopped: str = "limit_guest"
+    let stop_pc: u32 = m.cpu.pc
+    let stop_form: str = ""
+    let stop_fault_kind: u8 = 0u8
+    let stop_fault_addr: u32 = 0u32
+    let retired: u64 = 0u64
+    let exceptions: u64 = 0u64
+    let halted: bool = false
+    while retired < limit_steps && !halted {
+        let inner: u64 = 0u64
+        while inner < CHECK_CHUNK_STEPS && retired < limit_steps {
+            let sr: cpu.StepResult = m.step(mut cache)
+            if sr.status == cpu.StepStatus.Ok {
+                retired += 1u64
+            } else if sr.status == cpu.StepStatus.Gap {
+                stopped = "unimplemented"
+                stop_pc = sr.pc
+                stop_form = isa.form_id(sr.base)
+                halted = true
+                break
+            } else if sr.status == cpu.StepStatus.UnknownInstruction {
+                stopped = "unknown_instruction"
+                stop_pc = sr.pc
+                halted = true
+                break
+            } else if sr.status == cpu.StepStatus.Truncated {
+                stopped = "truncated"
+                stop_pc = sr.pc
+                halted = true
+                break
+            } else {
+                stopped = "fault"
+                stop_pc = sr.pc
+                stop_fault_kind = sr.fault_kind
+                stop_fault_addr = sr.fault_addr
+                halted = true
+                break
+            }
+            match sr.exception {
+                .Some(_ex) => { exceptions += 1u64 }
+                .None => {}
+            }
+            inner += 1u64
+        }
+        drain_check_audio(mut m, mut pcm)
+        if !halted {
+            let now_ns: u64 = std.perf.now_ns()
+            if now_ns >= started_ns && now_ns - started_ns > CHECK_WALL_LIMIT_NS {
+                stopped = "limit_wall"
+                stop_pc = m.cpu.pc
+                halted = true
+            }
+        }
+    }
+    drain_check_audio(mut m, mut pcm)
+    let end_ns: u64 = std.perf.now_ns()
+    let wall_ns: u64 = if end_ns >= started_ns { end_ns - started_ns } else { 0u64 }
+    let wall_ms: f64 = wall_ns.to_f64() / 1000000.0
+    let pending_ex: u64 = m.cpu.exceptions.len()
+    let exceptions_total: u64 = exceptions + pending_ex
+
+    let core1_released: bool = m.bus.chip.cpu1_release
+    let cores: u64 = if core1_released { 2u64 } else { 1u64 }
+    let screen_info: CheckScreenInfo = analyze_check_screen(m)
+    let analysis: PcmAnalysis = analyze_pcm(pcm.view_of())
+    let aud: board.Audio = m.bus.board.audio
+    let audio_info: CheckAudioInfo = evaluate_check_audio(
+        info,
+        actual_package,
+        requested_ms,
+        analysis,
+        pcm.view_of(),
+        aud.dropouts,
+        aud.halves,
+        aud.total_words,
+        aud.overwritten,
+        core1_released,
+    )
+
+    let status: str = "pass"
+    let reason: str = ""
+    if stopped == "unimplemented" {
+        status = "gap"
+        reason = "unimplemented instruction form '${stop_form}' at ${hex32(stop_pc)}"
+    } else if stopped == "unknown_instruction" {
+        status = "fail"
+        reason = "unknown instruction at ${hex32(stop_pc)}"
+    } else if stopped == "truncated" {
+        status = "fail"
+        reason = "truncated instruction at ${hex32(stop_pc)}"
+    } else if stopped == "fault" {
+        status = "fail"
+        reason = "fault kind ${stop_fault_kind} at ${hex32(stop_pc)} near ${hex32(stop_fault_addr)}"
+    } else if stopped == "limit_wall" {
+        status = "fail"
+        reason = "wall-time limit reached at ${hex32(stop_pc)} (${wall_ms} ms wall)"
+    } else if core1_released {
+        status = "not_ready"
+        reason = "two-core firmware: core 1 released, core 1 not modelled at step 4"
+    } else if !screen_info.ok {
+        status = "fail"
+        reason = "screen ${screen_info.status} (hash ${screen_info.hash}, nonblack ${screen_info.nonblack_pixels}, frames ${screen_info.frames})"
+    } else if audio_info.status == "mismatch" {
+        status = "fail"
+        reason = audio_info.reason.clone()
+    } else if requested_ms >= CHECK_FULL_MS && pcm.len() < CHECK_MIN_AUDIO_BYTES {
+        status = "fail"
+        reason = "short audio: got ${pcm.len()} bytes (< $CHECK_MIN_AUDIO_BYTES)"
+    } else if requested_ms >= CHECK_FULL_MS && audio_info.silent {
+        status = "fail"
+        reason = "silent audio: no non-zero samples in ${pcm.len()} bytes"
+    }
+
+    let pc_str: str = hex32(m.cpu.pc)
+    let cycle: u64 = m.cycle()
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let unknown_count: u64 = m.unknown_count()
+    let unknown_first: str = m.unknown_first()
+    let resets: u64 = m.bus.chip.resets.to_u64()
+    let halt_pc: u32 = m.cpu.pc
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: 0u8,
+        halt_code: halt_code_for_stopped(stopped),
+        halt_pc: halt_pc,
+    }
+    let state_hash: str = machine_state_hash(st)
+    CheckPackageResult {
+        id: label.clone(),
+        path: path.clone(),
+        status: status.clone(),
+        reason: reason.clone(),
+        package: actual_package.clone(),
+        expected_package: expected_pkg.clone(),
+        package_status: package_status.clone(),
+        cores: cores,
+        core1_released: core1_released,
+        stopped: stopped,
+        pc: pc_str,
+        cycle: cycle,
+        ms: ms,
+        steps: retired,
+        inputs_scheduled: CHECK_INPUTS_COUNT,
+        wall_ms: wall_ms,
+        state_hash: state_hash,
+        resets: resets,
+        unknown_accesses: unknown_count,
+        unknown_first: unknown_first,
+        exceptions: exceptions_total,
+        screen: screen_info,
+        audio: audio_info,
+    }
+}
+
+fn check_run_file(
+    target: CheckTarget,
+    entries: [CatalogueEntry],
+    requested_ms: u64,
+) -> CheckPackageResult needs { std.sys.Fs } {
+    let info: CheckCatalogInfo = match target.entry_index {
+        .Some(idx) => catalogue_check_info(entries, idx),
+        .None => no_check_catalog_info(),
+    }
+    if !target.missing.is_empty() {
+        return check_missing_result(target.label, target.missing, info)
+    }
+    if !(std.sys.Fs.exists(target.file) ?? false) {
+        let reason: str = "file not found: ${target.file}"
+        return check_missing_result(target.label, reason, info)
+    }
+    let bytes_res: Result<Vec<u8>, std.sys.IoError> = try { std.sys.Fs.read(target.file)? }
+    let bytes: Vec<u8> = match bytes_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            let reason: str = "cannot read package '${target.file}': $e"
+            return check_missing_result(target.label, reason, info)
+        }
+    }
+    let actual: str = sha256_prefix(bytes.view_of())
+    let expected_pkg: str = if info.present { info.package.clone() } else { "" }
+    let package_status: str = if info.present {
+        if actual == info.package {
+            "match"
+        } else if target.pinned {
+            "corrupt"
+        } else {
+            "updated"
+        }
+    } else {
+        "unlisted"
+    }
+    if target.pinned && info.present && actual != info.package {
+        let reason: str = "cached package hash mismatch: expected ${info.package}, got $actual"
+        return check_fail_simple(CheckFailParts {
+            label: target.label.clone(),
+            path: target.file.clone(),
+            package_hash: actual.clone(),
+            expected_package: expected_pkg.clone(),
+            package_status: package_status.clone(),
+            reason: reason.clone(),
+        })
+    }
+    let loaded: Result<Machine, package.Error> = try { Machine.from_fwsc(bytes.view_of())? }
+    match loaded {
+        .Ok(m) => check_run_machine(
+            move m,
+            target.label,
+            target.file,
+            actual,
+            info,
+            package_status,
+            requested_ms,
+        ),
+        .Err(e) => {
+            let reason: str = "invalid .fwsc package: $e"
+            check_fail_simple(CheckFailParts {
+                label: target.label.clone(),
+                path: target.file.clone(),
+                package_hash: actual.clone(),
+                expected_package: expected_pkg.clone(),
+                package_status: package_status.clone(),
+                reason: reason.clone(),
+            })
+        }
+    }
+}
+
+fn check_slug(label: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < label.len() {
+        let b: u8 = label.byte(i)
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || (b >= 65u8 && b <= 90u8)
+            || (b >= 97u8 && b <= 122u8)
+            || b == 95u8 || b == 45u8 || b == 46u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+        i += 1u64
+    }
+    out.to_str() ?? "package"
+}
+
+fn check_result_path(out_dir: str, label: str) -> str {
+    std.path.join(out_dir, "${check_slug(label)}.json")
+}
+
+fn write_check_result(out_dir: str, label: str, res: CheckPackageResult) -> bool needs { std.sys.Fs } {
+    let text: str = std.json.encode<CheckPackageResult>(res)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let path: str = check_result_path(out_dir, label)
+    match try { std.sys.Fs.write_atomic(path, bytes.view_of())? } {
+        .Ok(_unit) => true,
+        .Err(e) => false,
+    }
+}
+
+pub fn check_execute(
+    plan: CheckPlan,
+    cache_dir: str,
+    entries: [CatalogueEntry],
+) -> CheckSummary needs { std.sys.Fs } {
+    let targets: Vec<CheckTarget> = resolve_check_targets(plan, entries, cache_dir)
+    let all_results = Vec.new<CheckPackageResult>()
+    let out_dir: str = match plan.out {
+        .Some(dir) => dir.clone(),
+        .None => "",
+    }
+    let out_enabled: bool = !out_dir.is_empty()
+    let out_note: str = ""
+    let ti: u64 = 0u64
+    while ti < targets.len() {
+        let t: CheckTarget = clone_check_target(targets[ti])
+        let label_for_file: str = t.label.clone()
+        let r: CheckPackageResult = check_run_file(t, entries, plan.ms)
+        if out_enabled {
+            let ok_write: bool = write_check_result(out_dir, label_for_file, r)
+            if !ok_write && out_note.is_empty() {
+                out_note = "some --out result files could not be written"
+            }
+        }
+        all_results.push(r)
+        ti += 1u64
+    }
+
+    let total: u64 = all_results.len()
+    let checked: u64 = 0u64
+    let pass: u64 = 0u64
+    let fail: u64 = 0u64
+    let gaps: u64 = 0u64
+    let not_ready: u64 = 0u64
+    let missing: u64 = 0u64
+    let audio_match: u64 = 0u64
+    let audio_mismatch: u64 = 0u64
+    let audio_unchecked: u64 = 0u64
+    let screen_ok: u64 = 0u64
+    let screen_blank: u64 = 0u64
+    let failures_all = Vec.new<CheckFailure>()
+    let failures: Vec<CheckFailure> = Vec.new<CheckFailure>()
+    let shown = Vec.new<CheckPackageResult>()
+    let omitted: u64 = 0u64
+    let i: u64 = 0u64
+    while i < all_results.len() {
+        let r: CheckPackageResult = all_results[i].clone()
+        let st: str = r.status
+        if st == "missing" {
+            missing += 1u64
+        } else {
+            checked += 1u64
+            if st == "pass" {
+                pass += 1u64
+            } else if st == "fail" {
+                fail += 1u64
+                failures_all.push(CheckFailure {
+                    id: r.id.clone(),
+                    reason: r.reason.clone(),
+                })
+            } else if st == "gap" {
+                gaps += 1u64
+            } else if st == "not_ready" {
+                not_ready += 1u64
+            }
+            if r.audio.status == "match" {
+                audio_match += 1u64
+            } else if r.audio.status == "mismatch" {
+                audio_mismatch += 1u64
+            } else {
+                audio_unchecked += 1u64
+            }
+            if r.screen.ok {
+                screen_ok += 1u64
+            } else {
+                screen_blank += 1u64
+            }
+        }
+        if i < CHECK_RESULT_CAP {
+            shown.push(r)
+        } else {
+            omitted += 1u64
+        }
+        i += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < failures_all.len() && fi < CHECK_FAILURE_CAP {
+        failures.push(failures_all[fi].clone())
+        fi += 1u64
+    }
+    let failures_total: u64 = failures_all.len()
+    let shard_text: str = if plan.has_shard {
+        "${plan.shard_i}/${plan.shard_n}"
+    } else {
+        "0/1"
+    }
+    let note: str = if out_note.is_empty() {
+        if plan.ms < CHECK_FULL_MS {
+            "partial --ms run: catalogue audio hashes are reported unchecked"
+        } else {
+            ""
+        }
+    } else {
+        out_note
+    }
+    CheckSummary {
+        shard: shard_text,
+        cache: cache_dir.clone(),
+        out: out_dir,
+        requested_ms: plan.ms,
+        total: total,
+        checked: checked,
+        pass: pass,
+        fail: fail,
+        gaps: gaps,
+        not_ready: not_ready,
+        missing: missing,
+        audio_match: audio_match,
+        audio_mismatch: audio_mismatch,
+        audio_unchecked: audio_unchecked,
+        screen_ok: screen_ok,
+        screen_blank: screen_blank,
+        failures: failures,
+        failures_total: failures_total,
+        results: shown,
+        results_omitted: omitted,
+        note: note,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Human output and CLI.
+
+fn human_check_line(r: CheckPackageResult) -> str {
+    if r.status == "pass" {
+        "pass ${r.id}: screen=${r.screen.status} audio=${r.audio.status} (${r.ms} ms, ${r.steps} steps, ${r.wall_ms} ms wall)\n"
+    } else if r.status == "missing" {
+        "missing ${r.id}: ${r.reason}\n"
+    } else if r.status == "gap" {
+        "gap ${r.id}: ${r.reason}\n"
+    } else if r.status == "not_ready" {
+        "not_ready ${r.id}: ${r.reason}\n"
+    } else {
+        "fail ${r.id}: ${r.reason} (screen=${r.screen.status}, audio=${r.audio.status})\n"
+    }
+}
+
+pub fn human_check_summary(summary: CheckSummary) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < summary.results.len() {
+        s.push(human_check_line(summary.results[i]))
+        i += 1u64
+    }
+    if summary.results_omitted > 0u64 {
+        s.push("... ${summary.results_omitted} more result(s) omitted; use --out DIR for per-package files\n")
+    }
+    if summary.failures_total > summary.failures.len() {
+        s.push("... ${summary.failures_total - summary.failures.len()} more failure(s) omitted\n")
+    }
+    s.push("check: ${summary.pass}/${summary.total} pass, ${summary.fail} fail, ${summary.gaps} gaps, ${summary.not_ready} not_ready, ${summary.missing} missing; checked ${summary.checked}; shard ${summary.shard}, ms ${summary.requested_ms}\n")
+    s.push("audio: ${summary.audio_match} match, ${summary.audio_mismatch} mismatch, ${summary.audio_unchecked} unchecked; screen: ${summary.screen_ok} ok, ${summary.screen_blank} blank\n")
+    if !summary.out.is_empty() {
+        s.push("out: ${summary.out}\n")
+    }
+    if !summary.note.is_empty() {
+        s.push("note: ${summary.note}\n")
+    }
+    s
+}
+
+pub fn check_exit_code(summary: CheckSummary) -> u8 {
+    if summary.fail > 0u64 {
+        1u8
+    } else if summary.gaps > 0u64 || summary.not_ready > 0u64 || summary.checked == 0u64 {
+        3u8
+    } else {
+        0u8
+    }
+}
+
+pub fn check_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let parsed: CheckParse = parse_check_args(args)
+    match parsed {
+        CheckParse.Help => {
+            let _ = say(CHECK_USAGE)
+            0u8
+        }
+        CheckParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 check: $message")
+            std.sys.Stdio.eprintln(CHECK_USAGE)
+            2u8
+        }
+        CheckParse.Check { plan } => {
+            let entries: Vec<CatalogueEntry> = try { load_catalogue()? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 check: cannot load built-in catalogue: $e")
+                return 1u8
+            } }
+            let cache_opt: Option<str> = check_resolve_cache_dir(plan.cache)
+            let cache_dir: str = match cache_opt {
+                .Some(dir) => dir,
+                .None => "",
+            }
+            match plan.out {
+                .Some(dir) => {
+                    match try { std.sys.Fs.make_dir_all(dir)? } {
+                        .Ok(_unit) => {}
+                        .Err(e) => {
+                            std.sys.Stdio.eprintln("fm1 check: cannot create --out directory '$dir': $e")
+                            return 2u8
+                        }
+                    }
+                }
+                .None => {}
+            }
+            let summary: CheckSummary = check_execute(plan, cache_dir, entries.view_of())
+            let exit_code: u8 = check_exit_code(summary)
+            if plan.json {
+                emit_json<CheckSummary>(summary)
+            } else if plan.quiet {
+                let s: str = ""
+                s.push("check: ${summary.pass}/${summary.total} pass, ${summary.fail} fail, ${summary.gaps} gaps, ${summary.not_ready} not_ready, ${summary.missing} missing; audio: ${summary.audio_match} match, ${summary.audio_mismatch} mismatch, ${summary.audio_unchecked} unchecked; screen: ${summary.screen_ok} ok, ${summary.screen_blank} blank; shard ${summary.shard}, ms ${summary.requested_ms}\n")
+                let fi: u64 = 0u64
+                while fi < summary.failures.len() {
+                    s.push("fail ${summary.failures[fi].id}: ${summary.failures[fi].reason}\n")
+                    fi += 1u64
+                }
+                if !summary.note.is_empty() {
+                    s.push("note: ${summary.note}\n")
+                }
+                let _ = say(s)
+            } else {
+                let _ = say(human_check_summary(summary))
+            }
+            exit_code
+        }
+    }
+}
