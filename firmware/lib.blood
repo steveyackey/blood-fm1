@@ -1,0 +1,9 @@
+namespace firmware
+
+pub fn greet() -> str {
+    "hello from firmware\n"
+}
+
+test "greets" {
+    assert greet() == "hello from firmware\n"
+}

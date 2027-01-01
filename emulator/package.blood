@@ -1,0 +1,5 @@
+Package {
+    name: "emulator"
+    version: "0.1.0"
+    entry: "emulator.main"
+}
