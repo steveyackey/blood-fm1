@@ -1,0 +1,6 @@
+// Bit-exact pi32v2 float helpers (stub for the FPU semantic agent).
+// Use integer arithmetic only; never host f32. See cpu-spec §3 FPU rules.
+
+namespace cpu.softfloat
+
+pub const SOFTFLOAT_STUB: bool = true

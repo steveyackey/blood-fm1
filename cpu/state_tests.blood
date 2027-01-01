@@ -1,0 +1,952 @@
+// Foundation tests for Cpu state, canonical state v1, Bus and the step framework.
+// Hand-assembled encodings come from the isa table examples and the pi32v2
+// encoding patterns (noted on each helper).
+
+namespace cpu
+
+priv const TEST_PC: u32 = 0x01C30000u32
+
+priv fn test_bus() -> RamBus {
+    RamBus.with_ram_size(0x40000u64)
+}
+
+// --- small encoding helpers (table encoding strings) ---
+// li.u8 {r} = n (0..7, n 0..255): 001iiiii01jjjrrr -> bytes LE.
+@overflow(wrap)
+priv fn enc_li_u8(r: u32, n: u32) -> [u8; 2] {
+    let i: u32 = n & 0x1Fu32
+    let j: u32 = (n >> 5u32) & 7u32
+    let h: u32 = 0x2000u32 | (i << 8u32) | 0x40u32 | (j << 3u32) | (r & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+// li.s16 {r} = n: 111000000100rrrr + imm16 LE.
+@overflow(wrap)
+priv fn enc_li_s16(r: u32, n: i32) -> [u8; 4] {
+    let h: u32 = 0xE040u32 | (r & 15u32)
+    let v: u32 = n.to_u32()
+    [
+        (h & 0xFFu32).to_u8(),
+        ((h >> 8u32) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+// add.rrr / sub.rrr {d} = {a} op {b}, r0..r7: 000111{0/1}xxaaayddd
+@overflow(wrap)
+priv fn enc_alu_rrr(is_sub: bool, d: u32, a: u32, b: u32) -> [u8; 2] {
+    let base: u32 = if is_sub { 0x1E00u32 } else { 0x1C00u32 }
+    let h: u32 = base | (((b >> 1u32) & 3u32) << 7u32) | ((a & 7u32) << 4u32) | ((b & 1u32) << 3u32) | (d & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+// add.rrr.p parallel head.
+@overflow(wrap)
+priv fn enc_alu_rrr_p(is_sub: bool, d: u32, a: u32, b: u32) -> [u8; 2] {
+    let base: u32 = if is_sub { 0xDE00u32 } else { 0xDC00u32 }
+    let h: u32 = base | (((b >> 1u32) & 3u32) << 7u32) | ((a & 7u32) << 4u32) | ((b & 1u32) << 3u32) | (d & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+// beqz/bnez r (0..7), byte offset: 010ooooo{0/1}ppp0rrr (n simm scale 2).
+@overflow(wrap)
+priv fn enc_beqz(bnez: bool, r: u32, byte_offset: i32) -> [u8; 2] {
+    let raw: u32 = (byte_offset / 2i32).to_u32() & 0xFFu32
+    let o: u32 = raw & 0x1Fu32
+    let p: u32 = (raw >> 5u32) & 7u32
+    let h: u32 = 0x4000u32 | (o << 8u32) | (if bnez { 0x80u32 } else { 0u32 }) | (p << 4u32) | (r & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+// if.eq.rr block opener: first 111010000001rrrr, second tteessss0-------.
+@overflow(wrap)
+priv fn enc_if_eq_rr(r: u32, s: u32, then_units: u32, else_units: u32) -> [u8; 4] {
+    let h1: u32 = 0xE810u32 | (r & 15u32)
+    let t: u32 = (then_units - 1u32) & 3u32
+    let e: u32 = else_units & 3u32
+    let h2: u32 = (t << 14u32) | (e << 12u32) | ((s & 15u32) << 8u32)
+    [
+        (h1 & 0xFFu32).to_u8(),
+        ((h1 >> 8u32) & 0xFFu32).to_u8(),
+        (h2 & 0xFFu32).to_u8(),
+        ((h2 >> 8u32) & 0xFFu32).to_u8(),
+    ]
+}
+
+// ld.w / st.w {d} = [b+n] with n = 0: 011ooooo{0/1}bbb0ddd
+@overflow(wrap)
+priv fn enc_ldst_w(is_store: bool, d: u32, b: u32) -> [u8; 2] {
+    let h: u32 = 0x6000u32 | (if is_store { 0x80u32 } else { 0u32 }) | ((b & 7u32) << 4u32) | (d & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+priv fn put2(mut bus: RamBus, addr: u32, v: [u8; 2]) {
+    bus.put_bytes(addr, v)
+}
+
+priv fn put4(mut bus: RamBus, addr: u32, v: [u8; 4]) {
+    bus.put_bytes(addr, v)
+}
+
+priv fn le32_at(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+// Build a CPU with a spread of non-default fields for hash tests.
+@overflow(wrap)
+priv fn sample_cpu() -> Cpu {
+    let cpu: Cpu = Cpu.boot_recorded(0u8, 0x02000120u32)
+    cpu.set_r(0u64, 0x01C7FE08u32)
+    cpu.set_r(1u64, 0x02000120u32)
+    cpu.set_r(15u64, 0xDEADBEEFu32)
+    cpu.flags = 0x0Au8
+    cpu.sreg_store[SREG_RETI] = 0x01C00040u32
+    cpu.sreg_store[SREG_RETX] = 0x01C00044u32
+    cpu.sreg_store[SREG_RETE] = 0x01C00048u32
+    cpu.sreg_store[SREG_SR4] = 0x11223344u32
+    cpu.sreg_store[SREG_PSR] = 0x12345670u32
+    cpu.irq_levels.push(1u8)
+    cpu.irq_levels.push(4u8)
+    cpu.ie = true
+    cpu.nest_ok = true
+    cpu.rep_start = 0x02000200u32
+    cpu.rep_end = 0x02000210u32
+    cpu.rep_count = 3u32
+    cpu.rep_reg = 0xFFu8
+    cpu.pred_skips.push(PredSkip { then_end: 0x20u32, else_end: 0x24u32, then_start: 0x18u32 })
+    cpu.hold_irq = 0u32
+    cpu.insn_count = 12345u64
+    cpu.emu_con = 3u32
+    cpu.emu_msg = 5u32
+    cpu.exceptions.push(PendingException {
+        due_insn: 12350u32,
+        kind: EXC_DIV_ZERO,
+        addr: 0u32,
+        value: 7u32,
+        pc: 0x02000140u32,
+    })
+    cpu
+}
+
+// ---------------------------------------------------------------------------
+// State/reset/boot tests.
+
+test "cpu new and reset defaults" {
+    let c0: Cpu = Cpu.new(0u8)
+    assert c0.core_id == 0u8
+    assert c0.user
+    assert c0.emu_con == EMU_CON_RESET
+    assert c0.emu_con == 3u32
+    assert c0.rep_reg == 0xFFu8
+    assert !c0.ie && !c0.nest_ok && !c0.pair_pending
+    assert c0.pc == 0u32 && c0.flags == 0u8
+    assert c0.insn_count == 0u64
+    assert c0.pending_exceptions() == 0u64
+
+    let c1: Cpu = Cpu.new(1u8)
+    assert c1.core_id == 1u8
+    assert !c1.user
+    assert c1.get_sr(SR_CNUM) == 1u32
+
+    let d: Cpu = Cpu.new(0u8)
+    d.pc = 0x1000u32
+    d.set_r(3u64, 9u32)
+    d.irq_levels.push(2u8)
+    d.exceptions.push(PendingException { due_insn: 1u32, kind: EXC_ILLEGAL, addr: 0u32, value: 0u32, pc: 0u32 })
+    d.reset()
+    assert d.pc == 0u32
+    assert d.get_r(3u64) == 0u32
+    assert d.irq_levels.len() == 0u64
+    assert d.pending_exceptions() == 0u64
+    assert d.user
+}
+
+test "boot state recorded and emu compat" {
+    let rec: BootState = BootState.recorded(0x02000120u32)
+    let c: Cpu = Cpu.boot_recorded(0u8, 0x02000120u32)
+    assert c.pc == 0x02000120u32
+    assert c.get_r(0u64) == 0x01C7FE08u32
+    assert c.get_r(1u64) == 0x02000120u32
+    assert c.sp == rec.sp && c.ssp == rec.ssp && c.usp == rec.usp
+    assert c.sp == 0x01C0A7B8u32
+    assert c.ssp == 0x01C09800u32
+    assert c.usp == 0x01C01114u32
+    assert c.get_sr(SR_PSR) == 0u32
+    assert c.get_sr(SR_ICFG) == 0x02050500u32
+    assert !c.ie
+    assert c.get_sr(SR_ICFG) == rec.icfg
+    assert c.get_sr(SR_RETI) == 0x01C02070u32
+    assert c.get_sr(SR_RETS) == 0x01C02DEEu32
+    assert c.user
+
+    let stock: Cpu = Cpu.boot(0u8, BootState.recorded_stock(0x02000120u32))
+    assert stock.sp == 0x01C05E70u32
+    assert stock.get_sr(SR_RETI) == 0x01C02036u32
+    assert stock.get_sr(SR_RETS) == 0x01C0528Eu32
+
+    let emu: Cpu = Cpu.boot_emu_compat(0u8, 0x02000120u32)
+    assert emu.pc == 0x02000120u32
+    assert emu.get_r(0u64) == 0x01C7FC00u32
+    assert emu.get_r(1u64) == 0u32
+    assert emu.sp == 0u32 && emu.ssp == 0u32 && emu.usp == 0u32
+    assert emu.get_sr(SR_ICFG) == 0u32
+    assert !emu.ie
+    assert emu.user
+}
+
+// ---------------------------------------------------------------------------
+// Flags, psr and special registers.
+
+test "flags add sub carry and overflow" {
+    // C = 1 means no borrow.
+    let a: (u32, u8) = add_flags(0xFFFFFFFFu32, 1u32)
+    assert a.0 == 0u32
+    assert a.1 == (FLAG_Z | FLAG_C)
+    let b: (u32, u8) = add_flags(0x7FFFFFFFu32, 1u32)
+    assert b.0 == 0x80000000u32
+    assert b.1 == (FLAG_N | FLAG_V)
+    let c: (u32, u8) = sub_flags(5u32, 3u32)
+    assert c.0 == 2u32
+    assert c.1 == FLAG_C
+    let d: (u32, u8) = sub_flags(0u32, 1u32)
+    assert d.0 == 0xFFFFFFFFu32
+    assert d.1 == FLAG_N
+    let e: (u32, u8) = sub_flags(0x80000000u32, 1u32)
+    assert e.0 == 0x7FFFFFFFu32
+    assert e.1 == FLAG_C | FLAG_V
+
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.set_nz(0u32)
+    assert cpu.flag_n() == false && cpu.flag_z() && !cpu.flag_c() && !cpu.flag_v()
+    cpu.set_nzc(0x80000000u32, true)
+    assert cpu.flag_n() && !cpu.flag_z() && cpu.flag_c()
+    cpu.apply_sub_flags(0u32, 1u32, 0xFFFFFFFFu32)
+    assert cpu.flags == FLAG_N
+    cpu.clear_flags()
+    assert cpu.flags == 0u8
+}
+
+test "psr flags read and write semantics" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.sreg_store[SREG_PSR] = 0x12345670u32
+    cpu.set_sr(SR_PSR, 0x00000005u32)
+    assert cpu.flags == 5u8
+    // Writing psr sets flags only; storage high bits stay.
+    assert cpu.get_sr(SR_PSR) == 0x12345675u32
+    assert cpu.sreg_store[SREG_PSR] == 0x12345670u32
+    cpu.flags = 0x0Fu8
+    assert cpu.get_sr(SR_PSR) == 0x1234567Fu32
+}
+
+test "special registers and stack banks" {
+    let cpu: Cpu = Cpu.new(0u8)
+    // reti/rete/retx/rets mask to bits 26..1.
+    cpu.set_sr(SR_RETI, 0xFFFFFFFFu32)
+    assert cpu.get_sr(SR_RETI) == RETS_MASK
+    cpu.set_sr(SR_RETE, 0xFFFFFFFFu32)
+    assert cpu.get_sr(SR_RETE) == RETS_MASK
+    cpu.set_sr(SR_RETX, 0xFFFFFFFFu32)
+    assert cpu.get_sr(SR_RETX) == RETS_MASK
+    cpu.set_sr(SR_RETS, 0xFFFFFFFFu32)
+    assert cpu.get_sr(SR_RETS) == RETS_MASK
+    assert cpu.rets == RETS_MASK
+
+    cpu.set_sr(SR_SR4, 0xCAFEBABEu32)
+    assert cpu.get_sr(SR_SR4) == 0xCAFEBABEu32
+
+    // sp, ssp, usp are independent; writing ssp/usp does not move sp.
+    cpu.set_sr(SR_SP, 0x1000u32)
+    cpu.set_sr(SR_USP, 0x2000u32)
+    cpu.set_sr(SR_SSP, 0x3000u32)
+    assert cpu.sp == 0x1000u32 && cpu.usp == 0x2000u32 && cpu.ssp == 0x3000u32
+    assert cpu.get_sr(SR_SP) == 0x1000u32
+    assert cpu.get_sr(SR_USP) == 0x2000u32
+    assert cpu.get_sr(SR_SSP) == 0x3000u32
+
+    // cnum read-only; uspn/sspn/icfgn/icfgs read zero; sspn store is hidden.
+    cpu.set_sr(SR_CNUM, 7u32)
+    assert cpu.get_sr(SR_CNUM) == 0u32
+    cpu.set_sr(SR_SSPN, 0x1234u32)
+    assert cpu.get_sr(SR_SSPN) == 0u32
+    assert cpu.sreg_store[SREG_SSPN] == 0x1234u32
+    assert cpu.get_sr(SR_USPN) == 0u32
+    assert cpu.get_sr(SR_ICFGN) == 0u32
+    assert cpu.get_sr(SR_ICFGS) == 0u32
+
+    // pc reads the current pc; special-register write to pc falls through.
+    cpu.pc = 0x02000124u32
+    assert cpu.get_sr(SR_PC) == 0x02000124u32
+    cpu.set_sr(SR_PC, 0x02000200u32)
+    assert cpu.pc == 0x02000124u32
+}
+
+test "icfg effective read and write" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.set_icfg(0x02050500u32)
+    assert !cpu.ie
+    assert cpu.get_sr(SR_ICFG) == 0x02050500u32
+    cpu.set_icfg(0x02050300u32)
+    assert cpu.ie
+    assert cpu.get_sr(SR_ICFG) == 0x02050300u32
+    // Active ISR priorities appear in the low byte; stored low byte is masked out.
+    cpu.sreg_store[SREG_ICFG] = 0x020500FFu32
+    cpu.irq_levels.push(0u8)
+    cpu.irq_levels.push(2u8)
+    assert cpu.get_sr(SR_ICFG) == (0x02050000u32 | 0x00000005u32 | 0x200u32)
+    cpu.ie = false
+    assert cpu.get_sr(SR_ICFG) == (0x02050000u32 | 0x00000005u32)
+}
+
+test "irq entry and rti mode stack switch" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = 0x02000120u32
+    cpu.sp = 0x01C01000u32
+    cpu.ssp = 0x01C02000u32
+    cpu.usp = 0x01C03000u32
+    cpu.user = true
+    cpu.enter_irq(0x01C30000u32, 2u8)
+    assert cpu.pc == 0x01C30000u32
+    assert cpu.get_sr(SR_RETI) == 0x02000120u32
+    assert !cpu.user
+    assert cpu.usp == 0x01C01000u32
+    assert cpu.sp == 0x01C02000u32
+    assert cpu.irq_levels.len() == 1u64
+    assert cpu.irq_levels[0] == 2u8
+    assert !cpu.nest_ok
+    assert (cpu.user_irq & 1u32) != 0u32
+    let target: u32 = cpu.return_from_irq()
+    assert target == 0x02000120u32
+    assert cpu.user
+    assert cpu.ssp == 0x01C02000u32
+    assert cpu.sp == 0x01C01000u32
+    assert cpu.irq_levels.len() == 0u64
+    assert !cpu.nest_ok
+}
+
+test "irq_ready gates" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.set_icfg(0x02050300u32)
+    assert cpu.irq_ready(1u8)
+    cpu.rep_end = 0x100u32
+    assert !cpu.irq_ready(1u8)
+    cpu.rep_end = 0u32
+    cpu.pred_skips.push(PredSkip { then_end: 1u32, else_end: 2u32, then_start: 0u32 })
+    assert !cpu.irq_ready(1u8)
+    cpu.pred_skips.clear()
+    cpu.irq_levels.push(3u8)
+    assert !cpu.irq_ready(2u8)
+    assert !cpu.irq_ready(3u8)
+    assert cpu.irq_ready(4u8) == false // nest_ok false while nested
+    cpu.nest_ok = true
+    assert cpu.irq_ready(4u8)
+    cpu.ie = false
+    assert !cpu.irq_ready(4u8)
+}
+
+// ---------------------------------------------------------------------------
+// Pair helpers and write masks.
+
+test "register pair and masked writes" {
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.write_r(pair_lo_index(1u64), 0x11112222u32)
+    cpu.write_r(pair_hi_index(1u64), 0x33334444u32)
+    let p: (u32, u32) = cpu.get_pair(1u64)
+    assert p.0 == 0x33334444u32
+    assert p.1 == 0x11112222u32
+    assert cpu.get_pair64(1u64) == 0x3333444411112222u64
+    cpu.write_pair64(1u64, 0xAABBCCDD00112233u64)
+    assert cpu.get_r(2u64) == 0x00112233u32
+    assert cpu.get_r(3u64) == 0xAABBCCDDu32
+
+    cpu.write_r(4u64, 0x11223344u32)
+    cpu.write_r_low_half(4u64, 0xFFFFu32)
+    assert cpu.get_r(4u64) == 0x1122FFFFu32
+    cpu.write_r_high_half(4u64, 0xABCDu32)
+    assert cpu.get_r(4u64) == 0xABCD_FFFFu32
+    cpu.write_r_byte(4u64, 8u32, 0xEEu32)
+    assert cpu.get_r(4u64) == 0xABCD_EEFFu32
+    assert cpu.reg_wmask[4] == 0xFFFFFFFFu32
+}
+
+// ---------------------------------------------------------------------------
+// Canonical state serialization/hash v1.
+
+test "canonical state layout and fixed hash" {
+    let empty: Cpu = Cpu.new(0u8)
+    let bytes: Vec<u8> = state_bytes(empty)
+    assert bytes.len() == 167u64
+    assert bytes[0] == 0u8
+    assert le32_at(bytes, 1u64) == 0u32
+    assert le32_at(bytes, 5u64) == 0u32
+    assert bytes[85u64] == 0u8
+    assert bytes[162u64] == 0u8
+    assert le32_at(bytes, 163u64) == 0u32
+
+    let h_empty: str = state_hash(empty)
+    assert h_empty == "033e7006b40e00cf689de0b6c91666aa89ee862a6edfebf88ca3dbf435f30cd3"
+
+    let cpu: Cpu = sample_cpu()
+    let b2: Vec<u8> = state_bytes(cpu)
+    assert b2.len() == 167u64 + 2u64 + 12u64 + 17u64
+    assert b2[0] == 0u8
+    assert le32_at(b2, 1u64) == 0x02000120u32
+    assert le32_at(b2, 5u64) == 0x01C7FE08u32
+    assert le32_at(b2, 9u64) == 0x02000120u32
+    assert le32_at(b2, 5u64 + 15u64 * 4u64) == 0xDEADBEEFu32
+    assert le32_at(b2, 69u64) == cpu.sp
+    assert le32_at(b2, 73u64) == cpu.ssp
+    assert le32_at(b2, 77u64) == cpu.usp
+    assert le32_at(b2, 81u64) == cpu.rets
+    assert b2[85u64] == 0x0Au8
+    assert le32_at(b2, 86u64) == cpu.sreg_store[0]
+    assert le32_at(b2, 110u64) == cpu.sreg_store[6]
+    assert b2[114u64] == 1u8
+    assert le32_at(b2, 115u64) == 0u32 // user_irq
+    assert b2[119u64] == 1u8 // ie
+    assert b2[120u64] == 1u8 // nest_ok
+    assert le32_at(b2, 121u64) == 2u32 // irq_levels len
+    assert b2[125u64] == 1u8 && b2[126u64] == 4u8
+    assert le32_at(b2, 127u64) == 0x02000200u32 // rep_start
+    assert le32_at(b2, 131u64) == 0x02000210u32 // rep_end
+    assert le32_at(b2, 135u64) == 3u32 // rep_count
+    assert b2[139u64] == 0xFFu8 // rep_reg
+    assert le32_at(b2, 140u64) == 1u32 // pred_skips len
+    assert le32_at(b2, 144u64) == 0x20u32
+    assert le32_at(b2, 148u64) == 0x24u32
+    assert le32_at(b2, 152u64) == 0x18u32
+    assert le32_at(b2, 156u64) == 0u32 // hold_irq
+    // insn_count u64 at 160
+    assert le32_at(b2, 160u64) == 12345u32
+    assert le32_at(b2, 164u64) == 0u32 // insn_count high
+    assert le32_at(b2, 168u64) == 3u32 // emu_con
+    assert le32_at(b2, 172u64) == 5u32 // emu_msg
+    assert b2[176u64] == 0u8 // pair_pending
+    assert le32_at(b2, 177u64) == 1u32 // exc_count
+    assert le32_at(b2, 181u64) == 12350u32 // due_insn
+    assert b2[185u64] == EXC_DIV_ZERO
+    assert le32_at(b2, 186u64) == 0u32 // addr
+    assert le32_at(b2, 190u64) == 7u32 // value
+    assert le32_at(b2, 194u64) == 0x02000140u32 // pc
+
+    let h: str = state_hash(cpu)
+    assert h.len() == 64u64
+    assert h == "22cea7aa6a7ba923c0c3e1631f4ce3e13469fa73e7510d1eeee6a25dc1e77538"
+    // Diagnostics and transient write logs are excluded from the hash.
+    let same: Cpu = sample_cpu()
+    same.unknown_consts = 9u64
+    same.stuck_on = 12u32
+    same.gap_count = 4u64
+    same.reg_wmask = [0xFFFFFFFFu32; 16]
+    same.flag_wmask = 0x0Fu8
+    assert state_hash(same) == h
+}
+
+test "canonical state hash is field sensitive" {
+    let base: Cpu = sample_cpu()
+    let h: str = state_hash(base)
+    let c1: Cpu = sample_cpu()
+    c1.set_r(7u64, 0x12345678u32)
+    assert state_hash(c1) != h
+    let c2: Cpu = sample_cpu()
+    c2.flags = 0x05u8
+    assert state_hash(c2) != h
+    let c3: Cpu = sample_cpu()
+    c3.sp = c3.sp + 4u32
+    assert state_hash(c3) != h
+    let c4: Cpu = sample_cpu()
+    c4.ie = !c4.ie
+    assert state_hash(c4) != h
+    let c5: Cpu = sample_cpu()
+    c5.emu_msg = 0u32
+    assert state_hash(c5) != h
+    let c6: Cpu = sample_cpu()
+    c6.pc = c6.pc + 2u32
+    assert state_hash(c6) != h
+    let c7: Cpu = sample_cpu()
+    c7.regs[0] = 0u32
+    assert state_hash(c7) != h
+    let c8: Cpu = sample_cpu()
+    c8.irq_levels.push(7u8)
+    assert state_hash(c8) != h
+    let c9: Cpu = sample_cpu()
+    c9.exceptions.clear()
+    assert state_hash(c9) != h
+}
+
+// ---------------------------------------------------------------------------
+// Bus implementation tests.
+
+test "ram bus reads writes xip and unknown log" {
+    let bus: RamBus = RamBus.new()
+    assert bus.ram.len() == 512u64 * 1024u64
+    bus.set_pc(0x02000120u32)
+    bus.write32(RAM_BASE + 0x100u32, 0x11223344u32)
+    assert bus.read32(RAM_BASE + 0x100u32) == 0x11223344u32
+    assert bus.read16(RAM_BASE + 0x100u32) == 0x3344u16
+    assert bus.read8(RAM_BASE + 0x102u32) == 0x22u8
+    bus.write16(RAM_BASE + 0x200u32, 0xABCDu16)
+    assert bus.read16(RAM_BASE + 0x200u32) == 0xABCDu16
+    assert bus.read32(RAM_BASE + 0x200u32) == 0x0000ABCDu32
+    bus.write8(RAM_BASE + 0x201u32, 0x55u8)
+    assert bus.read32(RAM_BASE + 0x200u32) == 0x000055CDu32
+    assert bus.unknown_count == 0u64
+
+    // XIP reads; writes are unknown/flash-write fault recorded.
+    let image: Vec<u8> = Vec.filled<u8>(16u64, 0xAAu8)
+    let xb: RamBus = RamBus.with_xip(image)
+    xb.set_pc(0x02000120u32)
+    assert xb.read8(XIP_BASE) == 0xAAu8
+    assert xb.read32(XIP_BASE) == 0xAAAAAAAAu32
+    xb.write32(XIP_BASE, 1u32)
+    assert xb.unknown_count == 1u64
+    assert xb.unknown.len() == 1u64
+    let u: UnknownAccess = xb.unknown[0]
+    assert u.write && u.addr == XIP_BASE && u.width == 4u8 && u.value == 1u32
+    assert u.pc == 0x02000120u32
+
+    // Unknown read returns 0, recorded with pc/width.
+    xb.set_pc(0x02000130u32)
+    assert xb.read8(0x00001234u32) == 0u8
+    assert xb.unknown_count == 2u64
+}
+
+test "ram bus fetch is zero padded and alignment policy" {
+    let bus: RamBus = test_bus()
+    bus.put_bytes(RAM_BASE + 0x100u32, b"\x11\x22\x33\x44")
+    bus.set_pc(0x02000120u32)
+    assert bus.fetch32(RAM_BASE + 0x100u32) == 0x44332211u32
+    // Edge: next word has 0x55 only at the very last byte of the region.
+    let last: u32 = RAM_BASE + (bus.ram.len().to_u32()) - 1u32
+    bus.ram[(bus.ram.len() - 1u64)] = 0x77u8
+    assert bus.fetch32(last) == 0x77u32
+    assert bus.unknown_count == 0u64
+    assert bus.alignment_traps(RAM_BASE + 0x101u32, 2u8)
+    assert bus.alignment_traps(RAM_BASE + 0x102u32, 4u8)
+    assert !bus.alignment_traps(RAM_BASE + 0x100u32, 4u8)
+    assert !bus.alignment_traps(XIP_BASE + 1u32, 4u8)
+
+    let xb: RamBus = RamBus.with_xip(Vec.filled<u8>(4u64, 0x11u8))
+    assert xb.fetch32(XIP_BASE) == 0x11111111u32
+}
+
+// ---------------------------------------------------------------------------
+// Step framework: decode, ALU, control, blocks, rep, pairs, exceptions.
+
+test "step decodes executes and advances" {
+    let bus: RamBus = test_bus()
+    put2(mut bus, TEST_PC, enc_li_u8(0u32, 42u32))
+    put2(mut bus, TEST_PC + 2u32, enc_li_u8(7u32, 255u32))
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = TEST_PC
+    let cache: DecodeCache = DecodeCache.new()
+    let r: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r.status == StepStatus.Ok
+    assert r.form == (isa.form_by_id("li.u8") ?? 0xFFFFu16)
+    assert r.base == r.form
+    assert !r.pair && !r.taken && !r.idle && !r.unimplemented
+    assert r.pc == TEST_PC
+    assert r.next_pc == TEST_PC + 2u32
+    assert cpu.pc == TEST_PC + 2u32
+    assert cpu.get_r(0u64) == 42u32
+    assert cpu.flags == 0u8
+    assert cpu.insn_count == 1u64
+    let r2: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r2.status == StepStatus.Ok
+    assert cpu.pc == TEST_PC + 4u32
+    assert cpu.get_r(7u64) == 255u32
+    assert cpu.insn_count == 2u64
+}
+
+test "li.s16 sign extends and add sub write flags" {
+    let bus: RamBus = test_bus()
+    put4(mut bus, TEST_PC, enc_li_s16(2u32, -1i32))
+    put2(mut bus, TEST_PC + 4u32, enc_alu_rrr(false, 3u32, 2u32, 2u32))
+    put2(mut bus, TEST_PC + 6u32, enc_alu_rrr(true, 4u32, 2u32, 2u32))
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = TEST_PC
+    let cache: DecodeCache = DecodeCache.new()
+    let r1: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r1.status == StepStatus.Ok
+    assert cpu.get_r(2u64) == 0xFFFFFFFFu32
+    assert cpu.flags == 0u8
+    let r2: StepResult = step(mut cpu, mut bus, mut cache)
+    assert cpu.get_r(3u64) == 0xFFFFFFFEu32
+    assert cpu.flags == (FLAG_N | FLAG_C) // -1 + -1: carry out, negative
+    let r3: StepResult = step(mut cpu, mut bus, mut cache)
+    assert cpu.get_r(4u64) == 0u32
+    assert cpu.flags == (FLAG_Z | FLAG_C) // -1 - -1 = 0, no borrow
+    assert r2.status == StepStatus.Ok && r3.status == StepStatus.Ok
+}
+
+test "unknown instruction stops without changing state" {
+    let bus: RamBus = test_bus()
+    put2(mut bus, TEST_PC, b"\x04\x00")
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = TEST_PC
+    let cache: DecodeCache = DecodeCache.new()
+    let r: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r.status == StepStatus.UnknownInstruction
+    assert r.pc == TEST_PC && r.next_pc == TEST_PC
+    assert r.raw == 4u64
+    assert cpu.pc == TEST_PC
+    assert cpu.insn_count == 0u64
+    assert !r.unimplemented
+}
+
+test "gap result records form and counters" {
+    let dec: isa.Decoded = isa.decode_bytes(b"\x70\x1c")?
+    let cpu: Cpu = Cpu.new(0u8)
+    let r: StepResult = gap_result_for(mut cpu, TEST_PC, dec)
+    assert r.status == StepStatus.Gap
+    assert r.unimplemented
+    assert r.form == dec.form && r.base == dec.base
+    assert r.next_pc == TEST_PC
+    assert cpu.gap_count == 1u64
+    assert cpu.stuck_on == dec.base.to_u32()
+}
+
+test "decode cache hits and detects ram code changes" {
+    let bus: RamBus = test_bus()
+    put2(mut bus, TEST_PC, enc_li_u8(0u32, 1u32))
+    let cpu: Cpu = Cpu.new(0u8)
+    let cache: DecodeCache = DecodeCache.new()
+    cpu.pc = TEST_PC
+    let r1: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r1.status == StepStatus.Ok
+    assert cache.miss_count() == 1u64 && cache.hit_count() == 0u64
+    cpu.pc = TEST_PC
+    let r2: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r2.status == StepStatus.Ok
+    assert cache.miss_count() == 1u64 && cache.hit_count() == 1u64
+    assert cpu.get_r(0u64) == 1u32
+    // Change RAM code: the fetched window differs, so the cache misses.
+    put2(mut bus, TEST_PC, enc_li_u8(0u32, 9u32))
+    cpu.pc = TEST_PC
+    let r3: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r3.status == StepStatus.Ok
+    assert cache.miss_count() == 2u64
+    assert cpu.get_r(0u64) == 9u32
+}
+
+test "synthetic loop accumulates and stops" {
+    let bus: RamBus = test_bus()
+    let pc: u32 = TEST_PC
+    put2(mut bus, pc, enc_li_u8(1u32, 0u32)) // r1 = 0
+    put2(mut bus, pc + 2u32, enc_li_u8(7u32, 1u32)) // r7 = 1
+    put4(mut bus, pc + 4u32, enc_li_s16(2u32, 5i32)) // r2 = 5
+    put2(mut bus, pc + 8u32, enc_alu_rrr(false, 1u32, 1u32, 2u32)) // r1 = r1 + r2
+    put2(mut bus, pc + 10u32, enc_alu_rrr(true, 2u32, 2u32, 7u32)) // r2 = r2 - r7
+    put2(mut bus, pc + 12u32, enc_beqz(true, 2u32, -6i32)) // if (r2 != 0) goto pc+8
+    put2(mut bus, pc + 14u32, enc_li_u8(0u32, 52u32)) // r0 = 0x34
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    let cache: DecodeCache = DecodeCache.new()
+    let steps: u64 = 0u64
+    while cpu.pc != pc + 14u32 && steps < 100u64 {
+        let r: StepResult = step(mut cpu, mut bus, mut cache)
+        assert r.status == StepStatus.Ok
+        steps = steps + 1u64
+    }
+    assert cpu.pc == pc + 14u32
+    assert cpu.get_r(1u64) == 15u32
+    assert cpu.get_r(2u64) == 0u32
+    assert cpu.flags == (FLAG_Z | FLAG_C)
+    assert steps == 18u64
+    assert cpu.insn_count == 18u64
+    let rlast: StepResult = step(mut cpu, mut bus, mut cache)
+    assert rlast.status == StepStatus.Ok
+    assert cpu.get_r(0u64) == 52u32
+    assert cpu.pc == pc + 16u32
+}
+
+test "if block skips then or else and preserves flags" {
+    // if (r0 == r1) { r2 = 1 } else { r2 = 2 }; r3 = 7
+    let bus: RamBus = test_bus()
+    let pc: u32 = TEST_PC
+    put4(mut bus, pc, enc_if_eq_rr(0u32, 1u32, 1u32, 1u32))
+    put2(mut bus, pc + 4u32, enc_li_u8(2u32, 1u32))
+    put2(mut bus, pc + 6u32, enc_li_u8(2u32, 2u32))
+    put2(mut bus, pc + 8u32, enc_li_u8(3u32, 7u32))
+    let cache: DecodeCache = DecodeCache.new()
+
+    // Taken: execute then, skip else.
+    let c1: Cpu = Cpu.new(0u8)
+    c1.pc = pc
+    c1.set_r(0u64, 5u32)
+    c1.set_r(1u64, 5u32)
+    c1.flags = FLAG_V
+    let s1: StepResult = step(mut c1, mut bus, mut cache)
+    assert s1.status == StepStatus.Ok
+    assert c1.pc == pc + 4u32
+    assert c1.pred_skips.len() == 1u64
+    assert c1.flags == FLAG_V
+    let s2: StepResult = step(mut c1, mut bus, mut cache)
+    assert s2.status == StepStatus.Ok
+    assert c1.get_r(2u64) == 1u32
+    // Finish at then_end skipped the else part.
+    assert c1.pc == pc + 8u32
+    assert c1.pred_skips.len() == 0u64
+    assert c1.pc == pc + 8u32
+    let s3: StepResult = step(mut c1, mut bus, mut cache)
+    assert s3.status == StepStatus.Ok
+    assert c1.get_r(3u64) == 7u32
+    assert c1.flags == FLAG_V
+
+    // Not taken: jump to then_end (start of else), run else.
+    let c2: Cpu = Cpu.new(0u8)
+    c2.pc = pc
+    c2.set_r(0u64, 5u32)
+    c2.set_r(1u64, 6u32)
+    let t1: StepResult = step(mut c2, mut bus, mut cache)
+    assert t1.status == StepStatus.Ok && t1.taken
+    assert c2.pc == pc + 6u32
+    let t2: StepResult = step(mut c2, mut bus, mut cache)
+    assert t2.status == StepStatus.Ok
+    assert c2.get_r(2u64) == 2u32
+    assert c2.pc == pc + 8u32
+    let _t3: StepResult = step(mut c2, mut bus, mut cache)
+    assert c2.get_r(3u64) == 7u32
+}
+
+test "nested if blocks and depth cap" {
+    // outer if eq (r0==r1) then 1 unit = inner if; inner if eq (r2==r3)
+    // then 1 unit (r4=1) else 1 unit (r4=2); outer else 1 unit (r5=9)
+    let bus: RamBus = test_bus()
+    let pc: u32 = TEST_PC
+    put4(mut bus, pc, enc_if_eq_rr(0u32, 1u32, 1u32, 1u32))
+    put4(mut bus, pc + 4u32, enc_if_eq_rr(2u32, 3u32, 1u32, 1u32))
+    put2(mut bus, pc + 8u32, enc_li_u8(4u32, 1u32))
+    put2(mut bus, pc + 10u32, enc_li_u8(4u32, 2u32))
+    put2(mut bus, pc + 12u32, enc_li_u8(5u32, 9u32))
+    let cache: DecodeCache = DecodeCache.new()
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    cpu.set_r(0u64, 1u32)
+    cpu.set_r(1u64, 1u32)
+    cpu.set_r(2u64, 1u32)
+    cpu.set_r(3u64, 2u32) // inner condition false
+    let nsteps: u64 = 0u64
+    while cpu.pc != pc + 14u32 && nsteps < 20u64 {
+        let r: StepResult = step(mut cpu, mut bus, mut cache)
+        assert r.status == StepStatus.Ok
+        nsteps = nsteps + 1u64
+    }
+    assert cpu.pc == pc + 14u32
+    assert cpu.get_r(4u64) == 2u32
+    assert cpu.get_r(5u64) == 0u32
+    assert cpu.pred_skips.len() == 0u64
+
+    // push_pred_skip depth cap is 32.
+    let d: Cpu = Cpu.new(0u8)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        assert groups.control.push_pred_skip(mut d, 100u32 + i.to_u32(), 200u32, 50u32)
+        i = i + 1u64
+    }
+    assert d.pred_skips.len() == 32u64
+    assert !groups.control.push_pred_skip(mut d, 999u32, 1000u32, 50u32)
+    assert d.pred_skips.len() == 32u64
+}
+
+test "rep loops count saturation and zero skip" {
+    let bus: RamBus = test_bus()
+    let pc: u32 = TEST_PC
+    // rep 3 iterations of 2-byte body r0 = r7 + r0; r7 = 1
+    put2(mut bus, pc, b"\x00\x82") // rep.i 2 3 {
+    put2(mut bus, pc + 2u32, enc_alu_rrr(false, 0u32, 7u32, 0u32))
+    put2(mut bus, pc + 4u32, enc_li_u8(5u32, 123u32))
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    cpu.set_r(7u64, 1u32)
+    let cache: DecodeCache = DecodeCache.new()
+    let s1: StepResult = step(mut cpu, mut bus, mut cache)
+    assert s1.status == StepStatus.Ok
+    assert cpu.rep_end == pc + 4u32
+    assert cpu.rep_count == 3u32
+    assert !cpu.irq_ready(0u8) // inside rep (also ie off)
+    let s2: StepResult = step(mut cpu, mut bus, mut cache)
+    assert s2.status == StepStatus.Ok
+    assert cpu.pc == pc + 2u32 // looped to body start
+    assert cpu.rep_count == 2u32
+    let _s3: StepResult = step(mut cpu, mut bus, mut cache)
+    let _s4: StepResult = step(mut cpu, mut bus, mut cache)
+    assert cpu.pc == pc + 4u32
+    assert cpu.get_r(0u64) == 3u32
+    assert cpu.rep_end == 0u32
+    let s7: StepResult = step(mut cpu, mut bus, mut cache)
+    assert s7.status == StepStatus.Ok
+    assert cpu.get_r(5u64) == 123u32
+
+    // Register form with count 0 skips the body and stays 0.
+    put2(mut bus, pc + 6u32, b"\x00\x03") // rep 2 r0 {
+    put2(mut bus, pc + 8u32, enc_li_u8(1u32, 99u32))
+    let c0: Cpu = Cpu.new(0u8)
+    c0.pc = pc + 6u32
+    let r0: StepResult = step(mut c0, mut bus, mut cache)
+    assert r0.status == StepStatus.Ok && r0.taken
+    assert c0.pc == pc + 10u32
+    assert c0.get_r(0u64) == 0u32 && c0.get_r(1u64) == 0u32
+    assert c0.rep_end == 0u32 && c0.rep_count == 0u32
+
+    // Register form count >= 32 saturates to (count & 31) + 1 and leaves count-runs.
+    let c40: Cpu = Cpu.new(0u8)
+    c40.pc = pc + 6u32
+    c40.set_r(0u64, 40u32)
+    let r40: StepResult = step(mut c40, mut bus, mut cache)
+    assert r40.status == StepStatus.Ok
+    assert c40.rep_count == 9u32 // (40 & 31) + 1
+    assert c40.get_r(0u64) == 31u32
+    assert c40.rep_end == pc + 10u32
+}
+
+test "pairs execute atomically head wins and partner reads pre-head" {
+    let bus: RamBus = test_bus()
+    let pc: u32 = TEST_PC
+    let data_addr: u32 = RAM_BASE + 0x2000u32
+    bus.write32(data_addr, 0x12345678u32)
+    let cache: DecodeCache = DecodeCache.new()
+
+    // Full-destination conflict: head add r0=r7+r0 wins over partner ld r0=[r2].
+    put2(mut bus, pc, enc_alu_rrr_p(false, 0u32, 7u32, 0u32))
+    put2(mut bus, pc + 2u32, enc_ldst_w(false, 0u32, 2u32))
+    let c1: Cpu = Cpu.new(0u8)
+    c1.pc = pc
+    c1.set_r(0u64, 1u32)
+    c1.set_r(2u64, data_addr)
+    c1.set_r(7u64, 5u32)
+    let r1: StepResult = step(mut c1, mut bus, mut cache)
+    assert r1.status == StepStatus.Ok
+    assert r1.pair && r1.length == 4u8
+    assert c1.pc == pc + 4u32
+    assert c1.get_r(0u64) == 6u32 // head wins full register
+    assert c1.insn_count == 1u64
+
+    // Partner writes another register; head still reads pre-head r0.
+    put2(mut bus, pc + 4u32, enc_alu_rrr_p(false, 3u32, 7u32, 0u32))
+    put2(mut bus, pc + 6u32, enc_ldst_w(false, 0u32, 2u32))
+    let c2: Cpu = Cpu.new(0u8)
+    c2.pc = pc + 4u32
+    c2.set_r(0u64, 1u32)
+    c2.set_r(2u64, data_addr)
+    c2.set_r(7u64, 5u32)
+    let r2: StepResult = step(mut c2, mut bus, mut cache)
+    assert r2.status == StepStatus.Ok
+    assert c2.get_r(3u64) == 6u32
+    assert c2.get_r(0u64) == 0x12345678u32
+
+    // Partner uses pre-head base register though head changes it.
+    put2(mut bus, pc + 8u32, enc_alu_rrr_p(false, 2u32, 7u32, 0u32))
+    put2(mut bus, pc + 10u32, enc_ldst_w(false, 3u32, 2u32))
+    let c3: Cpu = Cpu.new(0u8)
+    c3.pc = pc + 8u32
+    c3.set_r(0u64, 1u32)
+    c3.set_r(2u64, data_addr)
+    c3.set_r(7u64, 5u32)
+    let r3: StepResult = step(mut c3, mut bus, mut cache)
+    assert r3.status == StepStatus.Ok
+    assert c3.get_r(2u64) == 6u32
+    assert c3.get_r(3u64) == 0x12345678u32
+
+    // Partner store uses pre-head base and writes memory.
+    let store_addr: u32 = RAM_BASE + 0x2100u32
+    put2(mut bus, pc + 12u32, enc_alu_rrr_p(false, 0u32, 7u32, 0u32))
+    put2(mut bus, pc + 14u32, enc_ldst_w(true, 4u32, 2u32))
+    let c4: Cpu = Cpu.new(0u8)
+    c4.pc = pc + 12u32
+    c4.set_r(0u64, 1u32)
+    c4.set_r(2u64, store_addr)
+    c4.set_r(4u64, 0xAABBCCDDu32)
+    c4.set_r(7u64, 5u32)
+    let r4: StepResult = step(mut c4, mut bus, mut cache)
+    assert r4.status == StepStatus.Ok
+    assert bus.peek32(store_addr) == 0xAABBCCDDu32
+    assert c4.get_r(0u64) == 6u32
+
+    // Head half write merges with partner full write (head wins its half).
+    // li.half.p r0.l = 0xAAAA: first 11110000000nrrrr (n=0 .l), second uimm16.
+    put2(mut bus, pc + 16u32, b"\x00\xf0")
+    put2(mut bus, pc + 18u32, b"\xaa\xaa")
+    put2(mut bus, pc + 20u32, enc_ldst_w(false, 0u32, 2u32))
+    let c5: Cpu = Cpu.new(0u8)
+    c5.pc = pc + 16u32
+    c5.set_r(0u64, 0x11111111u32)
+    c5.set_r(2u64, data_addr)
+    let r5: StepResult = step(mut c5, mut bus, mut cache)
+    assert r5.status == StepStatus.Ok && r5.pair
+    assert c5.pc == pc + 22u32
+    assert c5.get_r(0u64) == 0x1234AAAAu32
+}
+
+test "misaligned load performs aligned-down access and traps 7 late" {
+    let bus: RamBus = test_bus()
+    let pc: u32 = TEST_PC
+    let target: u32 = RAM_BASE + 0x3000u32
+    bus.write32(target, 0x11223344u32)
+    put2(mut bus, pc, enc_ldst_w(false, 0u32, 0u32)) // ld.w r0 = [r0+0]
+    let i: u32 = 0u32
+    while i < 9u32 {
+        put2(mut bus, pc + 2u32 + i * 2u32, b"\x00\x00")
+        i = i + 1u32
+    }
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    cpu.set_r(0u64, target + 1u32)
+    let cache: DecodeCache = DecodeCache.new()
+    let r1: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r1.status == StepStatus.Ok
+    assert cpu.get_r(0u64) == 0x11223344u32 // aligned-down word
+    assert (cpu.emu_msg & 1u32) != 0u32
+    assert r1.exception is .None
+    assert cpu.pending_exceptions() == 1u64
+    let first_due: u32 = cpu.exceptions[0].due_insn
+    assert first_due == 8u32 // 1 + 7
+    assert cpu.exceptions[0].addr == target + 1u32
+    assert cpu.exceptions[0].pc == pc
+    let k: u32 = 0u32
+    let fired: bool = false
+    while k < 7u32 {
+        let r: StepResult = step(mut cpu, mut bus, mut cache)
+        assert r.status == StepStatus.Ok
+        if r.exception is .Some(e) {
+            fired = true
+            assert e.kind == EXC_MISALIGNED_32
+            assert e.pc == pc
+            assert e.addr == target + 1u32
+            assert k == 6u32 // 7th instruction after the culprit
+            assert r.next_pc == cpu.pc
+        }
+        k = k + 1u32
+    }
+    assert fired
+    assert cpu.pending_exceptions() == 0u64
+    assert bus.raised.len() == 1u64
+    assert bus.raised[0].cause == 1u32
+    assert bus.raised[0].culprit_pc == pc
+    assert bus.unknown_count == 0u64
+}
+
+test "misaligned store writes aligned word and idle sets flag" {
+    let bus: RamBus = test_bus()
+    let pc: u32 = TEST_PC
+    let target: u32 = RAM_BASE + 0x3100u32
+    bus.write32(target, 0x01020304u32)
+    put2(mut bus, pc, enc_ldst_w(true, 1u32, 0u32)) // st.w [r0+0] = r1
+    put2(mut bus, pc + 2u32, b"\x01\x00") // idle
+    let cpu: Cpu = Cpu.new(0u8)
+    cpu.pc = pc
+    cpu.set_r(0u64, target + 2u32)
+    cpu.set_r(1u64, 0xAABBCCDDu32)
+    let cache: DecodeCache = DecodeCache.new()
+    let r1: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r1.status == StepStatus.Ok
+    assert bus.peek32(target) == 0xAABBCCDDu32
+    assert (cpu.emu_msg & 1u32) != 0u32
+    let r2: StepResult = step(mut cpu, mut bus, mut cache)
+    assert r2.status == StepStatus.Ok && r2.idle
+    assert bus.idle_count == 1u64
+    assert !r1.idle
+}

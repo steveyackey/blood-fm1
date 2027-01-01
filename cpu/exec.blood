@@ -1,0 +1,435 @@
+// Instruction fetch/decode/execute framework.
+//
+// The `Bus` trait is the CPU/device boundary (cpu-spec §4). `step` fetches a
+// six-byte window, decodes through `isa`, runs one semantic unit (a parallel
+// pair is one unit) via the group modules, commits architectural state,
+// retires the instruction and delivers any due exception. Unknown
+// instructions and unimplemented forms never become a silent nop.
+//
+// Group module contract: every module exposes
+//   pub fn exec<B: Bus>(mut cpu: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome
+// and uses the helpers on `Cpu` (write_r, get_r, get_sr, set_sr, set_nz, ...).
+// Return .Gap { form } before changing any state when a form is not
+// implemented; return .Branch { target } for a taken jump; otherwise mutate
+// cpu/bus and return .Continue. The framework owns pc advance and retires the
+// unit.
+
+namespace cpu
+
+pub trait Bus {
+    /// Set the pc used for unknown-access and fault diagnostics (called by step).
+    fn set_pc(mut b: Self, pc: u32)
+    fn read8(mut b: Self, addr: u32) -> u8
+    fn read16(mut b: Self, addr: u32) -> u16
+    fn read32(mut b: Self, addr: u32) -> u32
+    fn write8(mut b: Self, addr: u32, value: u8)
+    fn write16(mut b: Self, addr: u32, value: u16)
+    fn write32(mut b: Self, addr: u32, value: u32)
+    /// Instruction fetch: true memory contents, zero-padded at a region edge,
+    /// halfword-aligned caller. Never traps.
+    fn fetch32(mut b: Self, addr: u32) -> u32
+    /// Wait for an interrupt (`idle`).
+    fn idle(mut b: Self)
+    /// A delayed exception's cause is due: the chip decides whether IRQ1 is
+    /// enabled and how to queue/deliver it (cpu-spec §3). The CPU has already
+    /// set `emu_msg`.
+    fn raise_exception(mut b: Self, cause: u32, culprit_pc: u32, reported_pc: u32)
+    /// Whether a misaligned data access at this address/width takes the
+    /// hardware alignment exception in the active profile (RAM yes, XIP read
+    /// across, MMIO device specific).
+    fn alignment_traps(b: Self, addr: u32, width: u8) -> bool
+    /// Hook for predecode invalidation (a RAM write may change code).
+    fn note_code_write(mut b: Self, addr: u32, width: u8)
+}
+
+/// Direct-mapped decode cache. Excluded from `Cpu`, the snapshot and the hash;
+/// every hit verifies the fetched six-byte window, so a RAM code write can
+/// never reuse stale decoded data.
+@derive(Copy)
+priv struct CacheEntry {
+    pub valid: bool
+    pub pc: u32
+    pub win: u64
+    pub dec: isa.Decoded
+}
+
+pub struct DecodeCache {
+    priv entries: Vec<CacheEntry>
+    pub hits: u64
+    pub misses: u64
+}
+
+pub const DECODE_CACHE_LINES: u64 = 256
+
+pub fn DecodeCache.new() -> DecodeCache {
+    let entries = Vec.new<CacheEntry>()
+    let dummy = isa.Decoded {
+        form: 0u16,
+        base: 0u16,
+        length: 2u8,
+        group: 0u8,
+        flags: 0u8,
+        count: 0u8,
+        raw: [0u32; 8],
+    }
+    let i: u64 = 0u64
+    while i < DECODE_CACHE_LINES {
+        entries.push(CacheEntry { valid: false, pc: 0u32, win: 0u64, dec: dummy })
+        i = i + 1u64
+    }
+    DecodeCache { entries: entries, hits: 0u64, misses: 0u64 }
+}
+
+pub fn DecodeCache.clear(mut cache: DecodeCache) {
+    let i: u64 = 0u64
+    let n: u64 = cache.entries.len()
+    while i < n {
+        cache.entries[i].valid = false
+        i = i + 1u64
+    }
+    cache.hits = 0u64
+    cache.misses = 0u64
+}
+
+pub fn DecodeCache.hit_count(cache: DecodeCache) -> u64 {
+    cache.hits
+}
+
+pub fn DecodeCache.miss_count(cache: DecodeCache) -> u64 {
+    cache.misses
+}
+
+/// Fetch the six-byte decode window at `pc` as (lo, hi, win).
+@overflow(wrap)
+pub fn fetch_window<B: Bus>(mut bus: B, pc: u32) -> (u32, u32, u64) {
+    let lo: u32 = bus.fetch32(pc)
+    let hi: u32 = bus.fetch32(pc.wrapping_add(4u32))
+    let win: u64 = lo.to_u64() | (hi.to_u64() << 32u64)
+    (lo, hi, win)
+}
+
+priv fn decode_one<B: Bus>(mut bus: B, mut cache: DecodeCache, pc: u32) -> isa.Decoded fails { isa.DecodeError } {
+    let parts: (u32, u32, u64) = fetch_window(mut bus, pc)
+    let win: u64 = parts.2
+    let idx: u64 = (pc >> 1u32).to_u64() & (DECODE_CACHE_LINES - 1u64)
+    let hit: CacheEntry = cache.entries[idx]
+    if hit.valid && hit.pc == pc && hit.win == win {
+        cache.hits = cache.hits + 1u64
+        return hit.dec
+    }
+    let dec: isa.Decoded = isa.decode_window(win)?
+    cache.misses = cache.misses + 1u64
+    cache.entries[idx] = CacheEntry { valid: true, pc: pc, win: win, dec: dec }
+    dec
+}
+
+fn decode_failure(pc: u32, raw_pc: u32, e: isa.DecodeError) -> StepResult {
+    let status: StepStatus = if e.needed == 0u8 { StepStatus.UnknownInstruction } else { StepStatus.Truncated }
+    StepResult {
+        status: status,
+        pc: raw_pc,
+        next_pc: pc,
+        form: 0xFFFFu16,
+        base: 0xFFFFu16,
+        length: 0u8,
+        pair: false,
+        pair_pending: false,
+        unimplemented: false,
+        taken: false,
+        raw: e.raw,
+        fault_kind: 0u8,
+        fault_addr: 0u32,
+        idle: false,
+        exception: .None,
+    }
+}
+
+/// Record and report an unimplemented form (no state has changed).
+pub fn gap_result_for(mut cpu: Cpu, pc: u32, dec: isa.Decoded) -> StepResult {
+    cpu.stuck_on = dec.base.to_u32()
+    cpu.gap_count = cpu.gap_count + 1u64
+    StepResult {
+        status: StepStatus.Gap,
+        pc: pc,
+        next_pc: pc,
+        form: dec.form,
+        base: dec.base,
+        length: 0u8,
+        pair: isa.form_is_pair(dec.form),
+        pair_pending: false,
+        unimplemented: true,
+        taken: false,
+        raw: 0u64,
+        fault_kind: 0u8,
+        fault_addr: 0u32,
+        idle: false,
+        exception: .None,
+    }
+}
+
+fn fault_result(pc: u32, dec: isa.Decoded, kind: u8, addr: u32) -> StepResult {
+    StepResult {
+        status: StepStatus.Fault,
+        pc: pc,
+        next_pc: pc,
+        form: dec.form,
+        base: dec.base,
+        length: 0u8,
+        pair: isa.form_is_pair(dec.form),
+        pair_pending: false,
+        unimplemented: false,
+        taken: false,
+        raw: 0u64,
+        fault_kind: kind,
+        fault_addr: addr,
+        idle: false,
+        exception: .None,
+    }
+}
+
+/// Execute one decoded instruction through its group module.
+pub fn execute_form<B: Bus>(mut cpu: Cpu, mut bus: B, dec: isa.Decoded) -> Outcome {
+    let g: u8 = isa.form_group(dec.base)
+    if g == GROUP_FPU {
+        groups.fpu.exec(mut cpu, mut bus, dec)
+    } else if g == GROUP_DSP {
+        groups.dsp.exec(mut cpu, mut bus, dec)
+    } else if g == GROUP_MULTIPLY {
+        groups.mul.exec(mut cpu, mut bus, dec)
+    } else if g == GROUP_MEMORY || g == GROUP_STACK {
+        groups.mem.exec(mut cpu, mut bus, dec)
+    } else if g == GROUP_BRANCHES || g == GROUP_JUMPS || g == GROUP_RETURNS || g == GROUP_CONTROL || g == GROUP_CACHE {
+        groups.control.exec(mut cpu, mut bus, dec)
+    } else if g == GROUP_ARITHMETIC || g == GROUP_BITOPS || g == GROUP_CONSTANTS || g == GROUP_LOGIC || g == GROUP_MOVES || g == GROUP_SHIFTS {
+        groups.alu.exec(mut cpu, mut bus, dec)
+    } else {
+        Outcome.Gap { form: isa.form_id(dec.base) }
+    }
+}
+
+/// Execute one instruction/unit and return its architectural outcome.
+@overflow(wrap)
+pub fn step<B: Bus>(mut cpu: Cpu, mut bus: B, mut cache: DecodeCache) -> StepResult {
+    let pc: u32 = cpu.pc
+    bus.set_pc(pc)
+    let head: isa.Decoded = try { decode_one(mut bus, mut cache, pc)? } catch { e => {
+        return decode_failure(pc, pc, e)
+    } }
+    let is_pair: bool = isa.form_is_pair(head.form)
+    if is_pair {
+        let partner_pc: u32 = pc.wrapping_add(head.length.to_u32())
+        bus.set_pc(partner_pc)
+        let partner: isa.Decoded = try { decode_one(mut bus, mut cache, partner_pc)? } catch { e => {
+            return decode_failure(pc, partner_pc, e)
+        } }
+        return step_pair(mut cpu, mut bus, head, partner, pc, partner_pc)
+    }
+    cpu.clear_write_log()
+    let outcome: Outcome = execute_form(mut cpu, mut bus, head)
+    match outcome {
+        .Gap { .. } => gap_result_for(mut cpu, pc, head),
+        .Fault { kind, addr } => fault_result(pc, head, kind, addr),
+        .Branch { target } => {
+            let fallthrough: u32 = pc.wrapping_add(head.length.to_u32())
+            groups.control.finish_step(mut cpu, pc, fallthrough, true, target)
+            single_ok(mut cpu, mut bus, head, pc, false, .None)
+        }
+        .Idle => {
+            let fallthrough: u32 = pc.wrapping_add(head.length.to_u32())
+            groups.control.finish_step(mut cpu, pc, fallthrough, false, fallthrough)
+            single_ok(mut cpu, mut bus, head, pc, true, .None)
+        }
+        .Continue => {
+            let fallthrough: u32 = pc.wrapping_add(head.length.to_u32())
+            groups.control.finish_step(mut cpu, pc, fallthrough, false, fallthrough)
+            single_ok(mut cpu, mut bus, head, pc, false, .None)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn single_ok<B: Bus>(
+    mut cpu: Cpu,
+    mut bus: B,
+    dec: isa.Decoded,
+    pc: u32,
+    idle: bool,
+    prior_exception: Option<PendingException>,
+) -> StepResult {
+    let exc: Option<PendingException> = prior_exception
+    if exc.is_none() {
+        let taken: Option<PendingException> = cpu.take_exception(cpu.pc)
+        if taken is .Some(e) {
+            bus.raise_exception(exception_emu_mask(e.kind), e.pc, cpu.pc)
+            exc = .Some(e)
+        }
+    }
+    let taken_now: bool = cpu.pc != pc.wrapping_add(dec.length.to_u32())
+    let result = StepResult {
+        status: StepStatus.Ok,
+        pc: pc,
+        next_pc: cpu.pc,
+        form: dec.form,
+        base: dec.base,
+        length: dec.length,
+        pair: false,
+        pair_pending: false,
+        unimplemented: false,
+        taken: taken_now,
+        raw: 0u64,
+        fault_kind: 0u8,
+        fault_addr: 0u32,
+        idle: idle,
+        exception: exc,
+    }
+    cpu.clear_write_log()
+    result
+}
+
+/// Execute a parallel-pair head and its partner as one atomic unit: partner
+/// reads the pre-head registers, head writes win where both write.
+@overflow(wrap)
+priv fn step_pair<B: Bus>(
+    mut cpu: Cpu,
+    mut bus: B,
+    head: isa.Decoded,
+    partner: isa.Decoded,
+    pc: u32,
+    partner_pc: u32,
+) -> StepResult {
+    let pre_regs: [u32; 16] = cpu.regs
+    let pre_flags: u8 = cpu.flags
+    cpu.clear_write_log()
+    let head_outcome: Outcome = execute_form(mut cpu, mut bus, head)
+    match head_outcome {
+        .Gap { .. } => {
+            cpu.regs = pre_regs
+            cpu.flags = pre_flags
+            cpu.clear_write_log()
+            return gap_result_for(mut cpu, pc, head)
+        }
+        .Fault { kind, addr } => {
+            cpu.regs = pre_regs
+            cpu.flags = pre_flags
+            cpu.clear_write_log()
+            return fault_result(pc, head, kind, addr)
+        }
+        _ => {}
+    }
+    let head_regs: [u32; 16] = cpu.regs
+    let head_masks: [u32; 16] = cpu.reg_wmask
+    let head_flags: u8 = cpu.flags
+    let head_fmask: u8 = cpu.flag_wmask
+    let head_branch: bool = match head_outcome {
+        .Branch { .. } => true,
+        _ => false,
+    }
+    let head_target: u32 = match head_outcome {
+        .Branch { target } => target,
+        _ => 0u32,
+    }
+
+    // Partner reads the pre-head register file. A non-load/store partner runs
+    // the head and does nothing (hardware observation); its bytes are consumed.
+    cpu.regs = pre_regs
+    cpu.flags = pre_flags
+    cpu.clear_write_log()
+    cpu.pc = partner_pc
+    let partner_outcome: Outcome = Outcome.Continue
+    if partner.group == GROUP_MEMORY {
+        partner_outcome = execute_form(mut cpu, mut bus, partner)
+    }
+    let partner_regs: [u32; 16] = cpu.regs
+    let partner_masks: [u32; 16] = cpu.reg_wmask
+    let partner_flags: u8 = cpu.flags
+    let partner_fmask: u8 = cpu.flag_wmask
+
+    match partner_outcome {
+        .Gap { .. } => {
+            cpu.pc = pc
+            cpu.regs = pre_regs
+            cpu.flags = pre_flags
+            cpu.clear_write_log()
+            return gap_result_for(mut cpu, partner_pc, partner)
+        }
+        .Fault { kind, addr } => {
+            cpu.pc = pc
+            cpu.regs = pre_regs
+            cpu.flags = pre_flags
+            cpu.clear_write_log()
+            return fault_result(partner_pc, partner, kind, addr)
+        }
+        _ => {}
+    }
+
+    // Merge register writes: head wins bit by bit where both wrote.
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let hm: u32 = head_masks[i]
+        if hm == 0u32 && head_regs[i] != pre_regs[i] {
+            hm = 0xFFFFFFFFu32
+        }
+        let pm: u32 = partner_masks[i]
+        if pm == 0u32 && partner_regs[i] != pre_regs[i] {
+            pm = 0xFFFFFFFFu32
+        }
+        let both: u32 = hm | pm
+        let keep: u32 = 0xFFFFFFFFu32 ^ both
+        cpu.regs[i] = (pre_regs[i] & keep) | (head_regs[i] & hm) | (partner_regs[i] & pm & (0xFFFFFFFFu32 ^ hm))
+        i = i + 1u64
+    }
+    let hf: u8 = head_fmask
+    if hf == 0u8 && head_flags != pre_flags {
+        hf = FLAGS_MASK
+    }
+    let pf: u8 = partner_fmask
+    if pf == 0u8 && partner_flags != pre_flags {
+        pf = FLAGS_MASK
+    }
+    let fkeep: u8 = FLAGS_MASK ^ (hf | pf)
+    cpu.flags = (pre_flags & fkeep) | (head_flags & hf) | (partner_flags & pf & (FLAGS_MASK ^ hf))
+
+    let consumed: u32 = head.length.to_u32() + partner.length.to_u32()
+    let fallthrough: u32 = pc.wrapping_add(consumed)
+    let partner_branch: bool = match partner_outcome {
+        .Branch { .. } => true,
+        _ => false,
+    }
+    let partner_target: u32 = match partner_outcome {
+        .Branch { target } => target,
+        _ => 0u32,
+    }
+    let jumped: bool = head_branch || partner_branch
+    let next_pc: u32 = fallthrough
+    if head_branch {
+        next_pc = head_target
+    } else if partner_branch {
+        next_pc = partner_target
+    }
+    groups.control.finish_step(mut cpu, pc, fallthrough, jumped, next_pc)
+    let exc: Option<PendingException> = .None
+    let taken: Option<PendingException> = cpu.take_exception(cpu.pc)
+    if taken is .Some(e) {
+        bus.raise_exception(exception_emu_mask(e.kind), e.pc, cpu.pc)
+        exc = .Some(e)
+    }
+    let result = StepResult {
+        status: StepStatus.Ok,
+        pc: pc,
+        next_pc: cpu.pc,
+        form: head.form,
+        base: head.base,
+        length: consumed.to_u8(),
+        pair: true,
+        pair_pending: false,
+        unimplemented: false,
+        taken: jumped,
+        raw: 0u64,
+        fault_kind: 0u8,
+        fault_addr: 0u32,
+        idle: false,
+        exception: exc,
+    }
+    cpu.clear_write_log()
+    result
+}

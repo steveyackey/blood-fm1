@@ -1,0 +1,9 @@
+// FPU group. Filled by a later semantic agent using cpu.softfloat (bit-exact
+// integer operations, never host f32). Contract: return Outcome.Gap { form }
+// before touching state for any form not implemented here.
+
+namespace groups.fpu
+
+pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
+    cpu.Outcome.Gap { form: isa.form_id(dec.base) }
+}

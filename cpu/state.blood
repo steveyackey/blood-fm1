@@ -1,0 +1,745 @@
+// Architectural pi32v2 core state, helpers and canonical state v1 serialization.
+//
+// `Cpu` is plain data and holds every architectural field from cpu-spec §1.
+// The canonical core section written by `append_core` matches cpu-spec §6
+// exactly (little-endian, fixed field order, no padding, version 1). Derived
+// diagnostics (`unknown_consts`, `stuck_on`, `gap_count`) and the transient
+// pair write-tracking arrays are excluded from the canonical bytes.
+
+namespace cpu
+
+pub struct Cpu {
+    pub core_id: u8
+    pub pc: u32
+    pub regs: [u32; 16]
+    pub sp: u32
+    pub ssp: u32
+    pub usp: u32
+    /// psr bits 3..0: N(8) Z(4) C(2) V(1); C = 1 means no borrow.
+    pub flags: u8
+    /// sreg_store: icfg=0, reti=1, retx=2, rete=3, sspn=4, psr=5, sr4=6.
+    pub sreg_store: [u32; 7]
+    pub rets: u32
+    pub user: bool
+    pub user_irq: u32
+    /// Active ISR priorities, innermost last.
+    pub irq_levels: Vec<u8>
+    pub ie: bool
+    pub nest_ok: bool
+    pub rep_start: u32
+    pub rep_end: u32
+    pub rep_count: u32
+    /// Count register index (0..15), or 0xff when none (current cp uses count only).
+    pub rep_reg: u8
+    pub pred_skips: Vec<PredSkip>
+    pub hold_irq: u32
+    pub insn_count: u64
+    pub emu_con: u32
+    pub emu_msg: u32
+    /// Atomic step keeps this false; fields are kept for canonical v1 format.
+    pub pair_pending: bool
+    pub pair_vals: [u32; 16]
+    pub pair_masks: [u32; 16]
+    pub exceptions: Vec<PendingException>
+
+    // Diagnostics, excluded from the canonical snapshot and hash.
+    pub unknown_consts: u64
+    /// Last unsupported form index, or 0xffff when none.
+    pub stuck_on: u32
+    pub gap_count: u64
+
+    // Transient within one step (always cleared before/after step): per-register
+    // write masks and flag write mask used for pair write-first-wins merge.
+    // Excluded from the canonical state and hash.
+    pub reg_wmask: [u32; 16]
+    pub flag_wmask: u8
+}
+
+/// Recorded or synthetic boot state passed to `Cpu.boot`.
+@derive(Copy, Eq)
+pub struct BootState {
+    pub pc: u32
+    pub r0: u32
+    pub r1: u32
+    pub sp: u32
+    pub ssp: u32
+    pub usp: u32
+    pub flags: u8
+    /// High bits of psr storage (bits above flags); recorded psr is 0.
+    pub psr_rest: u32
+    /// Stored icfg value (bit 8 master gate kept; bit 9 sets `ie`).
+    pub icfg: u32
+    pub reti: u32
+    pub retx: u32
+    pub rete: u32
+    pub rets: u32
+    pub user: bool
+}
+
+/// Default user-facing boot: the hardware recording at app entry
+/// (`hw/fm1-2026-11-14-bootprobe`, m-bootloader 2.3 column). `entry` is the
+/// app entry address (usually XIP 0x02000120).
+pub fn BootState.recorded(entry: u32) -> BootState {
+    BootState {
+        pc: entry,
+        r0: 0x01C7FE08u32,
+        r1: entry,
+        sp: 0x01C0A7B8u32,
+        ssp: 0x01C09800u32,
+        usp: 0x01C01114u32,
+        flags: 0u8,
+        psr_rest: 0u32,
+        icfg: 0x02050500u32,
+        reti: 0x01C02070u32,
+        retx: 0u32,
+        rete: 0u32,
+        rets: 0x01C02DEEu32,
+        user: true,
+    }
+}
+
+/// The same recording with the stock `uboot.boot` (015) loader's stack and
+/// return values (bootprobe left column).
+pub fn BootState.recorded_stock(entry: u32) -> BootState {
+    BootState {
+        pc: entry,
+        r0: 0x01C7FE08u32,
+        r1: entry,
+        sp: 0x01C05E70u32,
+        ssp: 0x01C05C40u32,
+        usp: 0x01C01114u32,
+        flags: 0u8,
+        psr_rest: 0u32,
+        icfg: 0x02050500u32,
+        reti: 0x01C02036u32,
+        retx: 0u32,
+        rete: 0u32,
+        rets: 0x01C0528Eu32,
+        user: true,
+    }
+}
+
+/// fm1-emu compatible boot (`Machine::start`): pc = entry, r0 = BOOT_PARAMS
+/// (0x01C7FC00), every other register, flag, stack and special register zero,
+/// user mode true.
+pub fn BootState.emu_compat(entry: u32) -> BootState {
+    BootState {
+        pc: entry,
+        r0: 0x01C7FC00u32,
+        r1: 0u32,
+        sp: 0u32,
+        ssp: 0u32,
+        usp: 0u32,
+        flags: 0u8,
+        psr_rest: 0u32,
+        icfg: 0u32,
+        reti: 0u32,
+        retx: 0u32,
+        rete: 0u32,
+        rets: 0u32,
+        user: true,
+    }
+}
+
+pub fn Cpu.new(core_id: u8) -> Cpu {
+    Cpu {
+        core_id: core_id,
+        pc: 0u32,
+        regs: [0u32; 16],
+        sp: 0u32,
+        ssp: 0u32,
+        usp: 0u32,
+        flags: 0u8,
+        sreg_store: [0u32; 7],
+        rets: 0u32,
+        user: core_id == 0u8,
+        user_irq: 0u32,
+        irq_levels: Vec.new<u8>(),
+        ie: false,
+        nest_ok: false,
+        rep_start: 0u32,
+        rep_end: 0u32,
+        rep_count: 0u32,
+        rep_reg: 0xFFu8,
+        pred_skips: Vec.new<PredSkip>(),
+        hold_irq: 0u32,
+        insn_count: 0u64,
+        emu_con: EMU_CON_RESET,
+        emu_msg: 0u32,
+        pair_pending: false,
+        pair_vals: [0u32; 16],
+        pair_masks: [0u32; 16],
+        exceptions: Vec.new<PendingException>(),
+        unknown_consts: 0u64,
+        stuck_on: 0xFFFFu32,
+        gap_count: 0u64,
+        reg_wmask: [0u32; 16],
+        flag_wmask: 0u8,
+    }
+}
+
+/// Reset a core in place (keeps core_id).
+pub fn Cpu.reset(mut cpu: Cpu) {
+    let core_id: u8 = cpu.core_id
+    cpu.pc = 0u32
+    cpu.regs = [0u32; 16]
+    cpu.sp = 0u32
+    cpu.ssp = 0u32
+    cpu.usp = 0u32
+    cpu.flags = 0u8
+    cpu.sreg_store = [0u32; 7]
+    cpu.rets = 0u32
+    cpu.user = core_id == 0u8
+    cpu.user_irq = 0u32
+    cpu.irq_levels.clear()
+    cpu.ie = false
+    cpu.nest_ok = false
+    cpu.rep_start = 0u32
+    cpu.rep_end = 0u32
+    cpu.rep_count = 0u32
+    cpu.rep_reg = 0xFFu8
+    cpu.pred_skips.clear()
+    cpu.hold_irq = 0u32
+    cpu.insn_count = 0u64
+    cpu.emu_con = EMU_CON_RESET
+    cpu.emu_msg = 0u32
+    cpu.pair_pending = false
+    cpu.pair_vals = [0u32; 16]
+    cpu.pair_masks = [0u32; 16]
+    cpu.exceptions.clear()
+    cpu.unknown_consts = 0u64
+    cpu.stuck_on = 0xFFFFu32
+    cpu.gap_count = 0u64
+    cpu.reg_wmask = [0u32; 16]
+    cpu.flag_wmask = 0u8
+}
+
+/// Fresh core with boot state applied.
+pub fn Cpu.boot(core_id: u8, boot: BootState) -> Cpu {
+    let cpu: Cpu = Cpu.new(core_id)
+    cpu.pc = boot.pc
+    cpu.regs[0] = boot.r0
+    cpu.regs[1] = boot.r1
+    cpu.sp = boot.sp
+    cpu.ssp = boot.ssp
+    cpu.usp = boot.usp
+    cpu.flags = boot.flags & FLAGS_MASK
+    cpu.sreg_store[SREG_PSR] = boot.psr_rest & 0xFFFFFFF0u32
+    cpu.set_icfg(boot.icfg)
+    cpu.sreg_store[SREG_RETI] = boot.reti & RETS_MASK
+    cpu.sreg_store[SREG_RETX] = boot.retx & RETS_MASK
+    cpu.sreg_store[SREG_RETE] = boot.rete & RETS_MASK
+    cpu.rets = boot.rets & RETS_MASK
+    cpu.user = boot.user
+    cpu
+}
+
+pub fn Cpu.boot_recorded(core_id: u8, entry: u32) -> Cpu {
+    Cpu.boot(core_id, BootState.recorded(entry))
+}
+
+pub fn Cpu.boot_emu_compat(core_id: u8, entry: u32) -> Cpu {
+    Cpu.boot(core_id, BootState.emu_compat(entry))
+}
+
+// ---------------------------------------------------------------------------
+// Register access and pair helpers.
+
+pub fn Cpu.get_r(cpu: Cpu, idx: u64) -> u32 {
+    cpu.regs[idx & 15u64]
+}
+
+/// Full 32-bit register write (records the write mask for pair merging).
+pub fn Cpu.write_r(mut cpu: Cpu, idx: u64, value: u32) {
+    let i: u64 = idx & 15u64
+    cpu.regs[i] = value
+    cpu.reg_wmask[i] = 0xFFFFFFFFu32
+}
+
+/// Masked register write: only bits in `mask` change; records the mask.
+pub fn Cpu.write_r_masked(mut cpu: Cpu, idx: u64, value: u32, mask: u32) {
+    let i: u64 = idx & 15u64
+    let keep: u32 = 0xFFFFFFFFu32 ^ mask
+    cpu.regs[i] = (cpu.regs[i] & keep) | (value & mask)
+    cpu.reg_wmask[i] = cpu.reg_wmask[i] | mask
+}
+
+/// Write the low 16 bits of a register (rN.l / rN.l = ...).
+pub fn Cpu.write_r_low_half(mut cpu: Cpu, idx: u64, value: u32) {
+    cpu.write_r_masked(idx, value, 0x0000FFFFu32)
+}
+
+/// Write the high 16 bits of a register (rN.h).
+pub fn Cpu.write_r_high_half(mut cpu: Cpu, idx: u64, value: u32) {
+    cpu.write_r_masked(idx, (value & 0xFFFFu32) << 16u32, 0xFFFF0000u32)
+}
+
+/// Write one byte lane (byte_shift = 0, 8, 16 or 24).
+@overflow(wrap)
+pub fn Cpu.write_r_byte(mut cpu: Cpu, idx: u64, byte_shift: u32, value: u32) {
+    let byte_val: u32 = value & 0xFFu32
+    let lane_mask: u32 = 0xFFu32 << byte_shift
+    cpu.write_r_masked(idx, byte_val << byte_shift, lane_mask)
+}
+
+pub fn Cpu.set_r(mut cpu: Cpu, idx: u64, value: u32) {
+    cpu.write_r(idx, value)
+}
+
+/// Pair index n addresses (low = r(2n), high = r(2n+1)).
+pub fn pair_lo_index(pair: u64) -> u64 {
+    (pair & 7u64) * 2u64
+}
+
+pub fn pair_hi_index(pair: u64) -> u64 {
+    (pair & 7u64) * 2u64 + 1u64
+}
+
+/// Read a pair as `(high, low)` = `(r(2n+1), r(2n))`.
+pub fn Cpu.get_pair(cpu: Cpu, pair: u64) -> (u32, u32) {
+    let lo: u32 = cpu.get_r(pair_lo_index(pair))
+    let hi: u32 = cpu.get_r(pair_hi_index(pair))
+    (hi, lo)
+}
+
+/// Read a pair as a 64-bit value: high<<32 | low.
+pub fn Cpu.get_pair64(cpu: Cpu, pair: u64) -> u64 {
+    let p: (u32, u32) = cpu.get_pair(pair)
+    p.0.to_u64() * 0x100000000u64 + p.1.to_u64()
+}
+
+/// Write a 64-bit value to a pair (full masks on both registers).
+pub fn Cpu.write_pair64(mut cpu: Cpu, pair: u64, value: u64) {
+    let lo: u32 = (value & 0xFFFFFFFFu64).to_u32()
+    let hi: u32 = (value >> 32u64).to_u32()
+    cpu.write_r(pair_lo_index(pair), lo)
+    cpu.write_r(pair_hi_index(pair), hi)
+}
+
+// ---------------------------------------------------------------------------
+// Flags.
+
+@overflow(wrap)
+pub fn flags_addc(a: u32, b: u32, carry_in: u32, result: u32) -> u8 {
+    let sum: u64 = a.to_u64() + b.to_u64() + carry_in.to_u64()
+    let carry_out: bool = sum > 0xFFFFFFFFu64
+    let n: bool = (result & 0x80000000u32) != 0u32
+    let z: bool = result == 0u32
+    let v: bool = (((a ^ result) & (b ^ result)) & 0x80000000u32) != 0u32
+    let f: u8 = 0u8
+    if n { f = f | FLAG_N }
+    if z { f = f | FLAG_Z }
+    if carry_out { f = f | FLAG_C }
+    if v { f = f | FLAG_V }
+    f
+}
+
+pub fn flags_add(a: u32, b: u32, result: u32) -> u8 {
+    flags_addc(a, b, 0u32, result)
+}
+
+pub fn flags_sub(a: u32, b: u32, result: u32) -> u8 {
+    // a - b == a + !b + 1; carry out (no borrow) is C.
+    flags_addc(a, b ^ 0xFFFFFFFFu32, 1u32, result)
+}
+
+pub fn flags_nz(result: u32) -> u8 {
+    let f: u8 = 0u8
+    if (result & 0x80000000u32) != 0u32 { f = f | FLAG_N }
+    if result == 0u32 { f = f | FLAG_Z }
+    f
+}
+
+pub fn flags_nzc(result: u32, carry: bool) -> u8 {
+    let f: u8 = flags_nz(result)
+    if carry { f | FLAG_C } else { f }
+}
+
+@overflow(wrap)
+pub fn add_flags(a: u32, b: u32) -> (u32, u8) {
+    let sum: u64 = a.to_u64() + b.to_u64()
+    let r: u32 = (sum & 0xFFFFFFFFu64).to_u32()
+    let f: u8 = flags_add(a, b, r)
+    (r, f)
+}
+
+@overflow(wrap)
+pub fn sub_flags(a: u32, b: u32) -> (u32, u8) {
+    let diff: u64 = a.to_u64() + 0x100000000u64 - b.to_u64()
+    let r: u32 = (diff & 0xFFFFFFFFu64).to_u32()
+    let f: u8 = flags_sub(a, b, r)
+    (r, f)
+}
+
+pub fn Cpu.flag_n(cpu: Cpu) -> bool {
+    (cpu.flags & FLAG_N) != 0u8
+}
+
+pub fn Cpu.flag_z(cpu: Cpu) -> bool {
+    (cpu.flags & FLAG_Z) != 0u8
+}
+
+pub fn Cpu.flag_c(cpu: Cpu) -> bool {
+    (cpu.flags & FLAG_C) != 0u8
+}
+
+pub fn Cpu.flag_v(cpu: Cpu) -> bool {
+    (cpu.flags & FLAG_V) != 0u8
+}
+
+/// Merge `value` into flags under `mask` (bits 3..0) and record the write mask.
+pub fn Cpu.write_flags(mut cpu: Cpu, value: u8, mask: u8) {
+    let m: u8 = mask & FLAGS_MASK
+    let clear: u8 = FLAGS_MASK ^ m
+    cpu.flags = (cpu.flags & clear) | (value & m)
+    cpu.flag_wmask = cpu.flag_wmask | m
+}
+
+pub fn Cpu.clear_flags(mut cpu: Cpu) {
+    cpu.write_flags(0u8, FLAGS_MASK)
+}
+
+/// Set N and Z from a result; keeps C and V.
+pub fn Cpu.set_nz(mut cpu: Cpu, result: u32) {
+    cpu.write_flags(flags_nz(result), FLAG_N | FLAG_Z)
+}
+
+/// Set N, Z, C from a result and carry; keeps V.
+pub fn Cpu.set_nzc(mut cpu: Cpu, result: u32, carry: bool) {
+    cpu.write_flags(flags_nzc(result, carry), FLAG_N | FLAG_Z | FLAG_C)
+}
+
+/// Set all four flags from a result and precomputed flags byte.
+pub fn Cpu.set_flags_value(mut cpu: Cpu, value: u8) {
+    cpu.write_flags(value, FLAGS_MASK)
+}
+
+/// Set all flags from an add result.
+pub fn Cpu.apply_add_flags(mut cpu: Cpu, a: u32, b: u32, result: u32) {
+    cpu.write_flags(flags_add(a, b, result), FLAGS_MASK)
+}
+
+/// Set all flags from a subtract result (C = no borrow).
+pub fn Cpu.apply_sub_flags(mut cpu: Cpu, a: u32, b: u32, result: u32) {
+    cpu.write_flags(flags_sub(a, b, result), FLAGS_MASK)
+}
+
+/// Clear the transient write masks before executing a unit.
+pub fn Cpu.clear_write_log(mut cpu: Cpu) {
+    cpu.reg_wmask = [0u32; 16]
+    cpu.flag_wmask = 0u8
+}
+
+// ---------------------------------------------------------------------------
+// Special registers and icfg.
+
+/// Effective icfg read value: stored bits except low byte/bit9, active ISR
+/// priority bits, and bit 9 from global `ie`.
+@overflow(wrap)
+pub fn Cpu.icfg_read(cpu: Cpu) -> u32 {
+    let active: u32 = 0u32
+    for i in 0..cpu.irq_levels.len() {
+        let p: u8 = cpu.irq_levels[i]
+        if p < 32u8 {
+            active = active | (1u32 << p.to_u32())
+        }
+    }
+    let base: u32 = cpu.sreg_store[SREG_ICFG] & 0xFFFFFD00u32
+    let gate: u32 = if cpu.ie { 0x200u32 } else { 0u32 }
+    base | active | gate
+}
+
+/// `icfg = R`: store and set `ie` from bit 9.
+pub fn Cpu.set_icfg(mut cpu: Cpu, value: u32) {
+    cpu.sreg_store[SREG_ICFG] = value
+    cpu.ie = (value & 0x200u32) != 0u32
+}
+
+/// Read a special register by SR number (0..15, same order as isa SR_NAMES).
+pub fn Cpu.get_sr(cpu: Cpu, n: u64) -> u32 {
+    let sr: u64 = n & 15u64
+    if sr == SR_RETI {
+        cpu.sreg_store[SREG_RETI]
+    } else if sr == SR_RETE {
+        cpu.sreg_store[SREG_RETE]
+    } else if sr == SR_RETX {
+        cpu.sreg_store[SREG_RETX]
+    } else if sr == SR_RETS {
+        cpu.rets
+    } else if sr == SR_SR4 {
+        cpu.sreg_store[SREG_SR4]
+    } else if sr == SR_PSR {
+        (cpu.sreg_store[SREG_PSR] & 0xFFFFFFF0u32) | cpu.flags.to_u32()
+    } else if sr == SR_CNUM {
+        cpu.core_id.to_u32()
+    } else if sr == SR_USPN || sr == SR_SSPN || sr == SR_ICFGN || sr == SR_ICFGS {
+        // Observed zero in every tested context; dedicated sp=uspn/sspn
+        // accesses use the usp/ssp banks instead.
+        0u32
+    } else if sr == SR_ICFG {
+        cpu.icfg_read()
+    } else if sr == SR_USP {
+        cpu.usp
+    } else if sr == SR_SSP {
+        cpu.ssp
+    } else if sr == SR_SP {
+        cpu.sp
+    } else {
+        cpu.pc
+    }
+}
+
+/// Write a special register by SR number. Writes to pc fall through (no jump);
+/// sspn/uspn/icfgn/icfgs are zero-reading storage (sspn stores in sreg_store[4]).
+pub fn Cpu.set_sr(mut cpu: Cpu, n: u64, value: u32) {
+    let sr: u64 = n & 15u64
+    if sr == SR_RETI {
+        cpu.sreg_store[SREG_RETI] = value & RETS_MASK
+    } else if sr == SR_RETE {
+        cpu.sreg_store[SREG_RETE] = value & RETS_MASK
+    } else if sr == SR_RETX {
+        cpu.sreg_store[SREG_RETX] = value & RETS_MASK
+    } else if sr == SR_RETS {
+        cpu.rets = value & RETS_MASK
+    } else if sr == SR_SR4 {
+        cpu.sreg_store[SREG_SR4] = value
+    } else if sr == SR_PSR {
+        cpu.write_flags((value & 0x0Fu32).to_u8(), FLAGS_MASK)
+    } else if sr == SR_CNUM {
+        // read-only
+    } else if sr == SR_USPN || sr == SR_ICFGN || sr == SR_ICFGS {
+        // ignored (zero-reading)
+    } else if sr == SR_SSPN {
+        cpu.sreg_store[SREG_SSPN] = value
+    } else if sr == SR_ICFG {
+        cpu.set_icfg(value)
+    } else if sr == SR_USP {
+        cpu.usp = value
+    } else if sr == SR_SSP {
+        cpu.ssp = value
+    } else if sr == SR_SP {
+        cpu.sp = value
+    } else {
+        // SR_PC: special-register write falls through (hardware observation).
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exceptions, interrupts and stack/mode switching.
+
+/// Queue a delayed exception and set its EMU_MSG cause immediately. `delay` is
+/// in instructions; 0 fires at the end of the culprit step.
+@overflow(wrap)
+pub fn Cpu.schedule_exception(
+    mut cpu: Cpu,
+    kind: u8,
+    addr: u32,
+    value: u32,
+    pc: u32,
+    delay: u32,
+) {
+    cpu.emu_msg = cpu.emu_msg | exception_emu_mask(kind)
+    let due64: u64 = cpu.insn_count + 1u64 + delay.to_u64()
+    cpu.exceptions.push(PendingException {
+        due_insn: due64.to_u32(),
+        kind: kind,
+        addr: addr,
+        value: value,
+        pc: pc,
+    })
+}
+
+pub fn Cpu.pending_exceptions(cpu: Cpu) -> u64 {
+    cpu.exceptions.len()
+}
+
+pub fn Cpu.has_due_exception(cpu: Cpu) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = cpu.exceptions.len()
+    while i < n {
+        if cpu.exceptions[i].due_insn <= cpu.insn_count.to_u32() {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+/// Remove and return the earliest due exception (smallest due_insn, then
+/// insertion order), setting its EMU_MSG cause. Returns .None if none is due.
+@overflow(wrap)
+pub fn Cpu.take_exception(mut cpu: Cpu, _reported_pc: u32) -> Option<PendingException> {
+    let n: u64 = cpu.exceptions.len()
+    let best: i64 = -1i64
+    let best_due: u32 = 0xFFFFFFFFu32
+    let i: u64 = 0u64
+    while i < n {
+        let e: PendingException = cpu.exceptions[i]
+        if e.due_insn <= cpu.insn_count.to_u32() {
+            if best < 0i64 || e.due_insn < best_due {
+                best = i.to_i64()
+                best_due = e.due_insn
+            }
+        }
+        i = i + 1u64
+    }
+    if best < 0i64 {
+        return .None
+    }
+    let idx: u64 = best.to_u64()
+    let exc: PendingException = cpu.exceptions[idx]
+    let last: u64 = n - 1u64
+    let j: u64 = idx
+    while j < last {
+        cpu.exceptions[j] = cpu.exceptions[j + 1u64]
+        j = j + 1u64
+    }
+    let _removed: Option<PendingException> = cpu.exceptions.try_pop()
+    cpu.emu_msg = cpu.emu_msg | exception_emu_mask(exc.kind)
+    .Some(exc)
+}
+
+/// Interrupt acceptance test: global enable, icfg bit 8 master gate, not
+/// inside a pair/if/rep, and priority higher than the current ISR (with
+/// nesting open) if nested.
+pub fn Cpu.irq_ready(cpu: Cpu, prio: u8) -> bool {
+    if !cpu.ie {
+        return false
+    }
+    if (cpu.sreg_store[SREG_ICFG] & 0x100u32) == 0u32 {
+        return false
+    }
+    if cpu.rep_end != 0u32 || !cpu.pred_skips.is_empty() || cpu.pair_pending || cpu.hold_irq != 0u32 {
+        return false
+    }
+    let n: u64 = cpu.irq_levels.len()
+    if n == 0u64 {
+        return true
+    }
+    let cur: u8 = cpu.irq_levels[n - 1u64]
+    prio > cur && cpu.nest_ok
+}
+
+/// Enter an interrupt handler: save reti, switch to ssp from user mode
+/// (recording user_irq at this depth), push priority, clear nest_ok, jump.
+@overflow(wrap)
+pub fn Cpu.enter_irq(mut cpu: Cpu, handler: u32, prio: u8) {
+    cpu.sreg_store[SREG_RETI] = cpu.pc & RETS_MASK
+    let depth: u64 = cpu.irq_levels.len()
+    let d: u32 = if depth > 31u64 { 31u32 } else { depth.to_u32() }
+    if cpu.user {
+        cpu.user_irq = cpu.user_irq | (1u32 << d)
+        cpu.usp = cpu.sp
+        cpu.sp = cpu.ssp
+        cpu.user = false
+    } else {
+        cpu.user_irq = cpu.user_irq & (0xFFFFFFFFu32 ^ (1u32 << d))
+    }
+    cpu.irq_levels.push(prio)
+    cpu.nest_ok = false
+    cpu.pc = handler
+}
+
+/// Execute `rti` state effects and return the target pc. Restores the mode
+/// recorded at the popped depth (no ISR in progress -> user mode), fixes the
+/// active stack, and sets nest_ok = still inside an outer ISR.
+@overflow(wrap)
+pub fn Cpu.return_from_irq(mut cpu: Cpu) -> u32 {
+    let to_user: bool = match cpu.irq_levels.try_pop() {
+        .Some(_) => {
+            let depth: u64 = cpu.irq_levels.len()
+            let d: u32 = if depth > 31u64 { 31u32 } else { depth.to_u32() }
+            ((cpu.user_irq >> d) & 1u32) != 0u32
+        }
+        .None => true,
+    }
+    if to_user && !cpu.user {
+        cpu.ssp = cpu.sp
+        cpu.sp = cpu.usp
+        cpu.user = true
+    }
+    cpu.nest_ok = !cpu.irq_levels.is_empty()
+    cpu.sreg_store[SREG_RETI]
+}
+
+/// Set or clear the "nesting open" flag (push/pop of reti on the stack).
+pub fn Cpu.set_nest_ok(mut cpu: Cpu, open: bool) {
+    cpu.nest_ok = open
+}
+
+// ---------------------------------------------------------------------------
+// Canonical core section / state hash (snapshot format v1).
+
+/// Append the canonical core section (cpu-spec §6) for one core to `out`.
+@overflow(wrap)
+pub fn append_core(cpu: Cpu, mut out: std.bytes.Bytes) {
+    out.push_byte(cpu.core_id)
+    out.push_u32_le(cpu.pc)
+    for i in 0..16u64 {
+        out.push_u32_le(cpu.regs[i])
+    }
+    out.push_u32_le(cpu.sp)
+    out.push_u32_le(cpu.ssp)
+    out.push_u32_le(cpu.usp)
+    out.push_u32_le(cpu.rets)
+    out.push_byte(cpu.flags & FLAGS_MASK)
+    for i in 0..7u64 {
+        out.push_u32_le(cpu.sreg_store[i])
+    }
+    out.push_byte(if cpu.user { 1u8 } else { 0u8 })
+    out.push_u32_le(cpu.user_irq)
+    out.push_byte(if cpu.ie { 1u8 } else { 0u8 })
+    out.push_byte(if cpu.nest_ok { 1u8 } else { 0u8 })
+    out.push_u32_le(cpu.irq_levels.len().to_u32())
+    for i in 0..cpu.irq_levels.len() {
+        out.push_byte(cpu.irq_levels[i])
+    }
+    out.push_u32_le(cpu.rep_start)
+    out.push_u32_le(cpu.rep_end)
+    out.push_u32_le(cpu.rep_count)
+    out.push_byte(cpu.rep_reg)
+    out.push_u32_le(cpu.pred_skips.len().to_u32())
+    for i in 0..cpu.pred_skips.len() {
+        let s: PredSkip = cpu.pred_skips[i]
+        out.push_u32_le(s.then_end)
+        out.push_u32_le(s.else_end)
+        out.push_u32_le(s.then_start)
+    }
+    out.push_u32_le(cpu.hold_irq)
+    out.push_u64_le(cpu.insn_count)
+    out.push_u32_le(cpu.emu_con)
+    out.push_u32_le(cpu.emu_msg)
+    out.push_byte(if cpu.pair_pending { 1u8 } else { 0u8 })
+    if cpu.pair_pending {
+        for i in 0..16u64 {
+            out.push_u32_le(cpu.pair_vals[i])
+        }
+        for i in 0..16u64 {
+            out.push_u32_le(cpu.pair_masks[i])
+        }
+    }
+    out.push_u32_le(cpu.exceptions.len().to_u32())
+    for i in 0..cpu.exceptions.len() {
+        let e: PendingException = cpu.exceptions[i]
+        out.push_u32_le(e.due_insn)
+        out.push_byte(e.kind)
+        out.push_u32_le(e.addr)
+        out.push_u32_le(e.value)
+        out.push_u32_le(e.pc)
+    }
+}
+
+/// Canonical core section bytes for snapshot v1 (no wrapper header; the
+/// Machine snapshot adds magic/version/profile/memory around this section).
+pub fn state_bytes(cpu: Cpu) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    append_core(cpu, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// SHA-256 of the canonical core section as 64 lowercase hex digits.
+pub fn state_hash(cpu: Cpu) -> str {
+    let bytes: Vec<u8> = state_bytes(cpu)
+    let digest: [u8; 32] = std.crypto.sha256(bytes)
+    std.enc.hex_32(digest)
+}

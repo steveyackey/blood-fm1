@@ -1,0 +1,377 @@
+// Memory group: bus boundary implementation, alignment helpers and the
+// foundation load/store forms. Later memory agents extend this file; the Bus
+// trait and RamBus live here so the chip can replace RamBus with its own
+// implementation without touching `exec.blood`.
+//
+// Foundation forms implemented: ld.w, st.w, ld.hu, st.h, ld.bu, st.b.
+// Everything else returns Outcome.Gap.
+
+namespace cpu
+
+/// Flat step-2 bus: 512 KiB RAM at RAM_BASE, an optional read-only XIP image,
+/// and unknown accesses recorded (never silently swallowed).
+pub struct RamBus {
+    pub ram_base: u32
+    pub ram: Vec<u8>
+    pub xip_base: u32
+    pub xip: Vec<u8>
+    pub last_pc: u32
+    pub unknown: Vec<UnknownAccess>
+    pub unknown_count: u64
+    pub raised: Vec<RaisedException>
+    pub idle_count: u64
+    pub code_writes: u64
+}
+
+pub const UNKNOWN_LOG_CAP: u64 = 64
+
+pub fn RamBus.new() -> RamBus {
+    RamBus.with_ram_size(DEFAULT_RAM_SIZE)
+}
+
+pub fn RamBus.with_ram_size(ram_size: u64) -> RamBus {
+    RamBus {
+        ram_base: RAM_BASE,
+        ram: Vec.filled<u8>(ram_size, 0u8),
+        xip_base: XIP_BASE,
+        xip: Vec.new<u8>(),
+        last_pc: 0u32,
+        unknown: Vec.new<UnknownAccess>(),
+        unknown_count: 0u64,
+        raised: Vec.new<RaisedException>(),
+        idle_count: 0u64,
+        code_writes: 0u64,
+    }
+}
+
+pub fn RamBus.with_xip(xip: Vec<u8>) -> RamBus {
+    let bus: RamBus = RamBus.new()
+    bus.xip = xip.clone()
+    bus
+}
+
+/// Test/setup helper: write raw bytes into RAM without going through a load
+/// (no code-write counting, no unknown log).
+pub fn RamBus.put_bytes(mut bus: RamBus, addr: u32, bytes: [u8]) {
+    let off: u64 = addr.wrapping_sub(bus.ram_base).to_u64()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if off + i < bus.ram.len() {
+            bus.ram[off + i] = bytes[i]
+        }
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn RamBus.put32(mut bus: RamBus, addr: u32, value: u32) {
+    bus.put_bytes(addr, b"\x00\x00\x00\x00")
+    let off: u64 = addr.wrapping_sub(bus.ram_base).to_u64()
+    if off + 4u64 <= bus.ram.len() {
+        bus.ram[off] = (value & 0xFFu32).to_u8()
+        bus.ram[off + 1u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+        bus.ram[off + 2u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+        bus.ram[off + 3u64] = ((value >> 24u32) & 0xFFu32).to_u8()
+    }
+}
+
+/// Guest-address RAM read used by tests/diagnostics (no bus side effects).
+@overflow(wrap)
+pub fn RamBus.peek32(bus: RamBus, addr: u32) -> u32 {
+    let off: u64 = addr.wrapping_sub(bus.ram_base).to_u64()
+    if off + 4u64 <= bus.ram.len() {
+        bus.ram[off].to_u32()
+            | (bus.ram[off + 1u64].to_u32() << 8u32)
+            | (bus.ram[off + 2u64].to_u32() << 16u32)
+            | (bus.ram[off + 3u64].to_u32() << 24u32)
+    } else {
+        0u32
+    }
+}
+
+@overflow(wrap)
+pub fn RamBus.peek8(bus: RamBus, addr: u32) -> u8 {
+    let off: u64 = addr.wrapping_sub(bus.ram_base).to_u64()
+    if off < bus.ram.len() {
+        bus.ram[off]
+    } else {
+        0u8
+    }
+}
+
+/// Read with region-edge zero padding (used by fetch and by unknown logging).
+@overflow(wrap)
+priv fn read_bytes_padded(bytes: [u8], off: u64, width: u64) -> u32 {
+    let value: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        let at: u64 = off + i
+        if at < bytes.len() {
+            value = value | (bytes[at].to_u32() << (8u64 * i).to_u32())
+        }
+        i = i + 1u64
+    }
+    value
+}
+
+@overflow(wrap)
+priv fn read_le(bytes: [u8], off: u64, width: u64) -> u32 {
+    let value: u32 = 0u32
+    let i: u64 = 0u64
+    while i < width {
+        value = value | (bytes[off + i].to_u32() << (8u64 * i).to_u32())
+        i = i + 1u64
+    }
+    value
+}
+
+@overflow(wrap)
+priv fn write_le(mut bytes: [u8], off: u64, width: u64, value: u32) {
+    let i: u64 = 0u64
+    while i < width {
+        bytes[off + i] = ((value >> (8u64 * i).to_u32()) & 0xFFu32).to_u8()
+        i = i + 1u64
+    }
+}
+
+fn record_unknown(mut bus: RamBus, write: bool, addr: u32, width: u8, value: u32) {
+    bus.unknown_count = bus.unknown_count + 1u64
+    if bus.unknown.len() < UNKNOWN_LOG_CAP {
+        bus.unknown.push(UnknownAccess {
+            write: write,
+            addr: addr,
+            width: width,
+            value: value,
+            pc: bus.last_pc,
+        })
+    }
+}
+
+impl Bus for RamBus {
+    fn set_pc(mut b: RamBus, pc: u32) {
+        b.last_pc = pc
+    }
+
+    fn read8(mut b: RamBus, addr: u32) -> u8 {
+        let ram_off: u32 = addr.wrapping_sub(b.ram_base)
+        if ram_off.to_u64() < b.ram.len() {
+            return b.ram[ram_off.to_u64()]
+        }
+        let xip_off: u32 = addr.wrapping_sub(b.xip_base)
+        if xip_off.to_u64() < b.xip.len() {
+            return b.xip[xip_off.to_u64()]
+        }
+        record_unknown(mut b, false, addr, 1u8, 0u32)
+        0u8
+    }
+
+    fn read16(mut b: RamBus, addr: u32) -> u16 {
+        // RAM is aligned-down on a misaligned access (hardware rule);
+        // XIP reads across bytes.
+        let ra: u32 = addr & 0xFFFFFFFEu32
+        let ram_off: u32 = ra.wrapping_sub(b.ram_base)
+        if ram_off.to_u64() + 2u64 <= b.ram.len() {
+            return read_le(b.ram, ram_off.to_u64(), 2u64).to_u16()
+        }
+        let xip_off: u32 = addr.wrapping_sub(b.xip_base)
+        if xip_off.to_u64() + 2u64 <= b.xip.len() {
+            return read_le(b.xip, xip_off.to_u64(), 2u64).to_u16()
+        }
+        record_unknown(mut b, false, addr, 2u8, 0u32)
+        0u16
+    }
+
+    fn read32(mut b: RamBus, addr: u32) -> u32 {
+        let ra: u32 = addr & 0xFFFFFFFCu32
+        let ram_off: u32 = ra.wrapping_sub(b.ram_base)
+        if ram_off.to_u64() + 4u64 <= b.ram.len() {
+            return read_le(b.ram, ram_off.to_u64(), 4u64)
+        }
+        let xip_off: u32 = addr.wrapping_sub(b.xip_base)
+        if xip_off.to_u64() + 4u64 <= b.xip.len() {
+            return read_le(b.xip, xip_off.to_u64(), 4u64)
+        }
+        record_unknown(mut b, false, addr, 4u8, 0u32)
+        0u32
+    }
+
+    fn write8(mut b: RamBus, addr: u32, value: u8) {
+        let ram_off: u32 = addr.wrapping_sub(b.ram_base)
+        if ram_off.to_u64() < b.ram.len() {
+            b.ram[ram_off.to_u64()] = value
+            b.note_code_write(addr, 1u8)
+        } else {
+            record_unknown(mut b, true, addr, 1u8, value.to_u32())
+        }
+    }
+
+    fn write16(mut b: RamBus, addr: u32, value: u16) {
+        let a: u32 = addr & 0xFFFFFFFEu32
+        let ram_off: u32 = a.wrapping_sub(b.ram_base)
+        if ram_off.to_u64() + 2u64 <= b.ram.len() {
+            write_le(mut b.ram, ram_off.to_u64(), 2u64, value.to_u32())
+            b.note_code_write(a, 2u8)
+        } else {
+            record_unknown(mut b, true, addr, 2u8, value.to_u32())
+        }
+    }
+
+    fn write32(mut b: RamBus, addr: u32, value: u32) {
+        let a: u32 = addr & 0xFFFFFFFCu32
+        let ram_off: u32 = a.wrapping_sub(b.ram_base)
+        if ram_off.to_u64() + 4u64 <= b.ram.len() {
+            write_le(mut b.ram, ram_off.to_u64(), 4u64, value)
+            b.note_code_write(a, 4u8)
+        } else {
+            record_unknown(mut b, true, addr, 4u8, value)
+        }
+    }
+
+    fn fetch32(mut b: RamBus, addr: u32) -> u32 {
+        let ram_off: u32 = addr.wrapping_sub(b.ram_base)
+        if ram_off.to_u64() < b.ram.len() {
+            return read_bytes_padded(b.ram, ram_off.to_u64(), 4u64)
+        }
+        let xip_off: u32 = addr.wrapping_sub(b.xip_base)
+        if xip_off.to_u64() < b.xip.len() {
+            return read_bytes_padded(b.xip, xip_off.to_u64(), 4u64)
+        }
+        0u32
+    }
+
+    fn idle(mut b: RamBus) {
+        b.idle_count = b.idle_count + 1u64
+    }
+
+    fn raise_exception(mut b: RamBus, cause: u32, culprit_pc: u32, reported_pc: u32) {
+        b.raised.push(RaisedException {
+            cause: cause,
+            culprit_pc: culprit_pc,
+            reported_pc: reported_pc,
+        })
+    }
+
+    fn alignment_traps(b: RamBus, addr: u32, width: u8) -> bool {
+        let off: u32 = addr.wrapping_sub(b.ram_base)
+        let inside: bool = off.to_u64() < b.ram.len()
+        let mask: u32 = width.to_u32() - 1u32
+        inside && (addr & mask) != 0u32
+    }
+
+    fn note_code_write(mut b: RamBus, addr: u32, width: u8) {
+        let off: u32 = addr.wrapping_sub(b.ram_base)
+        if off.to_u64() < b.ram.len() {
+            b.code_writes = b.code_writes + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Alignment-aware data access helpers for memory forms.
+
+/// Word load with the hardware misalignment rule: aligned-down access still
+/// happens, EMU_MSG bit 0 is set and the exception is queued ~7 instructions late.
+@overflow(wrap)
+pub fn Cpu.load32<B: Bus>(mut cpu: Cpu, mut bus: B, addr: u32) -> u32 {
+    if (addr & 3u32) != 0u32 && bus.alignment_traps(addr, 4u8) {
+        cpu.schedule_exception(EXC_MISALIGNED_32, addr, 0u32, cpu.pc, EXC_DELAY_MISALIGNED)
+    }
+    bus.read32(addr)
+}
+
+@overflow(wrap)
+pub fn Cpu.store32<B: Bus>(mut cpu: Cpu, mut bus: B, addr: u32, value: u32) {
+    if (addr & 3u32) != 0u32 && bus.alignment_traps(addr, 4u8) {
+        cpu.schedule_exception(EXC_MISALIGNED_32, addr, value, cpu.pc, EXC_DELAY_MISALIGNED)
+    }
+    bus.write32(addr, value)
+    bus.note_code_write(addr, 4u8)
+}
+
+@overflow(wrap)
+pub fn Cpu.load16<B: Bus>(mut cpu: Cpu, mut bus: B, addr: u32) -> u16 {
+    if (addr & 1u32) != 0u32 && bus.alignment_traps(addr, 2u8) {
+        cpu.schedule_exception(EXC_MISALIGNED_16, addr, 0u32, cpu.pc, EXC_DELAY_MISALIGNED)
+    }
+    bus.read16(addr)
+}
+
+@overflow(wrap)
+pub fn Cpu.store16<B: Bus>(mut cpu: Cpu, mut bus: B, addr: u32, value: u16) {
+    if (addr & 1u32) != 0u32 && bus.alignment_traps(addr, 2u8) {
+        cpu.schedule_exception(EXC_MISALIGNED_16, addr, value.to_u32(), cpu.pc, EXC_DELAY_MISALIGNED)
+    }
+    bus.write16(addr, value)
+    bus.note_code_write(addr, 2u8)
+}
+
+pub fn Cpu.load8<B: Bus>(mut cpu: Cpu, mut bus: B, addr: u32) -> u8 {
+    bus.read8(addr)
+}
+
+pub fn Cpu.store8<B: Bus>(mut cpu: Cpu, mut bus: B, addr: u32, value: u8) {
+    bus.write8(addr, value)
+    bus.note_code_write(addr, 1u8)
+}
+
+// ---------------------------------------------------------------------------
+// Foundation memory forms (namespace groups.mem).
+
+namespace groups.mem
+
+priv fn reg_field(dec: isa.Decoded, name: u8) -> Option<u64> {
+    match isa.field_named(dec, name) {
+        .Some(f) => .Some(f.value.to_u64()),
+        .None => .None,
+    }
+}
+
+priv fn imm_field(dec: isa.Decoded, name: u8) -> Option<u32> {
+    match isa.field_named(dec, name) {
+        .Some(f) => .Some(f.value.to_u32()),
+        .None => .None,
+    }
+}
+
+/// Memory group entry point. Unimplemented forms return Gap before touching state.
+@overflow(wrap)
+pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
+    let id: str = isa.form_id(dec.base)
+    if id == "ld.w" || id == "ld.hu" || id == "ld.bu" || id == "st.w" || id == "st.h" || id == "st.b" {
+        let d: u64 = match reg_field(dec, 'd') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let b: u64 = match reg_field(dec, 'b') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let off: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let addr: u32 = st.get_r(b).wrapping_add(off)
+        if id == "ld.w" {
+            let value: u32 = st.load32( mut bus, addr)
+            st.write_r(d, value)
+        } else if id == "ld.hu" {
+            let value: u32 = st.load16( mut bus, addr).to_u32()
+            st.write_r(d, value)
+        } else if id == "ld.bu" {
+            let value: u32 = st.load8( mut bus, addr).to_u32()
+            st.write_r(d, value)
+        } else if id == "st.w" {
+            let value: u32 = st.get_r(d)
+            st.store32( mut bus, addr, value)
+        } else if id == "st.h" {
+            let value: u16 = (st.get_r(d) & 0xFFFFu32).to_u16()
+            st.store16( mut bus, addr, value)
+        } else {
+            let value: u8 = (st.get_r(d) & 0xFFu32).to_u8()
+            st.store8( mut bus, addr, value)
+        }
+        cpu.Outcome.Continue
+    } else {
+        cpu.Outcome.Gap { form: id }
+    }
+}

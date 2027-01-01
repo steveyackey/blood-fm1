@@ -1,1 +1,202 @@
+// pi32v2 CPU core: shared public constants, result types and bus records.
+//
+// This package is pure (`caps: []`). All state is plain data in `cpu.Cpu`;
+// execution is deterministic and goes through an explicit `cpus.Bus` value.
+// See `cpu/README.md` for the group-module contract.
+
 namespace cpu
+
+// Flag bits in psr bits 3..0. C is "carry out / no borrow".
+pub const FLAG_N: u8 = 8
+pub const FLAG_Z: u8 = 4
+pub const FLAG_C: u8 = 2
+pub const FLAG_V: u8 = 1
+pub const FLAGS_MASK: u8 = 15
+
+// rets / reti / rete / retx keep bits 26..1 only (hardware observation).
+pub const RETS_MASK: u32 = 0x07FFFFFE
+
+// Step-2 memory map constants (rest of the map is the chip's).
+pub const RAM_BASE: u32 = 0x01C00000
+pub const XIP_BASE: u32 = 0x02000000
+pub const DEFAULT_RAM_SIZE: u64 = 512u64 * 1024u64
+
+// `emu_con` reset value: bits 0 and 1 read 1 (EMU_CON as found on hardware).
+pub const EMU_CON_RESET: u32 = 3
+
+// Special-register numbers (`SR_NAMES` in isa) as u64.
+pub const SR_RETI: u64 = 0
+pub const SR_RETE: u64 = 1
+pub const SR_RETX: u64 = 2
+pub const SR_RETS: u64 = 3
+pub const SR_SR4: u64 = 4
+pub const SR_PSR: u64 = 5
+pub const SR_CNUM: u64 = 6
+pub const SR_USPN: u64 = 7
+pub const SR_SSPN: u64 = 8
+pub const SR_ICFGN: u64 = 9
+pub const SR_ICFGS: u64 = 10
+pub const SR_ICFG: u64 = 11
+pub const SR_USP: u64 = 12
+pub const SR_SSP: u64 = 13
+pub const SR_SP: u64 = 14
+pub const SR_PC: u64 = 15
+
+// `sreg_store` layout (7 u32s in canonical state).
+pub const SREG_ICFG: u64 = 0
+pub const SREG_RETI: u64 = 1
+pub const SREG_RETX: u64 = 2
+pub const SREG_RETE: u64 = 3
+pub const SREG_SSPN: u64 = 4
+pub const SREG_PSR: u64 = 5
+pub const SREG_SR4: u64 = 6
+
+// Pending-exception kinds. Misaligned width is implied by the kind, so the
+// canonical record matches cpu-spec §6 (`due_insn, kind, addr, value, pc`).
+pub const EXC_MISALIGNED_16: u8 = 1
+pub const EXC_MISALIGNED_32: u8 = 2
+pub const EXC_ILLEGAL: u8 = 3
+pub const EXC_DIV_ZERO: u8 = 4
+pub const EXC_FPU: u8 = 5
+
+// Deterministic exception latency in instructions (compat profile).
+pub const EXC_DELAY_MISALIGNED: u32 = 7
+pub const EXC_DELAY_FPU: u32 = 3
+pub const EXC_DELAY_DIV_ZERO: u32 = 7
+
+/// Table group codes in isa.generated_table (0..15).
+pub const GROUP_ARITHMETIC: u8 = 0
+pub const GROUP_BITOPS: u8 = 1
+pub const GROUP_BRANCHES: u8 = 2
+pub const GROUP_CACHE: u8 = 3
+pub const GROUP_CONSTANTS: u8 = 4
+pub const GROUP_CONTROL: u8 = 5
+pub const GROUP_DSP: u8 = 6
+pub const GROUP_FPU: u8 = 7
+pub const GROUP_JUMPS: u8 = 8
+pub const GROUP_LOGIC: u8 = 9
+pub const GROUP_MEMORY: u8 = 10
+pub const GROUP_MOVES: u8 = 11
+pub const GROUP_MULTIPLY: u8 = 12
+pub const GROUP_RETURNS: u8 = 13
+pub const GROUP_SHIFTS: u8 = 14
+pub const GROUP_STACK: u8 = 15
+
+/// A delayed exception queued by an instruction. `due_insn` is the absolute
+/// `insn_count` at which it fires (canonical state v1 record order).
+@derive(Copy, Eq)
+pub struct PendingException {
+    pub due_insn: u32
+    pub kind: u8
+    pub addr: u32
+    pub value: u32
+    pub pc: u32
+}
+
+/// One active `if` then-part skip entry: `(then_end, else_end, then_start)`.
+@derive(Copy, Eq)
+pub struct PredSkip {
+    pub then_end: u32
+    pub else_end: u32
+    pub then_start: u32
+}
+
+/// Result of executing one decoded instruction (a pair counts as one unit).
+pub enum Outcome {
+    /// Normal fall-through: framework advances pc by the consumed bytes.
+    Continue
+    /// `idle` ran: same as Continue, with StepResult.idle set.
+    Idle
+    /// Branch/call/return taken: framework sets pc to `target`.
+    Branch { target: u32 }
+    /// Known form not yet implemented by a group module.
+    Gap { form: str }
+    /// Instruction-detectable fault (e.g. illegal instruction).
+    Fault { kind: u8, addr: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum StepStatus {
+    Ok
+    Gap
+    UnknownInstruction
+    Truncated
+    Fault
+}
+
+/// Outcome of one `step`, always returned (never panics, never a silent nop).
+@derive(Copy, Eq)
+pub struct StepResult {
+    pub status: StepStatus
+    /// pc of the instruction/unit attempted.
+    pub pc: u32
+    /// Architectural pc after the step (== pc when the step did not execute).
+    pub next_pc: u32
+    /// Decoded form index (head form for a pair); 65535 when undecodable.
+    pub form: u16
+    /// Base form index (non-.p form for a pair); 65535 when undecodable.
+    pub base: u16
+    /// Bytes consumed (both halves for a pair).
+    pub length: u8
+    /// True when the instruction was a parallel-pair head.
+    pub pair: bool
+    /// Kept for the replay runner: this implementation executes pairs atomically,
+    /// so it is always false.
+    pub pair_pending: bool
+    /// True when status == Gap.
+    pub unimplemented: bool
+    /// Whether a branch/return was taken.
+    pub taken: bool
+    /// Fetch window for unknown/truncated diagnostics.
+    pub raw: u64
+    pub fault_kind: u8
+    pub fault_addr: u32
+    /// True if `idle` ran.
+    pub idle: bool
+    /// A queued exception fired during this step, if any.
+    pub exception: Option<PendingException>
+}
+
+/// Recorded unknown memory access (kept by the bus, excluded from state hash).
+@derive(Copy, Eq)
+pub struct UnknownAccess {
+    pub write: bool
+    pub addr: u32
+    pub width: u8
+    pub value: u32
+    pub pc: u32
+}
+
+/// Recorded exception notification delivered to the bus.
+@derive(Copy, Eq)
+pub struct RaisedException {
+    pub cause: u32
+    pub culprit_pc: u32
+    pub reported_pc: u32
+}
+
+/// Canonical CPU core section byte length is data dependent (vectors); this
+/// constant names snapshot format version 1 (header version lives in Machine).
+pub const STATE_VERSION: u8 = 1
+
+/// Map an exception kind to its EMU_MSG cause bit mask.
+pub fn exception_emu_mask(kind: u8) -> u32 {
+    if kind == EXC_MISALIGNED_16 || kind == EXC_MISALIGNED_32 {
+        1u32
+    } else if kind == EXC_ILLEGAL {
+        2u32
+    } else if kind == EXC_DIV_ZERO {
+        4u32
+    } else {
+        0u32
+    }
+}
+
+/// Width in bytes of the access that raised a pending exception.
+pub fn exception_width(kind: u8) -> u8 {
+    if kind == EXC_MISALIGNED_16 {
+        2u8
+    } else {
+        4u8
+    }
+}

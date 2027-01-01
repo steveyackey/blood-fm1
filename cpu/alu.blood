@@ -1,0 +1,96 @@
+// ALU/constants/moves/logic/shifts/bitops group.
+// Foundation forms implemented: li.u8, li.s16, add.rrr, sub.rrr, mov.rr.
+// Everything else returns Outcome.Gap before touching state.
+
+namespace groups.alu
+
+priv fn reg_field(dec: isa.Decoded, name: u8) -> Option<u64> {
+    match isa.field_named(dec, name) {
+        .Some(f) => .Some(f.value.to_u64()),
+        .None => .None,
+    }
+}
+
+priv fn imm_field(dec: isa.Decoded, name: u8) -> Option<u32> {
+    match isa.field_named(dec, name) {
+        .Some(f) => .Some(f.value.to_u32()),
+        .None => .None,
+    }
+}
+
+@overflow(wrap)
+pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Outcome {
+    let id: str = isa.form_id(dec.base)
+    if id == "li.u8" || id == "li.s16" {
+        let r: u64 = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let n: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        st.write_r(r, n)
+        return cpu.Outcome.Continue
+    }
+    if id == "li.half" {
+        let r: u64 = match reg_field(dec, 'r') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let n: u32 = match imm_field(dec, 'n') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let m: u32 = match imm_field(dec, 'm') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        if (n & 1u32) == 0u32 {
+            st.write_r_low_half(r, m & 0xFFFFu32)
+        } else {
+            st.write_r_high_half(r, m & 0xFFFFu32)
+        }
+        return cpu.Outcome.Continue
+    }
+    if id == "mov.rr" {
+        let x: u64 = match reg_field(dec, 'x') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let y: u64 = match reg_field(dec, 'y') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let value: u32 = st.get_r(y)
+        st.write_r(x, value)
+        return cpu.Outcome.Continue
+    }
+    if id == "add.rrr" || id == "sub.rrr" {
+        let d: u64 = match reg_field(dec, 'd') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let a_idx: u64 = match reg_field(dec, 'a') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let b_idx: u64 = match reg_field(dec, 'b') {
+            .Some(v) => v,
+            .None => { return cpu.Outcome.Gap { form: id } }
+        }
+        let a: u32 = st.get_r(a_idx)
+        let b: u32 = st.get_r(b_idx)
+        if id == "add.rrr" {
+            let result: u32 = a.wrapping_add(b)
+            st.write_r(d, result)
+            st.apply_add_flags(a, b, result)
+        } else {
+            let result: u32 = a.wrapping_sub(b)
+            st.write_r(d, result)
+            st.apply_sub_flags(a, b, result)
+        }
+        return cpu.Outcome.Continue
+    }
+    cpu.Outcome.Gap { form: id }
+}
