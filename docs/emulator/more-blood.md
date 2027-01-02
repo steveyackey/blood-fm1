@@ -142,9 +142,9 @@ immediately with `stopped: "fault"` (exit 1) instead of continuing to the step l
 `run`/`step` add optional `trap_kind`, `trap_name`, `trap_expr_id` and `trap_fn_id` fields using rt.ll's 21 kind names:
 overflow reports `integer_overflow`, bounds reports `bounds_check`, and heap exhaustion reports
 `arena_out_of_memory`. A zero or invalid mailbox is ignored, so ordinary illegal instructions keep the old behavior.
-`fm1 explain` reports `cause: "blood_trap"` with the mailbox evidence. Remaining limits: `trap_expr_id`/`trap_fn_id`
-are raw Blood ids/pointers (no source file/line or function-name mapping yet), and `fm1 check` has no special trap
-handling (a trap package fails its normal exception/fault gate).
+`fm1 explain` reports `cause: "blood_trap"` with the mailbox evidence. `fm1 check` also stops early on a valid trap
+mailbox and reports `stopped: "fault"` with the trap name/expr/fn fields in the package reason. Remaining limits:
+`trap_expr_id`/`trap_fn_id` are raw Blood ids/pointers (no source file/line or function-name mapping yet).
 
 ## Step 3: remove the C file
 
