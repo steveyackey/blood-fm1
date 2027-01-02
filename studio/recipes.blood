@@ -1,0 +1,300 @@
+// Curated lofi_pack recipes. Every sound is synthesized by blood-sound from
+// original note/drum/SFX/FX recipes in studio/schedules.blood; no audio files
+// are sampled or copied. Pad order is stable and numbered for MPC banks.
+
+namespace studio
+
+pub fn recipes() -> Vec<Recipe> {
+    let v: Vec<Recipe> = []
+    v.push(Recipe {
+        number: 1u32, file: "01_felt_grand_velvet_chord", title: "Felt Grand Velvet Chord",
+        kind: KIND_ONESHOT, category: "keys", renderer: RENDER_CUE, cue_key: "felt_chord",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "C3",
+        duration_s: 4.5f32, seed_offset: 1u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Soft Cmaj9 felt piano chord, round and close",
+        recipe: "render-cues: felt_grand C-E-G-B-D (Cmaj9), vel 0.58-0.74, bright 0.42, 3.2s sustain + 1.4s fade",
+    })
+    v.push(Recipe {
+        number: 2u32, file: "02_rhodes_night_chord", title: "Rhodes Night Chord",
+        kind: KIND_ONESHOT, category: "keys", renderer: RENDER_CUE, cue_key: "rhodes_chord",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "D3",
+        duration_s: 4.0f32, seed_offset: 2u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "cassette_nostalgia", master_mix: 0.55f32, trim: true,
+        description: "Dm9 Rhodes chord through cassette warmth and wow",
+        recipe: "render-cues: rhodes_mk1 D-A-C-E-F (Dm9), bright 0.5, master_fx cassette_nostalgia mix 0.55",
+    })
+    v.push(Recipe {
+        number: 3u32, file: "03_wurli_funk_stab", title: "Wurli Funk Stab",
+        kind: KIND_ONESHOT, category: "keys", renderer: RENDER_CUE, cue_key: "wurli_stab",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 90.0f32, bars: 0u32, root_note: "G2",
+        duration_s: 1.8f32, seed_offset: 3u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Short G7#9 Wurlitzer bark for chopped hooks",
+        recipe: "render-cues: wurlitzer_200 G-D-B-E, vel 0.9->0.8, bright 0.68, 0.55s",
+    })
+    v.push(Recipe {
+        number: 4u32, file: "04_celesta_glass_bells", title: "Celesta Glass Bells",
+        kind: KIND_ONESHOT, category: "bells", renderer: RENDER_CUE, cue_key: "celesta_bells",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "C5",
+        duration_s: 4.0f32, seed_offset: 4u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Celesta C6-E6-G6-C7 shimmer arpeggio hit",
+        recipe: "render-cues: celesta C6 E6 G6 C7 rolled 0/0.14/0.28/0.42s, bright 0.5, 2.8s ring",
+    })
+    v.push(Recipe {
+        number: 5u32, file: "05_music_box_lullaby", title: "Music Box Lullaby",
+        kind: KIND_ONESHOT, category: "bells", renderer: RENDER_CUE, cue_key: "music_box_lullaby",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "C5",
+        duration_s: 4.5f32, seed_offset: 5u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Tiny music box lullaby fragment, C-G-E lilt",
+        recipe: "render-cues: music_box C6 E6 G6 C7 G6, 0.18s spacing, bright 0.5, 2.6s ring",
+    })
+    v.push(Recipe {
+        number: 6u32, file: "06_kalimba_pluck", title: "Kalimba Pluck",
+        kind: KIND_ONESHOT, category: "mallets", renderer: RENDER_CUE, cue_key: "kalimba_pluck",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "G4",
+        duration_s: 2.4f32, seed_offset: 6u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Two-note thumb kalimba G4-D5 pluck with box rattle",
+        recipe: "render-cues: kalimba G4 D5, 0.16s apart, bright 0.55, 1.8s",
+    })
+    v.push(Recipe {
+        number: 7u32, file: "07_folk_harp_arp", title: "Folk Harp Arpeggio",
+        kind: KIND_ONESHOT, category: "plucks", renderer: RENDER_CUE, cue_key: "harp_arp",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "A3",
+        duration_s: 4.0f32, seed_offset: 7u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Warm folk harp A-add9 arpeggio",
+        recipe: "render-cues: folk_harp A3 C4 E4 A4 B4 E5 rolled 0-0.55s, bright 0.5, 3.2s ring",
+    })
+    v.push(Recipe {
+        number: 8u32, file: "08_cello_swell", title: "Cello Swell",
+        kind: KIND_ONESHOT, category: "strings", renderer: RENDER_CUE, cue_key: "cello_swell",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "D3",
+        duration_s: 4.5f32, seed_offset: 8u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Bowed cello D3/A3 swell with rosin and vibrato",
+        recipe: "render-cues: bowed_cello D3+A3, pressure 0.78/0.62, place 0.32, bright 0.4, 3.4s",
+    })
+    v.push(Recipe {
+        number: 9u32, file: "09_choir_velvet_ah", title: "Velvet Choir Hit",
+        kind: KIND_ONESHOT, category: "choir", renderer: RENDER_CUE, cue_key: "choir_hit",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "C3",
+        duration_s: 5.0f32, seed_offset: 9u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Close velvet choir Cm chord with vowel bloom",
+        recipe: "render-cues: choir_velvet_ooh C3 G3 C4 E4, place 0.35, pressure 0.68, 3.8s",
+    })
+    v.push(Recipe {
+        number: 10u32, file: "10_muted_trumpet_phrase", title: "Muted Trumpet Phrase",
+        kind: KIND_ONESHOT, category: "horns", renderer: RENDER_CUE, cue_key: "trumpet_phrase",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "D4",
+        duration_s: 4.0f32, seed_offset: 10u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Smoky Harmon-muted trumpet D4-F4-A4 three-note call",
+        recipe: "render-cues: muted_trumpet D4 F4 A4, pressure 0.78, place 0.25, bright 0.48",
+    })
+    v.push(Recipe {
+        number: 11u32, file: "11_brass_section_swell", title: "Brass Section Swell",
+        kind: KIND_ONESHOT, category: "horns", renderer: RENDER_CUE, cue_key: "brass_swell",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "C3",
+        duration_s: 4.0f32, seed_offset: 11u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Four-horn C major swell with slow bloom",
+        recipe: "render-cues: brass_section C3 G3 C4 E4, pressure 0.65, bright 0.45, 2.8s",
+    })
+    v.push(Recipe {
+        number: 12u32, file: "12_drum_lofi_kick", title: "Lofi Dusty Kick",
+        kind: KIND_ONESHOT, category: "drums", renderer: RENDER_CUE, cue_key: "drum_kick",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "-",
+        duration_s: 1.0f32, seed_offset: 12u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Round pillowy lofi_dusty kick, peak-normalized MPC pad",
+        recipe: "render-cues: drum lofi_dusty kick vel 0.95, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 13u32, file: "13_drum_lofi_snare", title: "Lofi Dusty Snare",
+        kind: KIND_ONESHOT, category: "drums", renderer: RENDER_CUE, cue_key: "drum_snare",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "-",
+        duration_s: 1.2f32, seed_offset: 13u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Deadened thick snare from the lofi_dusty kit",
+        recipe: "render-cues: drum lofi_dusty snare vel 0.92, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 14u32, file: "14_drum_lofi_hat", title: "Lofi Dusty Closed Hat",
+        kind: KIND_ONESHOT, category: "drums", renderer: RENDER_CUE, cue_key: "drum_hat",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "-",
+        duration_s: 0.5f32, seed_offset: 14u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Soft rolled-off closed hat for dusty patterns",
+        recipe: "render-cues: drum lofi_dusty hat_closed vel 0.8, pan -0.15, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 15u32, file: "15_drum_boom_clap", title: "Boom Bap Clap",
+        kind: KIND_ONESHOT, category: "drums", renderer: RENDER_CUE, cue_key: "drum_clap",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "-",
+        duration_s: 1.0f32, seed_offset: 15u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Thick boom_bap clap layer for snare stacks",
+        recipe: "render-cues: drum boom_bap clap vel 0.9, pan 0.06, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 16u32, file: "16_drum_trip_rim", title: "Trip Hop Rimshot",
+        kind: KIND_ONESHOT, category: "drums", renderer: RENDER_CUE, cue_key: "drum_rim",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 0u32, root_note: "-",
+        duration_s: 0.8f32, seed_offset: 16u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Snappy trip_hop rimshot ghost-note pad",
+        recipe: "render-cues: drum trip_hop rimshot vel 0.82, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 17u32, file: "17_foley_cassette_clunk", title: "Cassette Clunk",
+        kind: KIND_ONESHOT, category: "foley", renderer: RENDER_SFX, cue_key: "",
+        sfx_id: "cassette_clunk", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 0.0f32, bars: 0u32, root_note: "-",
+        duration_s: 0.0f32, seed_offset: 17u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Tape-deck mechanism clunk, button and shell rattle",
+        recipe: "sfx cassette_clunk, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 18u32, file: "18_impact_heavy_thud", title: "Heavy Thud Impact",
+        kind: KIND_ONESHOT, category: "impact", renderer: RENDER_SFX, cue_key: "",
+        sfx_id: "heavy_thud", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 0.0f32, bars: 0u32, root_note: "-",
+        duration_s: 0.0f32, seed_offset: 18u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Low body thud for kick layering and transitions",
+        recipe: "sfx heavy_thud, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 19u32, file: "19_whoosh_tape_hit", title: "Tape Whoosh Hit",
+        kind: KIND_ONESHOT, category: "transition", renderer: RENDER_SFX, cue_key: "",
+        sfx_id: "tape_whoosh_hit", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 0.0f32, bars: 0u32, root_note: "-",
+        duration_s: 0.0f32, seed_offset: 19u64, peak_db: -1.0f32, xfade_s: 0.0f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: true,
+        description: "Tape-flavoured whoosh into a soft hit",
+        recipe: "sfx tape_whoosh_hit, peak -1 dBFS",
+    })
+    v.push(Recipe {
+        number: 20u32, file: "20_bed_rain_window", title: "Rain On Window",
+        kind: KIND_LOOP, category: "bed", renderer: RENDER_SFX, cue_key: "",
+        sfx_id: "rain_window", sfx_dur_s: 12.0f32, sfx_loop: true, bpm: 80.0f32, bars: 4u32, root_note: "-",
+        duration_s: 0.0f32, seed_offset: 20u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -18.0f32, master_fx: "", master_mix: 1.0f32, trim: false,
+        description: "Seamless 4-bar rain-on-window ambience at 80 BPM (12.0s)",
+        recipe: "sfx rain_window --dur 12 --loop --seed, blood-sound -18 LUFS loop master",
+    })
+    v.push(Recipe {
+        number: 21u32, file: "21_bed_room_tone", title: "Warm Room Tone",
+        kind: KIND_LOOP, category: "bed", renderer: RENDER_SFX, cue_key: "",
+        sfx_id: "room_tone", sfx_dur_s: 12.0f32, sfx_loop: true, bpm: 80.0f32, bars: 4u32, root_note: "-",
+        duration_s: 0.0f32, seed_offset: 21u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -18.0f32, master_fx: "", master_mix: 1.0f32, trim: false,
+        description: "Seamless 4-bar intimate room tone at 80 BPM (12.0s)",
+        recipe: "sfx room_tone --dur 12 --loop --seed, blood-sound -18 LUFS loop master",
+    })
+    v.push(Recipe {
+        number: 22u32, file: "22_bed_wind_breeze", title: "Window Wind Breeze",
+        kind: KIND_LOOP, category: "bed", renderer: RENDER_SFX, cue_key: "",
+        sfx_id: "wind_breeze", sfx_dur_s: 12.0f32, sfx_loop: true, bpm: 80.0f32, bars: 4u32, root_note: "-",
+        duration_s: 0.0f32, seed_offset: 22u64, peak_db: -99.0f32, xfade_s: 0.0f32,
+        target_lufs: -18.0f32, master_fx: "", master_mix: 1.0f32, trim: false,
+        description: "Seamless 4-bar soft wind breeze at 80 BPM (12.0s)",
+        recipe: "sfx wind_breeze --dur 12 --loop --seed, blood-sound -18 LUFS loop master",
+    })
+    v.push(Recipe {
+        number: 23u32, file: "23_loop_tape_strings_4bar_75bpm", title: "Tape Strings Dream",
+        kind: KIND_LOOP, category: "strings", renderer: RENDER_CUE, cue_key: "loop_strings",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 75.0f32, bars: 4u32, root_note: "A2",
+        duration_s: 0.0f32, seed_offset: 23u64, peak_db: -99.0f32, xfade_s: 0.4f32,
+        target_lufs: -16.0f32, master_fx: "cassette_nostalgia", master_mix: 0.35f32, trim: false,
+        description: "4-bar 75 BPM (12.8s) Am9-Fmaj7-Cmaj7-Em7 strings, pad and shimmer",
+        recipe: "render-cues: vintage_string_ensemble + warm_poly_pad + tape_strings, 4 chords, cassette_nostalgia 0.35, seamless crossfade",
+    })
+    v.push(Recipe {
+        number: 24u32, file: "24_loop_rhodes_boom_bap_4bar_90bpm", title: "Rhodes Boom Bap",
+        kind: KIND_LOOP, category: "beat", renderer: RENDER_CUE, cue_key: "loop_rhodes_boombap",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 90.0f32, bars: 4u32, root_note: "D2",
+        duration_s: 0.0f32, seed_offset: 24u64, peak_db: -99.0f32, xfade_s: 0.4f32,
+        target_lufs: -16.0f32, master_fx: "warm_tape_master", master_mix: 0.7f32, trim: false,
+        description: "4-bar 90 BPM (10.667s) Rhodes stabs, upright bass and lofi_dusty drums",
+        recipe: "render-cues: rhodes_mk1 + smoky_keys_bus + upright_bass + lofi_dusty groove, warm_tape_master 0.7, seamless crossfade",
+    })
+    v.push(Recipe {
+        number: 25u32, file: "25_loop_cathedral_choir_4bar_80bpm", title: "Cathedral Choir",
+        kind: KIND_LOOP, category: "choir", renderer: RENDER_CUE, cue_key: "loop_choir",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 4u32, root_note: "A2",
+        duration_s: 0.0f32, seed_offset: 25u64, peak_db: -99.0f32, xfade_s: 0.5f32,
+        target_lufs: -16.0f32, master_fx: "cassette_nostalgia", master_mix: 0.25f32, trim: false,
+        description: "4-bar 80 BPM (12.0s) choir_cathedral Am9-Fmaj7-Cmaj7-Gsus4 with frozen choir halo",
+        recipe: "render-cues: choir_cathedral + gran_frozen_choir, cassette_nostalgia 0.25, seamless crossfade",
+    })
+    v.push(Recipe {
+        number: 26u32, file: "26_loop_glass_bells_4bar_80bpm", title: "Glass Bell Constellation",
+        kind: KIND_LOOP, category: "bells", renderer: RENDER_CUE, cue_key: "loop_glass_bells",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 80.0f32, bars: 4u32, root_note: "C3",
+        duration_s: 0.0f32, seed_offset: 26u64, peak_db: -99.0f32, xfade_s: 0.4f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: false,
+        description: "4-bar 80 BPM (12.0s) celesta eighth-note constellation over evolving pad",
+        recipe: "render-cues: wt_evolving_pad + celesta with cathedral_shimmer 0.25, C-Am-F-G, seamless crossfade",
+    })
+    v.push(Recipe {
+        number: 27u32, file: "27_loop_horns_night_4bar_100bpm", title: "Horns After Midnight",
+        kind: KIND_LOOP, category: "horns", renderer: RENDER_CUE, cue_key: "loop_horns",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 100.0f32, bars: 4u32, root_note: "D3",
+        duration_s: 0.0f32, seed_offset: 27u64, peak_db: -99.0f32, xfade_s: 0.4f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: false,
+        description: "4-bar 100 BPM (9.6s) muted trumpet, jazz guitar, upright bass and brush kit",
+        recipe: "render-cues: muted_trumpet + jazz_guitar + upright_bass + jazz_brush, D minor nocturne, seamless crossfade",
+    })
+    v.push(Recipe {
+        number: 28u32, file: "28_loop_dusty_drums_4bar_90bpm", title: "Dusty Boom Bap Drums",
+        kind: KIND_LOOP, category: "drums", renderer: RENDER_CUE, cue_key: "loop_dusty_drums",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 90.0f32, bars: 4u32, root_note: "-",
+        duration_s: 0.0f32, seed_offset: 28u64, peak_db: -99.0f32, xfade_s: 0.35f32,
+        target_lufs: -15.0f32, master_fx: "warm_tape_master", master_mix: 0.7f32, trim: false,
+        description: "4-bar 90 BPM (10.667s) swung lofi_dusty drum loop with open hat and rim",
+        recipe: "render-cues: lofi_dusty kick/snare/hat/rim, warm_tape_master 0.7, seamless crossfade",
+    })
+    v.push(Recipe {
+        number: 29u32, file: "29_loop_granular_cloud_4bar_75bpm", title: "Granular Cloud",
+        kind: KIND_LOOP, category: "ambient", renderer: RENDER_CUE, cue_key: "loop_gran",
+        sfx_id: "", sfx_dur_s: 0.0f32, sfx_loop: false, bpm: 75.0f32, bars: 4u32, root_note: "A2",
+        duration_s: 0.0f32, seed_offset: 29u64, peak_db: -99.0f32, xfade_s: 0.5f32,
+        target_lufs: -16.0f32, master_fx: "", master_mix: 1.0f32, trim: false,
+        description: "4-bar 75 BPM (12.8s) gran_cloud_pad and dark_string_machine ambient drift",
+        recipe: "render-cues: gran_cloud_pad + dark_string_machine, Am9-Fmaj7-Cmaj7-G9, seamless crossfade",
+    })
+    v
+}
+
+pub fn grain_recipes() -> Vec<GrainRecipe> {
+    let v: Vec<GrainRecipe> = []
+    v.push(GrainRecipe {
+        name: "grain_lofi_vox", title: "Tape Choir Vox", variant: 0u8, renderer: RENDER_CUE,
+        cue_key: "grain_vox", sfx_id: "", sfx_dur_s: 0.0f32, start_s: 1.6f32,
+        root_hz: GRAIN_ROOT_HZ, seed_offset: 101u64,
+        description: "Sustained choir_cathedral C3 + octaves at the 49-cycle grain root",
+    })
+    v.push(GrainRecipe {
+        name: "grain_lofi_strings", title: "Vintage String Bed", variant: 1u8, renderer: RENDER_CUE,
+        cue_key: "grain_strings", sfx_id: "", sfx_dur_s: 0.0f32, start_s: 1.6f32,
+        root_hz: GRAIN_ROOT_HZ, seed_offset: 102u64,
+        description: "Sustained vintage_string_ensemble C3 + octaves at the 49-cycle grain root",
+    })
+    v.push(GrainRecipe {
+        name: "grain_lofi_glass", title: "Bowed Glass Halo", variant: 2u8, renderer: RENDER_CUE,
+        cue_key: "grain_glass", sfx_id: "", sfx_dur_s: 0.0f32, start_s: 1.6f32,
+        root_hz: GRAIN_ROOT_HZ, seed_offset: 103u64,
+        description: "Bowed glass C3 + octaves with slow rim shimmer and beating partials",
+    })
+    v.push(GrainRecipe {
+        name: "grain_lofi_air", title: "Rain Window Air", variant: 3u8, renderer: RENDER_SFX,
+        cue_key: "", sfx_id: "rain_window", sfx_dur_s: 8.0f32, start_s: 2.0f32,
+        root_hz: 0.0f32, seed_offset: 104u64,
+        description: "Rain-on-window noise cloud (noise texture, root not applicable)",
+    })
+    v
+}

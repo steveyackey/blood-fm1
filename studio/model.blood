@@ -1,0 +1,154 @@
+// Shared data model for the studio host CLI.
+
+namespace studio
+
+pub const STUDIO_VERSION: str = "0.1.0"
+pub const PACK_ID: str = "lofi_pack"
+pub const DEFAULT_OUT_DIR: str = "build/studio/lofi_pack"
+pub const DEFAULT_GRAIN_OUT_DIR: str = "build/studio/firmware_loops"
+pub const DEFAULT_CACHE_DIR: str = "build/blood-sound"
+pub const DEFAULT_BASE_SEED: u64 = 20270102u64
+pub const DEFAULT_BITS: u32 = 24u32
+pub const DEFAULT_RATE: u32 = 44100u32
+pub const GRAIN_LEN: u64 = 8192u64
+pub const GRAIN_RATE: u32 = 22050u32
+pub const GRAIN_ROOT_CYCLES: u32 = 49u32
+pub const GRAIN_ROOT_HZ: f32 = 131.89087f32
+pub const GRAIN_XFADE_FRAMES: u64 = 1024u64
+
+pub const KIND_ONESHOT: u8 = 0u8
+pub const KIND_LOOP: u8 = 1u8
+
+pub const RENDER_CUE: u8 = 0u8
+pub const RENDER_SFX: u8 = 1u8
+
+pub struct Recipe {
+    pub number: u32
+    pub file: str
+    pub title: str
+    pub kind: u8
+    pub category: str
+    pub renderer: u8
+    pub cue_key: str
+    pub sfx_id: str
+    pub sfx_dur_s: f32
+    pub sfx_loop: bool
+    pub bpm: f32
+    pub bars: u32
+    pub root_note: str
+    pub duration_s: f32
+    pub seed_offset: u64
+    pub peak_db: f32
+    pub xfade_s: f32
+    pub target_lufs: f32
+    pub master_fx: str
+    pub master_mix: f32
+    pub trim: bool
+    pub description: str
+    pub recipe: str
+}
+
+pub struct GrainRecipe {
+    pub name: str
+    pub title: str
+    pub variant: u8
+    pub renderer: u8
+    pub cue_key: str
+    pub sfx_id: str
+    pub sfx_dur_s: f32
+    pub start_s: f32
+    pub root_hz: f32
+    pub seed_offset: u64
+    pub description: str
+}
+
+pub fn kind_name(k: u8) -> str {
+    if k == KIND_LOOP { "loop" } else { "one_shot" }
+}
+
+pub fn renderer_name(r: u8) -> str {
+    if r == RENDER_SFX { "sfx" } else { "cue" }
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    let v: u64 = try { std.num.parse_u64(s)? } catch {
+        std.Overflow { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(v)
+}
+
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    let v: f64 = try { std.num.parse_f64(s)? } catch {
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(v)
+}
+
+priv fn recipe_copy(r: Recipe) -> Recipe {
+    Recipe {
+        number: r.number, file: r.file.clone(), title: r.title.clone(), kind: r.kind,
+        category: r.category.clone(), renderer: r.renderer, cue_key: r.cue_key.clone(),
+        sfx_id: r.sfx_id.clone(), sfx_dur_s: r.sfx_dur_s, sfx_loop: r.sfx_loop,
+        bpm: r.bpm, bars: r.bars, root_note: r.root_note.clone(), duration_s: r.duration_s,
+        seed_offset: r.seed_offset, peak_db: r.peak_db, xfade_s: r.xfade_s,
+        target_lufs: r.target_lufs, master_fx: r.master_fx.clone(), master_mix: r.master_mix,
+        trim: r.trim, description: r.description.clone(), recipe: r.recipe.clone(),
+    }
+}
+
+priv fn recipe_by_file(name: str) -> Option<Recipe> {
+    let all = recipes()
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i].file == name {
+            return .Some(recipe_copy(all[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn recipe_by_number(n: u32) -> Option<Recipe> {
+    let all = recipes()
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i].number == n {
+            return .Some(recipe_copy(all[i]))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn recipe_matches(r: Recipe, pat: str) -> bool {
+    if pat.is_empty() { return true }
+    if r.file.contains(pat) { return true }
+    if r.title.contains(pat) { return true }
+    if r.category.contains(pat) { return true }
+    if r.description.contains(pat) { return true }
+    // Numeric pad match, e.g. --only 04 or --only 4.
+    if parse_u64_opt(pat) is .Some(n) {
+        if n == r.number.to_u64() { return true }
+    }
+    false
+}
+
+/// Loop length in frames for a bar-aligned tempo at a sample rate.
+pub fn loop_frames(rate: u32, bpm: f32, bars: u32) -> u64 {
+    let beats: f64 = bars.to_f64() * 4.0
+    let secs: f64 = beats * 60.0 / bpm.to_f64()
+    (secs * rate.to_f64() + 0.5).to_u64()
+}
+
+pub fn loop_seconds(bpm: f32, bars: u32) -> f64 {
+    bars.to_f64() * 4.0 * 60.0 / bpm.to_f64()
+}
+
+pub fn fmt_f(x: f32, decimals: u64) -> str {
+    std.text.fmt_f32_fixed(x, decimals)
+}
+
+pub fn json_str(s: str) -> str {
+    std.json.encode(s)
+}

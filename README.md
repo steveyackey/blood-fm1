@@ -23,6 +23,7 @@ Plans: [emulator](docs/emulator/README.md) and
 | `sound/` | Host/device sound engines: pad, keys, grain, bed, chorus, tape, reverb (pure `f32`) |
 | `lofi/` | Our FM-1 firmware: playable pad/keys/grain, presets, store, safe mode, MIDI/clock, chord/hold/drone, USB |
 | `sound_render/`, `lofi_render/` | Host WAV renderers using the same sound/core code as the firmware |
+| `studio/` | Host sound creation studio: blood-sound lofi pack for MPC Sample + FM-1 grain loops (`docs/studio.md`) |
 
 ```sh
 nix develop                 # Blood, Clang, pi32v2-LLVM and the agent skill
@@ -45,6 +46,11 @@ blood run lofi_render.main -- --out build/lofi/ --engine pad
 
 # Cross-emulator firmware check (our emulator + Rust fm1-live)
 nix develop -c env FM1=/tmp/fm1 FM1_REF=/path/to/fm1-live sh lofi/cross_emu_check.sh
+
+# Sound creation studio (blood-sound -> MPC WAV pack + firmware grain loops)
+nix develop -c blood build studio.main -o /tmp/fm1-studio
+/tmp/fm1-studio info && /tmp/fm1-studio render
+/tmp/fm1-studio grain && /tmp/fm1-studio grain --check
 
 nix build                   # ./result/bin/fm1
 nix build .#firmware-lofi   # lofi .fwsc/.bin (see firmware/README.md)

@@ -1,0 +1,581 @@
+// fm1 studio host CLI: curated blood-sound lofi sample/loop pack for the MPC
+// Sample plus firmware 8192-sample grain tables for the FM-1.
+
+namespace studio
+
+pub const USAGE: str = "fm1 studio - host sound creation studio (blood-sound + pure Blood DSP)\nusage: studio <command> [options]\ncommands:\n  info [--blood-sound DIR] [--json]\n      show blood-sound discovery/version, curated pack summary and output paths\n  list [--json]\n      list curated lofi_pack recipes and firmware grain recipes\n  render [lofi_pack] [--out DIR] [--blood-sound DIR] [--rate 44100|48000] [--bits 16|24]\n         [--seed N] [--only PAT] [--cache DIR] [--force] [--dry-run] [--json]\n      render raw blood-sound audio (cached under build/blood-sound/) and convert to\n      MPC-ready WAVs + manifest.json under build/studio/lofi_pack/\n  verify FILE... [--loop] [--tol 0.01] [--json]\n      measure WAV stats and optional loop seam/clicks; exits 1 on failure\n  loopcheck FILE... [--tol 0.01] [--json]\n      alias for verify --loop (loop seam and clicks must pass)\n  grain [--out DIR] [--blood-sound DIR] [--seed N] [--only NAME] [--cache DIR]\n        [--force] [--dry-run] [--check] [--json]\n      render 4 curated sources and emit 8192-sample 22,050 Hz mono f32 grain loops,\n      grain_manifest.json and candidate studio_grain_data.blood under\n      build/studio/firmware_loops/; --check verifies deterministic regeneration\n  help [command] | version\n\nenvironment: BLOOD_SOUND=<blood-sound checkout>, FM1_STUDIO_OUT=<pack out dir>,\n  FM1_STUDIO_GRAIN_OUT=<grain out dir>, FM1_STUDIO_CACHE=<raw render cache>\nexit codes: 0 ok, 1 failed/verification/render error, 2 bad usage\n"
+
+
+pub struct CliOpts {
+    pub out_dir: str
+    pub out_set: bool
+    pub cache_dir: str
+    pub cache_set: bool
+    pub blood_sound_dir: str
+    pub rate: u32
+    pub bits: u32
+    pub seed: u64
+    pub seed_set: bool
+    pub json: bool
+    pub dry_run: bool
+    pub force: bool
+    pub check: bool
+    pub loop_check: bool
+    pub tol: f32
+    pub only: str
+    pub positional: Vec<str>
+    pub help: bool
+    pub error: str
+    pub bad_usage: bool
+}
+
+fn out_text(s: str) needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("studio: stdout write failed")
+    } }
+}
+
+fn outln(s: str) needs { std.sys.Stdio } {
+    out_text("${s}\n")
+}
+
+fn emit_error(cmd: str, msg: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        outln("{\"ok\": false, \"command\": ${json_str(cmd)}, \"error\": ${json_str(msg)}}")
+    } else {
+        std.sys.Stdio.eprintln("studio ${cmd}: ${msg}")
+    }
+    1u8
+}
+
+fn usage_error(cmd: str, msg: str, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        outln("{\"ok\": false, \"command\": ${json_str(cmd)}, \"error\": ${json_str(msg)}}")
+    } else {
+        std.sys.Stdio.eprintln("studio ${cmd}: ${msg}")
+        std.sys.Stdio.eprintln("run 'studio help' for usage")
+    }
+    2u8
+}
+
+fn default_out(env_name: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(env_name) is .Some(v) {
+        if !v.trim().is_empty() { return v.trim().clone() }
+    }
+    fallback.clone()
+}
+
+fn take_value(args: [str], i: u64, a: str, name: str) -> Option<(str, u64)> {
+    let n: u64 = name.len()
+    if a == name {
+        if i + 1u64 < args.len() { return .Some((args[i + 1u64].clone(), i + 1u64)) }
+        return .None
+    }
+    if a.len() > n && a.starts_with(name) && a.byte(n) == 61u8 {
+        return .Some((a[n + 1u64..a.len()].clone(), i))
+    }
+    .None
+}
+
+fn parse_cli(cmd: str, args: [str], grain_mode: bool) -> CliOpts {
+    let o = CliOpts {
+        out_dir: ""
+        out_set: false
+        cache_dir: ""
+        cache_set: false
+        blood_sound_dir: ""
+        rate: DEFAULT_RATE
+        bits: DEFAULT_BITS
+        seed: DEFAULT_BASE_SEED
+        seed_set: false
+        json: false
+        dry_run: false
+        force: false
+        check: false
+        loop_check: cmd == "loopcheck"
+        tol: 0.01f32
+        only: ""
+        positional: Vec.new<str>()
+        help: false
+        error: ""
+        bad_usage: false
+    }
+    let i: u64 = 0u64
+    while i < args.len() && !o.bad_usage {
+        let a: str = args[i]
+        if a == "--json" {
+            o.json = true
+        } else if a == "--dry-run" {
+            o.dry_run = true
+        } else if a == "--force" {
+            o.force = true
+        } else if a == "--check" {
+            o.check = true
+        } else if a == "--loop" {
+            o.loop_check = true
+        } else if a == "--help" || a == "-h" {
+            o.help = true
+        } else if take_value(args, i, a, "--out") is .Some(kv) {
+            o.out_dir = kv.0.trim().clone()
+            o.out_set = true
+            i = kv.1
+        } else if take_value(args, i, a, "--cache") is .Some(kv) {
+            o.cache_dir = kv.0.trim().clone()
+            o.cache_set = true
+            i = kv.1
+        } else if take_value(args, i, a, "--blood-sound") is .Some(kv) {
+            o.blood_sound_dir = kv.0.trim().clone()
+            i = kv.1
+        } else if take_value(args, i, a, "--only") is .Some(kv) {
+            o.only = kv.0.trim().clone()
+            i = kv.1
+        } else if take_value(args, i, a, "--seed") is .Some(kv) {
+            match parse_u64_opt(kv.0) {
+                .Some(v) => { o.seed = v; o.seed_set = true; i = kv.1 }
+                .None => { o.error = "--seed expects a non-negative integer"; o.bad_usage = true }
+            }
+        } else if take_value(args, i, a, "--rate") is .Some(kv) {
+            match parse_u64_opt(kv.0) {
+                .Some(v) => {
+                    if v == 44100u64 || v == 48000u64 {
+                        o.rate = v.to_u32()
+                        i = kv.1
+                    } else {
+                        o.error = "--rate must be 44100 or 48000"
+                        o.bad_usage = true
+                    }
+                }
+                .None => { o.error = "--rate expects a sample rate"; o.bad_usage = true }
+            }
+        } else if take_value(args, i, a, "--bits") is .Some(kv) {
+            match parse_u64_opt(kv.0) {
+                .Some(v) => {
+                    if v == 16u64 || v == 24u64 {
+                        o.bits = v.to_u32()
+                        i = kv.1
+                    } else {
+                        o.error = "--bits must be 16 or 24"
+                        o.bad_usage = true
+                    }
+                }
+                .None => { o.error = "--bits expects 16 or 24"; o.bad_usage = true }
+            }
+        } else if take_value(args, i, a, "--tol") is .Some(kv) {
+            match parse_f64_opt(kv.0) {
+                .Some(v) => {
+                    if v >= 0.0 && v <= 1.0 {
+                        o.tol = v.to_f32()
+                        i = kv.1
+                    } else {
+                        o.error = "--tol must be in 0..1"
+                        o.bad_usage = true
+                    }
+                }
+                .None => { o.error = "--tol expects a number"; o.bad_usage = true }
+            }
+        } else if a.starts_with("--") {
+            o.error = "unknown option '${a}'"
+            o.bad_usage = true
+        } else {
+            o.positional.push(a.clone())
+        }
+        i += 1u64
+    }
+    let _ = grain_mode
+    o
+}
+
+fn resolve_paths(move o: CliOpts, grain_mode: bool) -> CliOpts needs { std.sys.Env } {
+    if !o.out_set {
+        if grain_mode {
+            o.out_dir = default_out("FM1_STUDIO_GRAIN_OUT", DEFAULT_GRAIN_OUT_DIR)
+        } else {
+            o.out_dir = default_out("FM1_STUDIO_OUT", DEFAULT_OUT_DIR)
+        }
+    }
+    if !o.cache_set {
+        o.cache_dir = default_out("FM1_STUDIO_CACHE", DEFAULT_CACHE_DIR)
+    }
+    o
+}
+
+fn json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+fn pad_num(x: u32) -> str {
+    if x < 10u32 { "0${x}" } else { "${x}" }
+}
+
+// ---- info ----
+
+fn cmd_info(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let o = parse_cli("info", args, false)
+    if o.bad_usage { return usage_error("info", o.error, o.json) }
+    if o.help { outln(USAGE); return 0u8 }
+    let bs: BloodSound = find_blood_sound(o.blood_sound_dir) ?? blood_sound_placeholder()
+    let all: Vec<Recipe> = recipes()
+    let gr: Vec<GrainRecipe> = grain_recipes()
+    let one_shots: u64 = 0u64
+    let loops: u64 = 0u64
+    let i: u64 = 0u64
+    while i < all.len() {
+        if all[i].kind == KIND_LOOP { loops += 1u64 } else { one_shots += 1u64 }
+        i += 1u64
+    }
+    if o.json {
+        let s = "{\n"
+        s.push("  \"ok\": true,\n")
+        s.push("  \"command\": \"info\",\n")
+        s.push("  \"studio_version\": ${json_str(STUDIO_VERSION)},\n")
+        s.push("  \"blood_sound\": {\n")
+        s.push("    \"found\": ${json_bool(bs.found)},\n")
+        s.push("    \"version\": ${json_str(bs.version)},\n")
+        s.push("    \"root\": ${json_str(bs.root)},\n")
+        s.push("    \"source\": ${json_str(bs.source)},\n")
+        s.push("    \"has_ctl\": ${json_bool(bs.has_ctl)},\n")
+        s.push("    \"ctl\": ${json_str(bs.ctl)},\n")
+        s.push("    \"scripts\": ${json_str(bs.scripts)}\n")
+        s.push("  },\n")
+        s.push("  \"pack\": {\"id\": ${json_str(PACK_ID)}, \"items\": ${all.len()}, \"one_shots\": ${one_shots}, \"loops\": ${loops}},\n")
+        s.push("  \"grain\": {\"items\": ${gr.len()}, \"samples\": ${GRAIN_LEN}, \"sample_rate\": ${GRAIN_RATE}, \"channels\": 1, \"encoding\": \"f32le\", \"root_cycles\": ${GRAIN_ROOT_CYCLES}, \"root_hz\": ${fmt_f(GRAIN_ROOT_HZ, 5u64)}, \"crossfade_frames\": ${GRAIN_XFADE_FRAMES}},\n")
+        s.push("  \"paths\": {\"out_dir\": ${json_str(default_out("FM1_STUDIO_OUT", DEFAULT_OUT_DIR))}, \"grain_out_dir\": ${json_str(default_out("FM1_STUDIO_GRAIN_OUT", DEFAULT_GRAIN_OUT_DIR))}, \"cache_dir\": ${json_str(default_out("FM1_STUDIO_CACHE", DEFAULT_CACHE_DIR))}, \"mpc_samples_folder\": \"MPC-Sample/Samples\"},\n")
+        s.push("  \"format\": {\"sample_rates\": [44100, 48000], \"bits\": [16, 24], \"channels\": [2], \"grain_rate\": 22050}\n")
+        s.push("}\n")
+        out_text(s)
+    } else {
+        outln("studio ${STUDIO_VERSION} - blood-sound lofi pack + FM-1 grain studio")
+        if bs.found {
+            outln("blood-sound: ${bs.root} (v${bs.version}, via ${bs.source}, ${if bs.has_ctl { "sounds-ctl" } else { "scripts/sounds" }})")
+        } else {
+            outln("blood-sound: NOT FOUND (set BLOOD_SOUND or pass --blood-sound DIR; looked in ~/.cache/blood-fm1/refs/blood-sound, build/blood-sound, ../blood-sound)")
+        }
+        outln("pack ${PACK_ID}: ${all.len()} items (${one_shots} one-shots, ${loops} loops)")
+        outln("grain pack: ${gr.len()} loops x ${GRAIN_LEN} mono f32 @ ${GRAIN_RATE} Hz (root ${GRAIN_ROOT_CYCLES} cycles = ${fmt_f(GRAIN_ROOT_HZ, 5u64)} Hz)")
+        outln("outputs: pack=${default_out("FM1_STUDIO_OUT", DEFAULT_OUT_DIR)} grain=${default_out("FM1_STUDIO_GRAIN_OUT", DEFAULT_GRAIN_OUT_DIR)} raw-cache=${default_out("FM1_STUDIO_CACHE", DEFAULT_CACHE_DIR)}")
+    }
+    0u8
+}
+
+// ---- list ----
+
+fn cmd_list(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let o = parse_cli("list", args, false)
+    if o.bad_usage { return usage_error("list", o.error, o.json) }
+    if o.help { outln(USAGE); return 0u8 }
+    let all: Vec<Recipe> = recipes()
+    let gr: Vec<GrainRecipe> = grain_recipes()
+    if o.json {
+        let s = "{\n"
+        s.push("  \"ok\": true,\n")
+        s.push("  \"command\": \"list\",\n")
+        s.push("  \"pack\": ${json_str(PACK_ID)},\n")
+        s.push("  \"items\": [\n")
+        let i: u64 = 0u64
+        while i < all.len() {
+            let r = all[i]
+            let dur: f32 = if r.kind == KIND_LOOP { loop_seconds(r.bpm, r.bars).to_f32() } else { r.duration_s }
+            let frames44: u64 = if r.kind == KIND_LOOP { loop_frames(44100u32, r.bpm, r.bars) } else { 0u64 }
+            let frames48: u64 = if r.kind == KIND_LOOP { loop_frames(48000u32, r.bpm, r.bars) } else { 0u64 }
+            s.push("    {\"number\": ${r.number}, \"name\": ${json_str(r.file)}, \"file\": ${json_str("${r.file}.wav")}, \"title\": ${json_str(r.title)}, \"kind\": ${json_str(kind_name(r.kind))}, \"category\": ${json_str(r.category)}, \"renderer\": ${json_str(renderer_name(r.renderer))}, \"seed_offset\": ${r.seed_offset}, \"bpm\": ${fmt_f(r.bpm, 2u64)}, \"bars\": ${r.bars}, \"root_note\": ${json_str(r.root_note)}, \"duration_s\": ${fmt_f(dur, 4u64)}, \"frames_44100\": ${frames44}, \"frames_48000\": ${frames48}, \"description\": ${json_str(r.description)}, \"source_recipe\": ${json_str(r.recipe)}}")
+            if i + 1u64 < all.len() { s.push(",\n") } else { s.push("\n") }
+            i += 1u64
+        }
+        s.push("  ],\n")
+        s.push("  \"grain\": [\n")
+        let g: u64 = 0u64
+        while g < gr.len() {
+            let q = gr[g]
+            s.push("    {\"name\": ${json_str(q.name)}, \"title\": ${json_str(q.title)}, \"variant\": ${q.variant}, \"renderer\": ${json_str(renderer_name(q.renderer))}, \"source_recipe\": ${json_str(if q.renderer == RENDER_SFX { "sfx:${q.sfx_id}" } else { "cue:${q.cue_key}" })}, \"seed_offset\": ${q.seed_offset}, \"start_s\": ${fmt_f(q.start_s, 2u64)}, \"root_hz\": ${fmt_f(q.root_hz, 5u64)}, \"description\": ${json_str(q.description)}}")
+            if g + 1u64 < gr.len() { s.push(",\n") } else { s.push("\n") }
+            g += 1u64
+        }
+        s.push("  ]\n}\n")
+        out_text(s)
+    } else {
+        outln("${PACK_ID}: ${all.len()} pieces (MPC pad order 1..N)")
+        let i: u64 = 0u64
+        while i < all.len() {
+            let r = all[i]
+            let dur: f32 = if r.kind == KIND_LOOP { loop_seconds(r.bpm, r.bars).to_f32() } else { r.duration_s }
+            let tag: str = if r.kind == KIND_LOOP {
+                "${r.bars}bars@${fmt_f(r.bpm, 0u64)}bpm"
+            } else {
+                "one-shot"
+            }
+            outln("${pad_num(r.number)}  ${r.file}.wav  ${tag}  ${fmt_f(dur, 3u64)}s  [${r.category}] ${r.title} - ${r.description}")
+            i += 1u64
+        }
+        outln("firmware grain recipes (${gr.len()}):")
+        let g: u64 = 0u64
+        while g < gr.len() {
+            let q = gr[g]
+            outln("  ${q.name}  variant=${q.variant}  ${q.title} - ${q.description}")
+            g += 1u64
+        }
+    }
+    0u8
+}
+
+// ---- render ----
+
+fn cmd_render(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let parsed = parse_cli("render", args, false)
+    if parsed.bad_usage { return usage_error("render", parsed.error, parsed.json) }
+    if parsed.help { outln(USAGE); return 0u8 }
+    if parsed.positional.len() > 1u64 {
+        return usage_error("render", "expected at most one pack name (lofi_pack)", parsed.json)
+    }
+    if parsed.positional.len() == 1u64 {
+        let p: str = parsed.positional[0]
+        if p != PACK_ID && p != "all" {
+            return usage_error("render", "unknown pack '${p}' (curated pack is '${PACK_ID}')", parsed.json)
+        }
+    }
+    let o: CliOpts = resolve_paths(move parsed, false)
+    let bs: BloodSound = if find_blood_sound(o.blood_sound_dir) is .Some(b) { b } else {
+        return emit_error("render", "blood-sound checkout not found; set BLOOD_SOUND or pass --blood-sound DIR (looked in ~/.cache/blood-fm1/refs/blood-sound, build/blood-sound, ../blood-sound)", o.json)
+    }
+    let ro = RenderOptions {
+        rate: o.rate
+        bits: o.bits
+        base_seed: o.seed
+        out_dir: o.out_dir.clone()
+        cache_dir: o.cache_dir.clone()
+        blood_sound_dir: o.blood_sound_dir.clone()
+        only: o.only.clone()
+        dry_run: o.dry_run
+        force: o.force
+        json: o.json
+    }
+    let outcome: RenderOutcome = render_pack(bs, ro)
+    if !outcome.ok {
+        if o.json {
+            out_text(render_outcome_json(bs, ro, outcome))
+        } else {
+            std.sys.Stdio.eprintln("studio render: ${outcome.error}")
+        }
+        return 1u8
+    }
+    if o.json {
+        out_text(render_outcome_json(bs, ro, outcome))
+    } else {
+        if o.dry_run {
+            outln("studio render plan (dry run, no files written)")
+        } else {
+            outln("studio render ${PACK_ID} -> ${o.out_dir} (${o.rate} Hz, ${o.bits}-bit, base seed ${o.seed})")
+        }
+        let i: u64 = 0u64
+        while i < outcome.items.len() {
+            let it = outcome.items[i]
+            if o.dry_run {
+                let cached_tok: str = if it.cached { "cached" } else { "render" }
+                outln("  ${pad_num(it.number)} ${it.file}  [${kind_name(it.kind)}/${it.category}] ${cached_tok}  raw=${it.raw_path}")
+            } else {
+                let seam_s: str = if it.kind == KIND_LOOP {
+                    " seam=${fmt_f(it.seam_delta, 5u64)}(${if it.seam_ok { "ok" } else { "FAIL" }})"
+                } else {
+                    ""
+                }
+                outln("  ${pad_num(it.number)} ${it.file}  ${fmt_f(it.duration_s, 3u64)}s  peak=${fmt_f(it.peak_dbfs, 2u64)}dB rms=${fmt_f(it.rms_dbfs, 2u64)}dB${seam_s}  sha256=${it.sha256[0..12u64]}")
+            }
+            i += 1u64
+        }
+        if !o.dry_run {
+            outln("manifest: ${outcome.manifest_path}")
+            outln("items=${outcome.items.len()} rendered=${outcome.rendered} cached=${outcome.cached} bytes=${outcome.total_bytes} all_loop_seams_ok=${json_bool(outcome.all_seams_ok)} elapsed_ms=${outcome.elapsed_ms}")
+        }
+    }
+    if o.dry_run { return 0u8 }
+    let all_good: bool = outcome.all_seams_ok
+    let i2: u64 = 0u64
+    while i2 < outcome.items.len() {
+        if outcome.items[i2].clipped_samples > 0u64 || outcome.items[i2].non_finite > 0u64 { all_good = false }
+        i2 += 1u64
+    }
+    if all_good { 0u8 } else { 1u8 }
+}
+
+// ---- verify / loopcheck ----
+
+fn cmd_verify(cmd: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let o = parse_cli(cmd, args, false)
+    if o.bad_usage { return usage_error(cmd, o.error, o.json) }
+    if o.help { outln(USAGE); return 0u8 }
+    if o.positional.len() == 0u64 {
+        return usage_error(cmd, "expected at least one WAV file", o.json)
+    }
+    let rows: Vec<str> = []
+    let lines: Vec<str> = []
+    let failures: u64 = 0u64
+    let i: u64 = 0u64
+    while i < o.positional.len() {
+        let path: str = o.positional[i]
+        let err = ""
+        let ok = false
+        let st: WavStats = WavStats {
+            frames: 0u64, sample_rate: 0u32, bits: 0u32, channels: 0u32, duration_s: 0.0f32,
+            peak: 0.0f32, peak_dbfs: -120.0f32, rms: 0.0f32, rms_dbfs: -120.0f32,
+            dc_offset: 0.0f32, seam_delta: 0.0f32, seam_ok: false, wrap_clicks: 0u32,
+            clipped_samples: 0u64, non_finite: 0u64, adjacent_step_max: 0.0f32,
+            seam_local_step_max: 0.0f32,
+        }
+        let sha = ""
+        if read_bytes_opt(path) is .Some(bytes) {
+            if parse_wav(bytes.view_of()) is .Some(wav) {
+                st = analyze_wav(wav, o.tol)
+                sha = sha256_hex(bytes.view_of())
+                ok = st.non_finite == 0u64 && st.clipped_samples == 0u64 && (!o.loop_check || st.seam_ok)
+            } else {
+                err = "not a supported PCM/float WAV file"
+            }
+        } else {
+            err = "cannot read file"
+        }
+        if !err.is_empty() {
+            failures += 1u64
+            rows.push("    {\"file\": ${json_str(path)}, \"ok\": false, \"error\": ${json_str(err)}}")
+            lines.push("${path}: FAIL ${err}")
+        } else {
+            if !ok { failures += 1u64 }
+            rows.push("    {\"file\": ${json_str(path)}, \"ok\": ${json_bool(ok)}, \"frames\": ${st.frames}, \"duration_s\": ${fmt_f(st.duration_s, 4u64)}, \"sample_rate\": ${st.sample_rate}, \"bits\": ${st.bits}, \"channels\": ${st.channels}, \"peak_dbfs\": ${fmt_f(st.peak_dbfs, 2u64)}, \"rms_dbfs\": ${fmt_f(st.rms_dbfs, 2u64)}, \"dc_offset\": ${fmt_f(st.dc_offset, 5u64)}, \"seam_delta\": ${fmt_f(st.seam_delta, 6u64)}, \"seam_ok\": ${json_bool(st.seam_ok)}, \"wrap_clicks\": ${st.wrap_clicks}, \"clipped_samples\": ${st.clipped_samples}, \"non_finite_samples\": ${st.non_finite}, \"adjacent_step_max\": ${fmt_f(st.adjacent_step_max, 4u64)}, \"sha256\": ${json_str(sha)}}")
+            let loop_s: str = if o.loop_check { " seam=${fmt_f(st.seam_delta, 6u64)}(${if st.seam_ok { "ok" } else { "FAIL" }})" } else { "" }
+            let status: str = if ok { "OK" } else { "FAIL" }
+            lines.push("${path}: ${status} ${st.frames} frames ${fmt_f(st.duration_s, 3u64)}s @ ${st.sample_rate}Hz ${st.bits}-bit ${st.channels}ch peak=${fmt_f(st.peak_dbfs, 2u64)}dB rms=${fmt_f(st.rms_dbfs, 2u64)}dB${loop_s} sha256=${sha[0..12u64]}")
+        }
+        i += 1u64
+    }
+    if o.json {
+        let s = "{\n"
+        s.push("  \"ok\": ${json_bool(failures == 0u64)},\n")
+        s.push("  \"command\": ${json_str(cmd)},\n")
+        s.push("  \"tol\": ${fmt_f(o.tol, 4u64)},\n")
+        s.push("  \"failed\": ${failures},\n")
+        s.push("  \"files\": [\n")
+        s.push(std.text.join(rows, ",\n"))
+        s.push("\n  ]\n}\n")
+        out_text(s)
+    } else {
+        let k: u64 = 0u64
+        while k < lines.len() {
+            outln(lines[k])
+            k += 1u64
+        }
+        outln("${cmd}: ${o.positional.len()} file(s), ${failures} failed")
+    }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}
+
+// ---- grain ----
+
+fn cmd_grain(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let parsed = parse_cli("grain", args, true)
+    if parsed.bad_usage { return usage_error("grain", parsed.error, parsed.json) }
+    if parsed.help { outln(USAGE); return 0u8 }
+    if parsed.positional.len() > 0u64 {
+        return usage_error("grain", "grain takes no positional arguments (use --only NAME to filter)", parsed.json)
+    }
+    let o: CliOpts = resolve_paths(move parsed, true)
+    let bs: BloodSound = if find_blood_sound(o.blood_sound_dir) is .Some(b) { b } else {
+        return emit_error("grain", "blood-sound checkout not found; set BLOOD_SOUND or pass --blood-sound DIR", o.json)
+    }
+    let go = GrainOptions {
+        out_dir: o.out_dir.clone()
+        cache_dir: o.cache_dir.clone()
+        blood_sound_dir: o.blood_sound_dir.clone()
+        base_seed: o.seed
+        only: o.only.clone()
+        dry_run: o.dry_run
+        force: o.force
+        check_only: o.check
+        json: o.json
+    }
+    let outcome: GrainOutcome = grain_pack(bs, go)
+    if !outcome.ok {
+        if o.json {
+            out_text(grain_outcome_json(go, outcome))
+        } else {
+            std.sys.Stdio.eprintln("studio grain: ${outcome.error}")
+            let d: u64 = 0u64
+            while d < outcome.drift.len() {
+                std.sys.Stdio.eprintln("  drift: ${outcome.drift[d]}")
+                d += 1u64
+            }
+        }
+        return 1u8
+    }
+    if o.json {
+        out_text(grain_outcome_json(go, outcome))
+    } else {
+        if o.dry_run {
+            outln("studio grain plan (dry run, no files written) -> ${o.out_dir}")
+        } else if o.check {
+            outln("studio grain --check: deterministic outputs match in ${o.out_dir}")
+        } else {
+            outln("studio grain -> ${o.out_dir} (${o.rate}Hz not used; fixed 22050Hz mono f32, 8192 samples)")
+        }
+        let i: u64 = 0u64
+        while i < outcome.items.len() {
+            let it = outcome.items[i]
+            let seam_s: str = if o.dry_run { "" } else { " seam=${fmt_f(it.seam_delta, 6u64)}(${if it.seam_ok { "ok" } else { "FAIL" }})" }
+            let h: str = if it.sha256_f32.len() >= 12u64 { it.sha256_f32[0..12u64] } else { it.sha256_f32 }
+            outln("  variant ${it.variant} ${it.name}  ${it.frames} frames @ ${it.sample_rate}Hz peak=${fmt_f(it.peak_dbfs, 2u64)}dB rms=${fmt_f(it.rms_dbfs, 2u64)}dB root=${fmt_f(it.root_hz, 2u64)}Hz${seam_s} sha256=${h}")
+            i += 1u64
+        }
+        if !o.dry_run {
+            outln("manifest: ${outcome.manifest_path}")
+            outln("candidate table: ${outcome.blood_path}")
+            outln("elapsed_ms=${outcome.elapsed_ms}")
+        }
+    }
+    if o.check && outcome.drift.len() > 0u64 { return 1u8 }
+    0u8
+}
+
+// ---- help / version / main ----
+
+fn cmd_version(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let o = parse_cli("version", args, false)
+    if o.json {
+        outln("{\"ok\": true, \"command\": \"version\", \"studio_version\": ${json_str(STUDIO_VERSION)}}")
+    } else {
+        outln("studio ${STUDIO_VERSION}")
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1u64 {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let cmd: str = args[0]
+        let rest: Vec<str> = args.slice(1u64, args.len())
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            if rest.len() > 0u64 {
+                let sub: str = rest[0]
+                if sub != "help" && sub != "version" && sub != "info" && sub != "list" && sub != "render" && sub != "verify" && sub != "loopcheck" && sub != "grain" {
+                    std.sys.Stdio.eprintln("studio: unknown command '${sub}'")
+                    return 2u8
+                }
+            }
+            outln(USAGE)
+            return 0u8
+        }
+        if cmd == "version" || cmd == "--version" || cmd == "-V" {
+            return cmd_version(rest)
+        }
+        if cmd == "info" { return cmd_info(rest) }
+        if cmd == "list" { return cmd_list(rest) }
+        if cmd == "render" { return cmd_render(rest) }
+        if cmd == "verify" { return cmd_verify("verify", rest) }
+        if cmd == "loopcheck" || cmd == "loop-check" { return cmd_verify("loopcheck", rest) }
+        if cmd == "grain" { return cmd_grain(rest) }
+        std.sys.Stdio.eprintln("studio: unknown command '${cmd}'")
+        std.sys.Stdio.eprintln(USAGE)
+        2u8
+    }
+}

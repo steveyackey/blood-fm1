@@ -168,6 +168,17 @@
             llvmPackages = pkgs.llvmPackages_22;
             pkgCacheHash = pkgCacheHash;
           } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
+          studio = blood-nix.lib.${system}.mkBloodPackage ({
+            pname = "fm1-studio";
+            version = "0.1.0";
+            src = ./.;
+            programs = [ { name = "fm1-studio"; entry = "studio.main"; } ];
+            llvmPackages = pkgs.llvmPackages_22;
+            pkgCacheHash = pkgCacheHash;
+            # studio itself lints clean (`blood lint studio`); workspace-wide
+            # lint currently has unrelated existing warnings.
+            doLint = false;
+          } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
           firmware-blink = pkgs.stdenvNoCC.mkDerivation {
             pname = "fm1-firmware-blink";
             version = "0.1.0";
@@ -263,7 +274,7 @@
         {
           default = fm1;
           inherit gen;
-          inherit window sound-render lofi-render firmware-blink firmware-fw firmware-lofi;
+          inherit window sound-render lofi-render studio firmware-blink firmware-fw firmware-lofi;
           pi32v2-llvm = pi32v2Llvm system;
         }
       );

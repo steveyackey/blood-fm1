@@ -98,3 +98,42 @@ The IR target rewrite and volatile MMIO shim are our own.
 Firmware packages and stock firmware are not part of this repository; they are
 downloaded to a cache for tests only. No code is copied from Felucca
 (GPL-3.0), felucca-bsp or fm1-base (MPL-2.0), or M-VAVE's firmware.
+
+## blood-sound (studio tool and generated audio)
+
+- Source: https://github.com/anomalyco/blood-sound (v0.5.0 at time of writing)
+- License: MIT (Copyright (c) 2026 Anomaly)
+- What was used: `studio/` invokes the external `blood-sound` CLI
+  (`sounds-ctl` / `scripts/sounds`) to synthesize original recipes and then
+  processes the generated WAVs with our own Blood code. No blood-sound source
+  code is copied or embedded in this repository. The rendered WAVs and grain
+  tables are outputs of blood-sound's synthesized instruments, drum kits,
+  procedural SFX and FX, whose fitted parametric tables derive from openly
+  licensed recordings (CC0/CC-BY/unrestricted) and measured room IRs listed in
+  blood-sound's `THIRD-PARTY-NOTICES.md`. When redistributing the generated
+  audio or derived tables, include this notice and blood-sound's
+  `LICENSE` + `THIRD-PARTY-NOTICES.md` attribution.
+
+```text
+MIT License
+
+Copyright (c) 2026 Anomaly
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

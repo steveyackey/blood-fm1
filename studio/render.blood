@@ -1,0 +1,460 @@
+// Pack rendering pipeline: raw blood-sound render (cached), host DSP and
+// conversion to final MPC WAVs, QA, SHA-256 and deterministic manifest.json.
+
+namespace studio
+
+pub struct RenderOptions {
+    pub rate: u32
+    pub bits: u32
+    pub base_seed: u64
+    pub out_dir: str
+    pub cache_dir: str
+    pub blood_sound_dir: str
+    pub only: str
+    pub dry_run: bool
+    pub force: bool
+    pub json: bool
+}
+
+pub struct ItemResult {
+    pub number: u32
+    pub file: str
+    pub name: str
+    pub title: str
+    pub kind: u8
+    pub category: str
+    pub description: str
+    pub recipe: str
+    pub renderer: u8
+    pub seed: u64
+    pub bpm: f32
+    pub bars: u32
+    pub beats_per_bar: u32
+    pub root_note: str
+    pub duration_s: f32
+    pub frames: u64
+    pub sample_rate: u32
+    pub bits: u32
+    pub channels: u32
+    pub peak_dbfs: f32
+    pub rms_dbfs: f32
+    pub sha256: str
+    pub seam_delta: f32
+    pub seam_ok: bool
+    pub wrap_clicks: u32
+    pub clipped_samples: u64
+    pub non_finite: u64
+    pub bytes: u64
+    pub render_ms: u64
+    pub cached: bool
+    pub raw_path: str
+}
+
+pub struct RenderOutcome {
+    pub ok: bool
+    pub error: str
+    pub items: Vec<ItemResult>
+    pub manifest_path: str
+    pub manifest_text: str
+    pub elapsed_ms: u64
+    pub rendered: u64
+    pub cached: u64
+    pub total_bytes: u64
+    pub all_seams_ok: bool
+}
+
+fn empty_item(r: Recipe, seed: u64, raw_path: str, cached: bool) -> ItemResult {
+    ItemResult {
+        number: r.number
+        file: "${r.file}.wav"
+        name: r.file.clone()
+        title: r.title.clone()
+        kind: r.kind
+        category: r.category.clone()
+        description: r.description.clone()
+        recipe: r.recipe.clone()
+        renderer: r.renderer
+        seed: seed
+        bpm: if r.kind == KIND_LOOP { r.bpm } else { 0.0f32 }
+        bars: if r.kind == KIND_LOOP { r.bars } else { 0u32 }
+        beats_per_bar: if r.kind == KIND_LOOP { 4u32 } else { 0u32 }
+        root_note: r.root_note.clone()
+        duration_s: 0.0f32
+        frames: 0u64
+        sample_rate: 0u32
+        bits: 0u32
+        channels: 0u32
+        peak_dbfs: -120.0f32
+        rms_dbfs: -120.0f32
+        sha256: ""
+        seam_delta: 0.0f32
+        seam_ok: true
+        wrap_clicks: 0u32
+        clipped_samples: 0u64
+        non_finite: 0u64
+        bytes: 0u64
+        render_ms: 0u64
+        cached: cached
+        raw_path: raw_path.clone()
+    }
+}
+
+fn sfx_signature(r: Recipe, rate: u32, seed: u64) -> str {
+    let loop_s: str = if r.sfx_loop { "1" } else { "0" }
+    "sfx|${r.sfx_id}|${fmt_f(r.sfx_dur_s, 3u64)}|${loop_s}|${rate}|${seed}"
+}
+
+fn hash_prefix(text: str) -> str {
+    let b: Vec<u8> = std.bytes.of_str(text)
+    let h: str = sha256_hex(b.view_of())
+    h[0..12u64].clone()
+}
+
+pub fn cache_key_for(r: Recipe, rate: u32, seed: u64) -> str {
+    if r.renderer == RENDER_CUE {
+        match build_cue_for(r, rate, seed) {
+            .Some(json) => hash_prefix(json),
+            .None => "badcue"
+        }
+    } else {
+        hash_prefix(sfx_signature(r, rate, seed))
+    }
+}
+
+pub fn raw_cache_path(cache_dir: str, r: Recipe, rate: u32, seed: u64) -> str {
+    let key: str = cache_key_for(r, rate, seed)
+    "${cache_dir}/${r.file}_${rate}_${seed}_${key}.wav"
+}
+
+fn cue_json_path(cache_dir: str, r: Recipe, rate: u32, seed: u64) -> str {
+    let key: str = cache_key_for(r, rate, seed)
+    "${cache_dir}/${r.file}_${rate}_${seed}_${key}.json"
+}
+
+fn run_raw_render(bs: BloodSound, r: Recipe, rate: u32, seed: u64, cache_dir: str, raw_path: str) -> CmdResult needs { std.sys.Fs, std.sys.Process } {
+    if r.renderer == RENDER_CUE {
+        let json: str = build_cue_for(r, rate, seed) ?? ""
+        if json.is_empty() {
+            return CmdResult { ok: false, code: 2u8, stdout: "", stderr: "recipe '${r.file}' has no cue schedule", elapsed_ms: 0u64 }
+        }
+        let json_path: str = cue_json_path(cache_dir, r, rate, seed)
+        if !write_text_ok(json_path, json) {
+            return CmdResult { ok: false, code: 2u8, stdout: "", stderr: "cannot write cue json '${json_path}'", elapsed_ms: 0u64 }
+        }
+        let args: Vec<str> = []
+        args.push("render-cues")
+        args.push(json_path)
+        args.push(raw_path.clone())
+        args.push("--sr")
+        args.push("${rate}")
+        args.push("--json")
+        return run_sounds(bs, args)
+    }
+    let args: Vec<str> = []
+    args.push("sfx")
+    args.push(r.sfx_id.clone())
+    args.push(raw_path.clone())
+    if r.sfx_loop {
+        args.push("--dur")
+        args.push(fmt_f(r.sfx_dur_s, 3u64))
+        args.push("--loop")
+    }
+    args.push("--rate")
+    args.push("${rate}")
+    args.push("--seed")
+    args.push("${seed}")
+    args.push("--json")
+    run_sounds(bs, args)
+}
+
+/// Load raw blood-sound output and turn it into the final processed WAV.
+fn process_recipe_wav(r: Recipe, rate: u32, bits: u32, raw_path: str) -> Option<(Wav, Vec<u8>, WavStats)> needs { std.sys.Fs } {
+    let data: Vec<u8> = if read_bytes_opt(raw_path) is .Some(d) { d } else { return .None }
+    let wav: Wav = if parse_wav(data.view_of()) is .Some(w) { w } else { return .None }
+    if wav.sample_rate != rate {
+        wav = resample(wav, rate)
+    }
+    if r.kind == KIND_LOOP {
+        let loop_n: u64 = loop_frames(rate, r.bpm, r.bars)
+        let xfade_s: u64 = ((r.xfade_s * rate.to_f32()) + 0.5f32).to_u64()
+        if xfade_s > 0u64 && wav.frames >= loop_n + xfade_s {
+            match wrap_loop_best(wav, loop_n, xfade_s, 64u64) {
+                .Some(w) => { wav = w }
+                .None => return .None
+            }
+        } else if wav.frames >= loop_n {
+            match slice_frames(wav, 0u64, loop_n) {
+                .Some(w) => { wav = w }
+                .None => return .None
+            }
+        } else {
+            return .None
+        }
+    } else {
+        if r.trim {
+            trim_one_shot(mut wav, -65.0f32, 20.0f32, 15.0f32)
+        }
+        if r.peak_db > -90.0f32 {
+            normalize_peak(mut wav, r.peak_db)
+        }
+    }
+    let encoded: Vec<u8> = encode_wav(wav, bits)
+    let .Some(final_wav) = parse_wav(encoded.view_of()) else { return .None }
+    let stats: WavStats = analyze_wav(final_wav, 0.01f32)
+    .Some((final_wav, encoded, stats))
+}
+
+fn item_json(it: ItemResult, indent: str) -> str {
+    let s = "{\n"
+    s.push("${indent}  \"number\": ${it.number},\n")
+    s.push("${indent}  \"file\": ${json_str(it.file)},\n")
+    s.push("${indent}  \"name\": ${json_str(it.name)},\n")
+    s.push("${indent}  \"title\": ${json_str(it.title)},\n")
+    s.push("${indent}  \"kind\": ${json_str(kind_name(it.kind))},\n")
+    s.push("${indent}  \"category\": ${json_str(it.category)},\n")
+    s.push("${indent}  \"description\": ${json_str(it.description)},\n")
+    s.push("${indent}  \"source_recipe\": ${json_str(it.recipe)},\n")
+    s.push("${indent}  \"renderer\": ${json_str(renderer_name(it.renderer))},\n")
+    s.push("${indent}  \"seed\": ${it.seed},\n")
+    s.push("${indent}  \"bpm\": ${fmt_f(it.bpm, 2u64)},\n")
+    s.push("${indent}  \"bars\": ${it.bars},\n")
+    s.push("${indent}  \"beats_per_bar\": ${it.beats_per_bar},\n")
+    s.push("${indent}  \"root_note\": ${json_str(it.root_note)},\n")
+    s.push("${indent}  \"duration_s\": ${fmt_f(it.duration_s, 4u64)},\n")
+    s.push("${indent}  \"frames\": ${it.frames},\n")
+    s.push("${indent}  \"sample_rate\": ${it.sample_rate},\n")
+    s.push("${indent}  \"bits\": ${it.bits},\n")
+    s.push("${indent}  \"channels\": ${it.channels},\n")
+    s.push("${indent}  \"peak_dbfs\": ${fmt_f(it.peak_dbfs, 2u64)},\n")
+    s.push("${indent}  \"rms_dbfs\": ${fmt_f(it.rms_dbfs, 2u64)},\n")
+    s.push("${indent}  \"sha256\": ${json_str(it.sha256)},\n")
+    let loop_tok: str = if it.kind == KIND_LOOP { "true" } else { "false" }
+    s.push("${indent}  \"loop\": ${loop_tok},\n")
+    if it.kind == KIND_LOOP {
+        let seam_tok: str = if it.seam_ok { "true" } else { "false" }
+        s.push("${indent}  \"loop_seam\": {\"seam_delta\": ${fmt_f(it.seam_delta, 6u64)}, \"seam_ok\": ${seam_tok}, \"wrap_clicks\": ${it.wrap_clicks}},\n")
+    }
+    s.push("${indent}  \"clipped_samples\": ${it.clipped_samples},\n")
+    s.push("${indent}  \"non_finite_samples\": ${it.non_finite},\n")
+    s.push("${indent}  \"bytes\": ${it.bytes}\n")
+    s.push("${indent}}")
+    s
+}
+
+fn items_json(items: Vec<ItemResult>, indent: str) -> str {
+    let s = "[\n"
+    let i: u64 = 0u64
+    while i < items.len() {
+        s.push(item_json(items[i], indent))
+        if i + 1u64 < items.len() { s.push(",\n") } else { s.push("\n") }
+        i += 1u64
+    }
+    s.push("${indent}]")
+    s
+}
+
+pub fn manifest_json(bs: BloodSound, opts: RenderOptions, items: Vec<ItemResult>, rendered: u64, cached: u64, render_ms: u64) -> str {
+    let one_shots: u64 = 0u64
+    let loops: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let all_seams: bool = true
+    let i: u64 = 0u64
+    while i < items.len() {
+        if items[i].kind == KIND_LOOP {
+            loops += 1u64
+            if !items[i].seam_ok { all_seams = false }
+        } else {
+            one_shots += 1u64
+        }
+        total_bytes += items[i].bytes
+        i += 1u64
+    }
+    let seams_tok: str = if all_seams { "true" } else { "false" }
+    let s = "{\n"
+    s.push("  \"schema\": \"fm1-studio-manifest-v1\",\n")
+    s.push("  \"pack\": ${json_str(PACK_ID)},\n")
+    s.push("  \"studio_version\": ${json_str(STUDIO_VERSION)},\n")
+    s.push("  \"generated_by\": \"fm1 studio\",\n")
+    s.push("  \"blood_sound\": {\n")
+    s.push("    \"version\": ${json_str(bs.version)},\n")
+    s.push("    \"source\": ${json_str(bs.source)},\n")
+    s.push("    \"root\": ${json_str(bs.root)}\n")
+    s.push("  },\n")
+    s.push("  \"render\": {\n")
+    s.push("    \"sample_rate\": ${opts.rate},\n")
+    s.push("    \"bits\": ${opts.bits},\n")
+    s.push("    \"base_seed\": ${opts.base_seed},\n")
+    s.push("    \"items\": ${items.len()}\n")
+    s.push("  },\n")
+    s.push("  \"qa\": {\n")
+    s.push("    \"loop_seam_tolerance\": 0.01,\n")
+    s.push("    \"one_shot_peak_target_dbfs\": -1.0,\n")
+    s.push("    \"cue_master_target_lufs\": -16.0,\n")
+    s.push("    \"bed_loop_target_lufs\": -18.0\n")
+    s.push("  },\n")
+    s.push("  \"items\": ${items_json(items, "  ")},\n")
+    s.push("  \"totals\": {\n")
+    s.push("    \"items\": ${items.len()},\n")
+    s.push("    \"one_shots\": ${one_shots},\n")
+    s.push("    \"loops\": ${loops},\n")
+    s.push("    \"bytes\": ${total_bytes},\n")
+    s.push("    \"all_loop_seams_ok\": ${seams_tok}\n")
+    s.push("  }\n")
+    s.push("}\n")
+    s
+}
+
+pub fn render_pack(bs: BloodSound, opts: RenderOptions) -> RenderOutcome needs { std.sys.Fs, std.sys.Process } {
+    let t0: u64 = std.perf.now_ns()
+    let all: Vec<Recipe> = recipes()
+    let items: Vec<ItemResult> = []
+    let error = ""
+    let rendered: u64 = 0u64
+    let cached: u64 = 0u64
+    let ok: bool = true
+    if !opts.dry_run {
+        if !ensure_dir(opts.cache_dir) {
+            return RenderOutcome { ok: false, error: "cannot create cache directory '${opts.cache_dir}'", items: items, manifest_path: "", manifest_text: "", elapsed_ms: 0u64, rendered: 0u64, cached: 0u64, total_bytes: 0u64, all_seams_ok: true }
+        }
+        if !ensure_dir(opts.out_dir) {
+            return RenderOutcome { ok: false, error: "cannot create output directory '${opts.out_dir}'", items: items, manifest_path: "", manifest_text: "", elapsed_ms: 0u64, rendered: 0u64, cached: 0u64, total_bytes: 0u64, all_seams_ok: true }
+        }
+    }
+    let i: u64 = 0u64
+    while i < all.len() && ok {
+        let r = all[i]
+        if recipe_matches(r, opts.only) {
+            let seed: u64 = opts.base_seed + r.seed_offset
+            let raw_path: str = raw_cache_path(opts.cache_dir, r, opts.rate, seed)
+            let had_raw: bool = file_exists(raw_path)
+            let item = empty_item(r, seed, raw_path.clone(), had_raw)
+            if opts.dry_run {
+                if r.kind == KIND_LOOP {
+                    item.duration_s = loop_seconds(r.bpm, r.bars).to_f32()
+                    item.frames = loop_frames(opts.rate, r.bpm, r.bars)
+                } else {
+                    item.duration_s = r.duration_s
+                }
+                item.sample_rate = opts.rate
+                item.bits = opts.bits
+                item.channels = 2u32
+                items.push(item)
+            } else {
+                let used_cache: bool = had_raw && !opts.force
+                let run_ms: u64 = 0u64
+                if !used_cache {
+                    let res: CmdResult = run_raw_render(bs, r, opts.rate, seed, opts.cache_dir, raw_path.clone())
+                    run_ms = res.elapsed_ms
+                    if !res.ok {
+                        ok = false
+                        error = "blood-sound failed for '${r.file}' (exit ${res.code}): ${res.stderr.trim()}"
+                    } else if !file_exists(raw_path) {
+                        ok = false
+                        error = "blood-sound reported success but wrote no file '${raw_path}'"
+                    }
+                }
+                if ok {
+                    match process_recipe_wav(r, opts.rate, opts.bits, raw_path.clone()) {
+                        .None => {
+                            ok = false
+                            error = "cannot convert raw render for '${r.file}' (${raw_path})"
+                        }
+                        .Some(tuple) => {
+                            let final_bytes: Vec<u8> = tuple.1
+                            let stats: WavStats = tuple.2
+                            let out_path: str = pjoin(opts.out_dir, "${r.file}.wav")
+                            if !write_bytes_ok(out_path, final_bytes.view_of()) {
+                                ok = false
+                                error = "cannot write '${out_path}'"
+                            } else {
+                                let hash: str = sha256_hex(final_bytes.view_of())
+                                item.duration_s = stats.duration_s
+                                item.frames = stats.frames
+                                item.sample_rate = stats.sample_rate
+                                item.bits = opts.bits
+                                item.channels = stats.channels
+                                item.peak_dbfs = stats.peak_dbfs
+                                item.rms_dbfs = stats.rms_dbfs
+                                item.sha256 = hash
+                                item.seam_delta = stats.seam_delta
+                                item.seam_ok = stats.seam_ok
+                                item.wrap_clicks = stats.wrap_clicks
+                                item.clipped_samples = stats.clipped_samples
+                                item.non_finite = stats.non_finite
+                                item.bytes = final_bytes.len()
+                                item.render_ms = run_ms
+                                item.cached = used_cache
+                                if used_cache { cached += 1u64 } else { rendered += 1u64 }
+                                items.push(item)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !ok {
+        return RenderOutcome { ok: false, error: error, items: items, manifest_path: "", manifest_text: "", elapsed_ms: (std.perf.now_ns() - t0) / 1000000u64, rendered: rendered, cached: cached, total_bytes: 0u64, all_seams_ok: true }
+    }
+    let elapsed_ms: u64 = (std.perf.now_ns() - t0) / 1000000u64
+    let manifest: str = manifest_json(bs, opts, items, rendered, cached, elapsed_ms)
+    let manifest_path: str = pjoin(opts.out_dir, "manifest.json")
+    if !opts.dry_run {
+        if !write_text_ok(manifest_path, manifest) {
+            return RenderOutcome { ok: false, error: "cannot write manifest '${manifest_path}'", items: items, manifest_path: manifest_path, manifest_text: manifest, elapsed_ms: elapsed_ms, rendered: rendered, cached: cached, total_bytes: 0u64, all_seams_ok: true }
+        }
+    }
+    let total_bytes: u64 = 0u64
+    let all_seams: bool = true
+    let j: u64 = 0u64
+    while j < items.len() {
+        total_bytes += items[j].bytes
+        if items[j].kind == KIND_LOOP && !items[j].seam_ok { all_seams = false }
+        j += 1u64
+    }
+    RenderOutcome {
+        ok: true
+        error: ""
+        items: items
+        manifest_path: if opts.dry_run { "" } else { manifest_path }
+        manifest_text: manifest
+        elapsed_ms: elapsed_ms
+        rendered: rendered
+        cached: cached
+        total_bytes: total_bytes
+        all_seams_ok: all_seams
+    }
+}
+
+/// JSON object returned by `studio render --json`.
+pub fn render_outcome_json(bs: BloodSound, opts: RenderOptions, out: RenderOutcome) -> str {
+    let dry_tok: str = if opts.dry_run { "true" } else { "false" }
+    let ok_tok: str = if out.ok { "true" } else { "false" }
+    let seams_tok: str = if out.all_seams_ok { "true" } else { "false" }
+    let s = "{\n"
+    s.push("  \"ok\": ${ok_tok},\n")
+    s.push("  \"command\": \"render\",\n")
+    s.push("  \"dry_run\": ${dry_tok},\n")
+    s.push("  \"pack\": ${json_str(PACK_ID)},\n")
+    s.push("  \"out_dir\": ${json_str(opts.out_dir)},\n")
+    s.push("  \"manifest\": ${json_str(out.manifest_path)},\n")
+    s.push("  \"sample_rate\": ${opts.rate},\n")
+    s.push("  \"bits\": ${opts.bits},\n")
+    s.push("  \"base_seed\": ${opts.base_seed},\n")
+    s.push("  \"blood_sound\": {\"version\": ${json_str(bs.version)}, \"root\": ${json_str(bs.root)}, \"source\": ${json_str(bs.source)}},\n")
+    if !out.ok {
+        s.push("  \"error\": ${json_str(out.error)},\n")
+    }
+    s.push("  \"items\": ${items_json(out.items, "  ")},\n")
+    s.push("  \"totals\": {\n")
+    s.push("    \"items\": ${out.items.len()},\n")
+    s.push("    \"bytes\": ${out.total_bytes},\n")
+    s.push("    \"rendered\": ${out.rendered},\n")
+    s.push("    \"cached\": ${out.cached},\n")
+    s.push("    \"elapsed_ms\": ${out.elapsed_ms},\n")
+    s.push("    \"all_loop_seams_ok\": ${seams_tok}\n")
+    s.push("  }\n")
+    s.push("}\n")
+    s
+}

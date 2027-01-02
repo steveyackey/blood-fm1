@@ -1,0 +1,470 @@
+// Firmware grain-table pipeline: render curated sustained/ambient sources via
+// blood-sound, downmix/resample to 22,050 Hz mono, make a seamless 8192-sample
+// loop (crossfade), 8-bit-quantize in the existing grain-table style, and emit
+// f32 WAV + raw f32le + deterministic JSON manifest + candidate Blood table.
+
+namespace studio
+
+pub struct GrainOptions {
+    pub out_dir: str
+    pub cache_dir: str
+    pub blood_sound_dir: str
+    pub base_seed: u64
+    pub only: str
+    pub dry_run: bool
+    pub force: bool
+    pub check_only: bool
+    pub json: bool
+}
+
+pub struct GrainItem {
+    pub name: str
+    pub title: str
+    pub variant: u8
+    pub description: str
+    pub source_recipe: str
+    pub source_seed: u64
+    pub start_s: f32
+    pub root_hz: f32
+    pub root_cycles: u32
+    pub frames: u64
+    pub sample_rate: u32
+    pub channels: u32
+    pub peak_dbfs: f32
+    pub rms_dbfs: f32
+    pub seam_delta: f32
+    pub seam_ok: bool
+    pub wrap_clicks: u32
+    pub root_amp: f32
+    pub octave_amp: f32
+    pub sha256_f32: str
+    pub sha256_wav: str
+    pub wav_bytes: Vec<u8>
+    pub f32_bytes: Vec<u8>
+    pub samples: Vec<f32>
+    pub raw_path: str
+}
+
+pub struct GrainOutcome {
+    pub ok: bool
+    pub error: str
+    pub items: Vec<GrainItem>
+    pub manifest_path: str
+    pub manifest_text: str
+    pub blood_path: str
+    pub blood_text: str
+    pub elapsed_ms: u64
+    pub drift: Vec<str>
+}
+
+fn g_empty(g: GrainRecipe, seed: u64, raw_path: str) -> GrainItem {
+    GrainItem {
+        name: g.name.clone()
+        title: g.title.clone()
+        variant: g.variant
+        description: g.description.clone()
+        source_recipe: if g.renderer == RENDER_SFX { "sfx:${g.sfx_id}" } else { "cue:${g.cue_key}" }
+        source_seed: seed
+        start_s: g.start_s
+        root_hz: g.root_hz
+        root_cycles: if g.root_hz > 0.0f32 { GRAIN_ROOT_CYCLES } else { 0u32 }
+        frames: 0u64
+        sample_rate: 0u32
+        channels: 0u32
+        peak_dbfs: -120.0f32
+        rms_dbfs: -120.0f32
+        seam_delta: 0.0f32
+        seam_ok: true
+        wrap_clicks: 0u32
+        root_amp: 0.0f32
+        octave_amp: 0.0f32
+        sha256_f32: ""
+        sha256_wav: ""
+        wav_bytes: Vec.new<u8>()
+        f32_bytes: Vec.new<u8>()
+        samples: Vec.new<f32>()
+        raw_path: raw_path.clone()
+    }
+}
+
+fn grain_sfx_signature(g: GrainRecipe, seed: u64) -> str {
+    "sfx-grain|${g.sfx_id}|${fmt_f(g.sfx_dur_s, 3u64)}|1|raw|44100|${seed}"
+}
+
+fn grain_raw_path(opts: GrainOptions, g: GrainRecipe, seed: u64, key: str) -> str {
+    "${opts.cache_dir}/grain_${g.name}_44100_${seed}_${key}.wav"
+}
+
+fn render_grain_raw(bs: BloodSound, g: GrainRecipe, seed: u64, cache_dir: str, raw_path: str) -> CmdResult needs { std.sys.Fs, std.sys.Process } {
+    if g.renderer == RENDER_CUE {
+        let json: str = if build_grain_cue_for(g, 44100u32, seed) is .Some(j) { j } else { return CmdResult { ok: false, code: 2u8, stdout: "", stderr: "no grain cue for '${g.name}'", elapsed_ms: 0u64 } }
+        let json_path: str = "${raw_path[0..raw_path.len() - 4u64]}.json"
+        if !write_text_ok(json_path, json) {
+            return CmdResult { ok: false, code: 2u8, stdout: "", stderr: "cannot write '${json_path}'", elapsed_ms: 0u64 }
+        }
+        let args: Vec<str> = []
+        args.push("render-cues")
+        args.push(json_path)
+        args.push(raw_path.clone())
+        args.push("--sr")
+        args.push("44100")
+        args.push("--json")
+        return run_sounds(bs, args)
+    }
+    let args: Vec<str> = []
+    args.push("sfx")
+    args.push(g.sfx_id.clone())
+    args.push(raw_path.clone())
+    args.push("--dur")
+    args.push(fmt_f(g.sfx_dur_s, 3u64))
+    args.push("--loop")
+    args.push("--rate")
+    args.push("44100")
+    args.push("--seed")
+    args.push("${seed}")
+    args.push("--raw")
+    args.push("--json")
+    run_sounds(bs, args)
+}
+
+fn dft_amp(samples: [f32], rate: u32, freq: f32) -> f32 {
+    if samples.len() == 0u64 || freq <= 0.0f32 || rate == 0u32 { return 0.0f32 }
+    let re: f64 = 0.0
+    let im: f64 = 0.0
+    let w: f64 = 2.0 * 3.141592653589793 * freq.to_f64() / rate.to_f64()
+    let i: u64 = 0u64
+    while i < samples.len() {
+        let a: f64 = w * i.to_f64()
+        let x: f64 = samples[i].to_f64()
+        re += x * std.f32.cos(a.to_f32()).to_f64()
+        im += x * std.f32.sin(a.to_f32()).to_f64()
+        i += 1u64
+    }
+    (2.0 * std.f32.sqrt((re * re + im * im).to_f32()) / samples.len().to_f32())
+}
+
+fn grain_process(g: GrainRecipe, raw_path: str) -> Option<GrainItem> needs { std.sys.Fs } {
+    let data: Vec<u8> = if read_bytes_opt(raw_path) is .Some(d) { d } else { return .None }
+    let src: Wav = if parse_wav(data.view_of()) is .Some(w) { w } else { return .None }
+    let m: Wav = mono(src)
+    let r: Wav = resample(m, GRAIN_RATE)
+    let start_f: u64 = ((g.start_s * GRAIN_RATE.to_f32()) + 0.5f32).to_u64()
+    // Take two passes plus crossfade and a small alignment window so the wrap
+    // can land on the smoothest adjacent-sample phase (important after 8-bit
+    // quantization, which coarsens the seam delta).
+    let need: u64 = GRAIN_LEN * 2u64 + GRAIN_XFADE_FRAMES + 64u64
+    let seg: Wav = if slice_frames(r, start_f, need) is .Some(s) { s } else { return .None }
+    let looped: Wav = if wrap_loop_best(seg, GRAIN_LEN, GRAIN_XFADE_FRAMES, 64u64) is .Some(l) { l } else { return .None }
+    let wav: Wav = looped
+    quantize_8bit_normalized(mut wav, 118.0f32 / 127.0f32)
+    let wav_bytes: Vec<u8> = encode_wav_f32(wav)
+    let f32_bytes: Vec<u8> = encode_f32le(wav.samples.view_of())
+    let stats: WavStats = analyze_wav(wav, 0.01f32)
+    let seed: u64 = 0u64
+    let item = g_empty(g, seed, raw_path)
+    item.frames = wav.frames
+    item.sample_rate = wav.sample_rate
+    item.channels = wav.channels
+    item.peak_dbfs = stats.peak_dbfs
+    item.rms_dbfs = stats.rms_dbfs
+    item.seam_delta = stats.seam_delta
+    item.seam_ok = stats.seam_ok
+    item.wrap_clicks = stats.wrap_clicks
+    item.root_amp = if g.root_hz > 0.0f32 { dft_amp(wav.samples.view_of(), GRAIN_RATE, g.root_hz) } else { 0.0f32 }
+    item.octave_amp = if g.root_hz > 0.0f32 { dft_amp(wav.samples.view_of(), GRAIN_RATE, g.root_hz * 2.0f32) } else { 0.0f32 }
+    item.sha256_f32 = sha256_hex(f32_bytes.view_of())
+    item.sha256_wav = sha256_hex(wav_bytes.view_of())
+    item.wav_bytes = wav_bytes
+    item.f32_bytes = f32_bytes
+    item.samples = wav.samples.clone()
+    .Some(item)
+}
+
+fn grain_item_json(it: GrainItem, indent: str) -> str {
+    let seam_tok: str = if it.seam_ok { "true" } else { "false" }
+    let s = "{\n"
+    s.push("${indent}  \"name\": ${json_str(it.name)},\n")
+    s.push("${indent}  \"title\": ${json_str(it.title)},\n")
+    s.push("${indent}  \"variant\": ${it.variant},\n")
+    s.push("${indent}  \"description\": ${json_str(it.description)},\n")
+    s.push("${indent}  \"source_recipe\": ${json_str(it.source_recipe)},\n")
+    s.push("${indent}  \"seed\": ${it.source_seed},\n")
+    s.push("${indent}  \"start_s\": ${fmt_f(it.start_s, 2u64)},\n")
+    s.push("${indent}  \"root_hz\": ${fmt_f(it.root_hz, 5u64)},\n")
+    s.push("${indent}  \"root_cycles\": ${it.root_cycles},\n")
+    s.push("${indent}  \"frames\": ${it.frames},\n")
+    s.push("${indent}  \"sample_rate\": ${it.sample_rate},\n")
+    s.push("${indent}  \"channels\": ${it.channels},\n")
+    s.push("${indent}  \"peak_dbfs\": ${fmt_f(it.peak_dbfs, 2u64)},\n")
+    s.push("${indent}  \"rms_dbfs\": ${fmt_f(it.rms_dbfs, 2u64)},\n")
+    s.push("${indent}  \"root_dft_amp\": ${fmt_f(it.root_amp, 4u64)},\n")
+    s.push("${indent}  \"octave_dft_amp\": ${fmt_f(it.octave_amp, 4u64)},\n")
+    s.push("${indent}  \"seam_delta\": ${fmt_f(it.seam_delta, 6u64)},\n")
+    s.push("${indent}  \"seam_ok\": ${seam_tok},\n")
+    s.push("${indent}  \"wrap_clicks\": ${it.wrap_clicks},\n")
+    s.push("${indent}  \"f32_file\": ${json_str("${it.name}.f32")},\n")
+    s.push("${indent}  \"wav_file\": ${json_str("${it.name}.wav")},\n")
+    s.push("${indent}  \"sha256_f32\": ${json_str(it.sha256_f32)},\n")
+    s.push("${indent}  \"sha256_wav\": ${json_str(it.sha256_wav)}\n")
+    s.push("${indent}}")
+    s
+}
+
+fn grain_manifest_json(opts: GrainOptions, items: Vec<GrainItem>) -> str {
+    let all_seams: bool = true
+    let i: u64 = 0u64
+    while i < items.len() {
+        if !items[i].seam_ok { all_seams = false }
+        i += 1u64
+    }
+    let seams_tok: str = if all_seams { "true" } else { "false" }
+    let items_s = "[\n"
+    let j: u64 = 0u64
+    while j < items.len() {
+        items_s.push(grain_item_json(items[j], "  "))
+        if j + 1u64 < items.len() { items_s.push(",\n") } else { items_s.push("\n") }
+        j += 1u64
+    }
+    items_s.push("  ]")
+    let s = "{\n"
+    s.push("  \"schema\": \"fm1-studio-grain-v1\",\n")
+    s.push("  \"pack\": \"firmware_loops\",\n")
+    s.push("  \"studio_version\": ${json_str(STUDIO_VERSION)},\n")
+    s.push("  \"format\": {\n")
+    s.push("    \"samples\": ${GRAIN_LEN},\n")
+    s.push("    \"sample_rate\": ${GRAIN_RATE},\n")
+    s.push("    \"channels\": 1,\n")
+    s.push("    \"sample_encoding\": \"f32le\",\n")
+    s.push("    \"root_cycles\": ${GRAIN_ROOT_CYCLES},\n")
+    s.push("    \"root_hz\": ${fmt_f(GRAIN_ROOT_HZ, 5u64)},\n")
+    s.push("    \"crossfade_frames\": ${GRAIN_XFADE_FRAMES},\n")
+    s.push("    \"quantization\": \"8-bit levels (1/127), peak 118/127\",\n")
+    s.push("    \"blood_source\": \"studio_grain_data.blood\"\n")
+    s.push("  },\n")
+    s.push("  \"base_seed\": ${opts.base_seed},\n")
+    s.push("  \"items\": ${items_s},\n")
+    s.push("  \"totals\": {\"items\": ${items.len()}, \"all_loop_seams_ok\": ${seams_tok}}\n")
+    s.push("}\n")
+    s
+}
+
+fn grain_literal(x: f32) -> str {
+    if std.f32.abs(x) < 0.0000005f32 {
+        return "0.000000f32"
+    }
+    "${fmt_f(x, 6u64)}f32"
+}
+
+fn grain_blood_source(opts: GrainOptions, items: Vec<GrainItem>) -> str {
+    let s = "// Generated by fm1 studio grain -- do not edit by hand.\n"
+    s.push("// ${items.len()} seamless lofi loops, ${GRAIN_LEN} mono f32 samples each at ${GRAIN_RATE} Hz.\n")
+    s.push("// Root: ${GRAIN_ROOT_CYCLES} cycles over ${GRAIN_LEN} samples (${fmt_f(GRAIN_ROOT_HZ, 5u64)} Hz);\n")
+    s.push("// each loop is 8-bit-quantized (1/127 steps) and normalized to <= 0.929134.\n")
+    s.push("// Candidate for sound/grain_data.blood: rename STUDIO_GRAIN_* or merge arrays\n")
+    s.push("// and extend the grain variant map in sound/grain.blood.\n")
+    s.push("namespace sound\n\n")
+    s.push("pub const STUDIO_GRAIN_SAMPLE_LEN: u64 = ${GRAIN_LEN}u64\n")
+    s.push("pub const STUDIO_GRAIN_RATE: u32 = ${GRAIN_RATE}u32\n")
+    s.push("pub const STUDIO_GRAIN_ROOT_CYCLES: u32 = ${GRAIN_ROOT_CYCLES}u32\n")
+    s.push("pub const STUDIO_GRAIN_COUNT: u64 = ${items.len()}u64\n")
+    let names = "pub const STUDIO_GRAIN_NAMES: [str; ${items.len()}] = ["
+    let roots = "pub const STUDIO_GRAIN_ROOT_HZ: [f32; ${items.len()}] = ["
+    let i: u64 = 0u64
+    while i < items.len() {
+        if i > 0u64 { names.push(", ") }
+        names.push(json_str(items[i].name))
+        if i > 0u64 { roots.push(", ") }
+        roots.push(grain_literal(items[i].root_hz))
+        i += 1u64
+    }
+    names.push("]\n")
+    roots.push("]\n")
+    s.push(names)
+    s.push(roots)
+    let total: u64 = items.len() * GRAIN_LEN
+    s.push("pub const STUDIO_GRAIN_SAMPLES: [f32; ${total}] = [\n")
+    let all = Vec.with_capacity<f32>(total)
+    let a: u64 = 0u64
+    while a < items.len() {
+        let b: u64 = 0u64
+        while b < items[a].samples.len() {
+            all.push(items[a].samples[b])
+            b += 1u64
+        }
+        a += 1u64
+    }
+    let n: u64 = all.len()
+    let k: u64 = 0u64
+    while k < n {
+        let line = "    "
+        let col: u64 = 0u64
+        while col < 12u64 && k + col < n {
+            if col > 0u64 { line.push(" ") }
+            line.push("${grain_literal(all[k + col])},")
+            col += 1u64
+        }
+        k += 12u64
+        s.push(line)
+        s.push("\n")
+    }
+    s.push("]\n")
+    s
+}
+
+pub fn grain_pack(bs: BloodSound, opts: GrainOptions) -> GrainOutcome needs { std.sys.Fs, std.sys.Process } {
+    let t0: u64 = std.perf.now_ns()
+    let all: Vec<GrainRecipe> = grain_recipes()
+    let items: Vec<GrainItem> = []
+    let drift: Vec<str> = []
+    let ok: bool = true
+    let error = ""
+    if !opts.dry_run {
+        if !ensure_dir(opts.cache_dir) {
+            return GrainOutcome { ok: false, error: "cannot create cache directory '${opts.cache_dir}'", items: items, manifest_path: "", manifest_text: "", blood_path: "", blood_text: "", elapsed_ms: 0u64, drift: drift }
+        }
+        if !opts.check_only {
+            if !ensure_dir(opts.out_dir) {
+                return GrainOutcome { ok: false, error: "cannot create output directory '${opts.out_dir}'", items: items, manifest_path: "", manifest_text: "", blood_path: "", blood_text: "", elapsed_ms: 0u64, drift: drift }
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < all.len() && ok {
+        let g = all[i]
+        if opts.only.is_empty() || g.name.contains(opts.only) || g.title.contains(opts.only) {
+            let seed: u64 = opts.base_seed + g.seed_offset
+            let key: str = if g.renderer == RENDER_CUE {
+                match build_grain_cue_for(g, 44100u32, seed) {
+                    .Some(json) => {
+                        let b: Vec<u8> = std.bytes.of_str(json)
+                        let h: str = sha256_hex(b.view_of())
+                        h[0..12u64].clone()
+                    }
+                    .None => "badcue"
+                }
+            } else {
+                let b: Vec<u8> = std.bytes.of_str(grain_sfx_signature(g, seed))
+                let h: str = sha256_hex(b.view_of())
+                h[0..12u64].clone()
+            }
+            let raw_path: str = grain_raw_path(opts, g, seed, key)
+            if opts.dry_run {
+                let item = g_empty(g, seed, raw_path)
+                items.push(item)
+            } else {
+                if !file_exists(raw_path) || opts.force {
+                    let res: CmdResult = render_grain_raw(bs, g, seed, opts.cache_dir, raw_path.clone())
+                    if !res.ok {
+                        ok = false
+                        error = "blood-sound failed for grain source '${g.name}': ${res.stderr.trim()}"
+                    } else if !file_exists(raw_path) {
+                        ok = false
+                        error = "blood-sound reported success but wrote no file '${raw_path}'"
+                    }
+                }
+                if ok {
+                    match grain_process(g, raw_path.clone()) {
+                        .None => {
+                            ok = false
+                            error = "cannot convert grain source '${g.name}' (${raw_path})"
+                        }
+                        .Some(item) => {
+                            item.source_seed = seed
+                            if opts.check_only {
+                                // Compare deterministic outputs byte-for-byte.
+                                let wav_path: str = pjoin(opts.out_dir, "${g.name}.wav")
+                                let f32_path: str = pjoin(opts.out_dir, "${g.name}.f32")
+                                let have_wav: bool = if read_bytes_opt(wav_path) is .Some(b) { bytes_equal(b.view_of(), item.wav_bytes.view_of()) } else { false }
+                                let have_f32: bool = if read_bytes_opt(f32_path) is .Some(b) { bytes_equal(b.view_of(), item.f32_bytes.view_of()) } else { false }
+                                if !have_wav { drift.push("${g.name}.wav") }
+                                if !have_f32 { drift.push("${g.name}.f32") }
+                            } else {
+                                let wav_path: str = pjoin(opts.out_dir, "${g.name}.wav")
+                                let f32_path: str = pjoin(opts.out_dir, "${g.name}.f32")
+                                if !write_bytes_ok(wav_path, item.wav_bytes.view_of()) || !write_bytes_ok(f32_path, item.f32_bytes.view_of()) {
+                                    ok = false
+                                    error = "cannot write grain outputs for '${g.name}' in '${opts.out_dir}'"
+                                }
+                            }
+                            items.push(item)
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    if !ok {
+        return GrainOutcome { ok: false, error: error, items: items, manifest_path: "", manifest_text: "", blood_path: "", blood_text: "", elapsed_ms: (std.perf.now_ns() - t0) / 1000000u64, drift: drift }
+    }
+    let manifest: str = grain_manifest_json(opts, items)
+    let blood: str = grain_blood_source(opts, items)
+    let manifest_path: str = pjoin(opts.out_dir, "grain_manifest.json")
+    let blood_path: str = pjoin(opts.out_dir, "studio_grain_data.blood")
+    if !opts.dry_run {
+        if opts.check_only {
+            let m_have: bool = if read_text_opt(manifest_path) is .Some(t) { t == manifest } else { false }
+            let b_have: bool = if read_text_opt(blood_path) is .Some(t) { t == blood } else { false }
+            if !m_have { drift.push("grain_manifest.json") }
+            if !b_have { drift.push("studio_grain_data.blood") }
+            if drift.len() > 0u64 {
+                ok = false
+                error = "grain outputs differ from deterministic regeneration"
+            }
+        } else {
+            if !write_text_ok(manifest_path, manifest) || !write_text_ok(blood_path, blood) {
+                ok = false
+                error = "cannot write grain manifest or candidate Blood table in '${opts.out_dir}'"
+            }
+        }
+    }
+    GrainOutcome {
+        ok: ok
+        error: error
+        items: items
+        manifest_path: if opts.dry_run { "" } else { manifest_path }
+        manifest_text: manifest
+        blood_path: if opts.dry_run { "" } else { blood_path }
+        blood_text: blood
+        elapsed_ms: (std.perf.now_ns() - t0) / 1000000u64
+        drift: drift
+    }
+}
+
+pub fn grain_outcome_json(opts: GrainOptions, out: GrainOutcome) -> str {
+    let ok_tok: str = if out.ok { "true" } else { "false" }
+    let dry_tok: str = if opts.dry_run { "true" } else { "false" }
+    let check_tok: str = if opts.check_only { "true" } else { "false" }
+    let s = "{\n"
+    s.push("  \"ok\": ${ok_tok},\n")
+    s.push("  \"command\": \"grain\",\n")
+    s.push("  \"dry_run\": ${dry_tok},\n")
+    s.push("  \"check\": ${check_tok},\n")
+    s.push("  \"out_dir\": ${json_str(opts.out_dir)},\n")
+    s.push("  \"manifest\": ${json_str(out.manifest_path)},\n")
+    s.push("  \"blood_source\": ${json_str(out.blood_path)},\n")
+    s.push("  \"base_seed\": ${opts.base_seed},\n")
+    if !out.error.is_empty() {
+        s.push("  \"error\": ${json_str(out.error)},\n")
+    }
+    s.push("  \"items\": [")
+    let i: u64 = 0u64
+    while i < out.items.len() {
+        if i > 0u64 { s.push(", ") }
+        let it = out.items[i]
+        s.push("{\"name\": ${json_str(it.name)}, \"variant\": ${it.variant}, \"frames\": ${it.frames}, \"sample_rate\": ${it.sample_rate}, \"peak_dbfs\": ${fmt_f(it.peak_dbfs, 2u64)}, \"rms_dbfs\": ${fmt_f(it.rms_dbfs, 2u64)}, \"seam_delta\": ${fmt_f(it.seam_delta, 6u64)}, \"seam_ok\": ${if it.seam_ok { "true" } else { "false" }}, \"root_hz\": ${fmt_f(it.root_hz, 5u64)}, \"sha256_f32\": ${json_str(it.sha256_f32)}}")
+        i += 1u64
+    }
+    s.push("],\n")
+    s.push("  \"drift\": [")
+    let d: u64 = 0u64
+    while d < out.drift.len() {
+        if d > 0u64 { s.push(", ") }
+        s.push(json_str(out.drift[d]))
+        d += 1u64
+    }
+    s.push("],\n")
+    s.push("  \"elapsed_ms\": ${out.elapsed_ms}\n")
+    s.push("}\n")
+    s
+}

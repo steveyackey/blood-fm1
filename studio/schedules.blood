@@ -1,0 +1,571 @@
+// Curated CueSheet JSON builders for the lofi_pack and grain sources.
+// Every recipe is original, uses only blood-sound instruments/kits/FX, and
+// is deterministic for a given seed and sample rate.
+
+namespace studio
+
+fn nf(x: f32) -> str {
+    std.text.fmt_f32_fixed(x, 6u64)
+}
+
+fn nd(x: f64) -> str {
+    std.text.fmt_f64_fixed(x, 9u64)
+}
+
+pub fn note_b(
+    offset_beat: f32,
+    midi: f32,
+    vel: f32,
+    dur_beat: f32,
+    bright: f32,
+    pressure: f32,
+    place: f32,
+) -> str {
+    let s = "{\"offset_beat\":${nf(offset_beat)},\"midi\":${nf(midi)},\"vel\":${nf(vel)},\"dur_beat\":${nf(dur_beat)},\"bright\":${nf(bright)}"
+    if pressure >= 0.0f32 { s.push(",\"pressure\":${nf(pressure)}") }
+    if place >= 0.0f32 { s.push(",\"place\":${nf(place)}") }
+    s.push("}")
+    s
+}
+
+pub fn note_s(
+    offset_s: f32,
+    midi: f32,
+    vel: f32,
+    dur_s: f32,
+    bright: f32,
+    pressure: f32,
+    place: f32,
+) -> str {
+    let s = "{\"offset_s\":${nf(offset_s)},\"midi\":${nf(midi)},\"vel\":${nf(vel)},\"dur_s\":${nf(dur_s)},\"bright\":${nf(bright)}"
+    if pressure >= 0.0f32 { s.push(",\"pressure\":${nf(pressure)}") }
+    if place >= 0.0f32 { s.push(",\"place\":${nf(place)}") }
+    s.push("}")
+    s
+}
+
+fn cue_notes(
+    id: str,
+    at_key: str,
+    at_val: f32,
+    bus: str,
+    gain_db: f32,
+    pan: f32,
+    fade_out_s: f32,
+    fx_preset: str,
+    fx_mix: f32,
+    fx_tail_s: f32,
+    notes: str,
+) -> str {
+    let s = "{\"kind\":\"notes\",\"id\":${json_str(id)},\"${at_key}\":${nf(at_val)},\"bus\":${json_str(bus)},\"gain_db\":${nf(gain_db)},\"pan\":${nf(pan)},\"notes\":[${notes}]"
+    if fade_out_s > 0.0f32 { s.push(",\"fade_out_s\":${nf(fade_out_s)}") }
+    if !fx_preset.is_empty() {
+        s.push(",\"fx_preset\":${json_str(fx_preset)},\"fx_mix\":${nf(fx_mix)},\"fx_tail_s\":${nf(fx_tail_s)}")
+    }
+    s.push("}")
+    s
+}
+
+fn cue_note(
+    id: str,
+    at_key: str,
+    at_val: f32,
+    midi: f32,
+    vel: f32,
+    dur_key: str,
+    dur_val: str,
+    bright: f32,
+    pressure: f32,
+    place: f32,
+    bus: str,
+    gain_db: f32,
+    pan: f32,
+    fx_preset: str,
+    fx_mix: f32,
+    fx_tail_s: f32,
+) -> str {
+    let s = "{\"kind\":\"note\",\"id\":${json_str(id)},\"${at_key}\":${nf(at_val)},\"midi\":${nf(midi)},\"vel\":${nf(vel)},\"${dur_key}\":${dur_val},\"bright\":${nf(bright)},\"bus\":${json_str(bus)},\"gain_db\":${nf(gain_db)},\"pan\":${nf(pan)}"
+    if pressure >= 0.0f32 { s.push(",\"pressure\":${nf(pressure)}") }
+    if place >= 0.0f32 { s.push(",\"place\":${nf(place)}") }
+    if !fx_preset.is_empty() {
+        s.push(",\"fx_preset\":${json_str(fx_preset)},\"fx_mix\":${nf(fx_mix)},\"fx_tail_s\":${nf(fx_tail_s)}")
+    }
+    s.push("}")
+    s
+}
+
+fn cue_drum(
+    kit: str,
+    piece: str,
+    at_key: str,
+    at_val: f32,
+    vel: f32,
+    gain_db: f32,
+    pan: f32,
+    bus: str,
+) -> str {
+    "{\"kind\":\"drum\",\"kit\":${json_str(kit)},\"piece\":${json_str(piece)},\"${at_key}\":${nf(at_val)},\"vel\":${nf(vel)},\"gain_db\":${nf(gain_db)},\"pan\":${nf(pan)},\"bus\":${json_str(bus)}}"
+}
+
+fn sheet_json(
+    title: str,
+    rate: u32,
+    bpm: f32,
+    duration_s: f64,
+    target_lufs: f32,
+    seed: u64,
+    master_fx: str,
+    master_mix: f32,
+    cues: Vec<str>,
+) -> str {
+    let s = "{\"version\":1,\"title\":${json_str(title)},\"fps\":60.0,\"sample_rate\":${rate},\"bpm\":${nf(bpm)},\"beats_per_bar\":4,\"duration_s\":${nd(duration_s)},\"tail_s\":0.0,\"target_lufs\":${nf(target_lufs)},\"normalize\":true,\"ceiling_dbtp\":-1.5,\"seed\":${seed}"
+    if !master_fx.is_empty() {
+        s.push(",\"master_fx_preset\":${json_str(master_fx)},\"master_fx_mix\":${nf(master_mix)}")
+    }
+    s.push(",\"cues\":[${std.text.join(cues, ",")}]}")
+    s
+}
+
+fn push_notes_cue(mut parts: Vec<str>, id: str, at_beat: f32, bus: str, gain_db: f32, pan: f32, fade_out_s: f32, fx_preset: str, fx_mix: f32, fx_tail_s: f32, notes: Vec<str>) {
+    parts.push(cue_notes(id, "at_beat", at_beat, bus, gain_db, pan, fade_out_s, fx_preset, fx_mix, fx_tail_s, std.text.join(notes, ",")))
+}
+
+fn chord_notes_b(at_beat: f32, midis: [f32], vel_start: f32, vel_step: f32, dur_beat: f32, bright: f32, pressure: f32, place: f32) -> Vec<str> {
+    let notes: Vec<str> = []
+    let j: u64 = 0u64
+    while j < midis.len() {
+        let v: f32 = vel_start - vel_step * j.to_f32()
+        notes.push(note_b(0.0f32, midis[j], v, dur_beat, bright, pressure, place))
+        j += 1u64
+    }
+    notes
+}
+
+fn chord_notes_s(offset_s: f32, midis: [f32], vel_start: f32, vel_step: f32, dur_s: f32, bright: f32, pressure: f32, place: f32) -> Vec<str> {
+    let notes: Vec<str> = []
+    let j: u64 = 0u64
+    while j < midis.len() {
+        let v: f32 = vel_start - vel_step * j.to_f32()
+        notes.push(note_s(offset_s, midis[j], v, dur_s, bright, pressure, place))
+        j += 1u64
+    }
+    notes
+}
+
+// ---- one-shot schedules ----
+
+fn sched_felt_chord(mut parts: Vec<str>) {
+    let notes = chord_notes_s(0.0f32, [48.0f32, 55.0f32, 59.0f32, 62.0f32, 64.0f32], 0.74f32, 0.035f32, 3.2f32, 0.42f32, -1.0f32, -1.0f32)
+    parts.push(cue_notes("felt_grand", "at_s", 0.0f32, "keys", 0.0f32, 0.0f32, 1.4f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_rhodes_chord(mut parts: Vec<str>) {
+    let notes = chord_notes_s(0.0f32, [50.0f32, 57.0f32, 60.0f32, 64.0f32, 65.0f32], 0.78f32, 0.035f32, 2.8f32, 0.5f32, -1.0f32, -1.0f32)
+    parts.push(cue_notes("rhodes_mk1", "at_s", 0.0f32, "keys", 0.0f32, 0.0f32, 0.8f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_wurli_stab(mut parts: Vec<str>) {
+    let notes = chord_notes_s(0.0f32, [43.0f32, 50.0f32, 59.0f32, 64.0f32], 0.9f32, 0.03f32, 0.55f32, 0.68f32, -1.0f32, -1.0f32)
+    parts.push(cue_notes("wurlitzer_200", "at_s", 0.0f32, "keys", 0.0f32, 0.0f32, 0.9f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_celesta_bells(mut parts: Vec<str>) {
+    let notes: Vec<str> = []
+    notes.push(note_s(0.0f32, 72.0f32, 0.82f32, 2.8f32, 0.5f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.14f32, 76.0f32, 0.74f32, 2.8f32, 0.5f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.28f32, 79.0f32, 0.7f32, 2.8f32, 0.5f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.42f32, 84.0f32, 0.64f32, 2.8f32, 0.5f32, -1.0f32, -1.0f32))
+    parts.push(cue_notes("celesta", "at_s", 0.0f32, "bells", 0.0f32, 0.0f32, 1.2f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_music_box_lullaby(mut parts: Vec<str>) {
+    let notes: Vec<str> = []
+    notes.push(note_s(0.0f32, 72.0f32, 0.78f32, 2.6f32, 0.5f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.18f32, 76.0f32, 0.72f32, 2.6f32, 0.5f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.36f32, 79.0f32, 0.68f32, 2.6f32, 0.5f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.54f32, 84.0f32, 0.64f32, 2.6f32, 0.5f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.86f32, 79.0f32, 0.58f32, 2.6f32, 0.5f32, -1.0f32, -1.0f32))
+    parts.push(cue_notes("music_box", "at_s", 0.0f32, "bells", 0.0f32, 0.0f32, 1.5f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_kalimba_pluck(mut parts: Vec<str>) {
+    let notes: Vec<str> = []
+    notes.push(note_s(0.0f32, 67.0f32, 0.82f32, 1.8f32, 0.55f32, -1.0f32, -1.0f32))
+    notes.push(note_s(0.16f32, 74.0f32, 0.7f32, 1.8f32, 0.55f32, -1.0f32, -1.0f32))
+    parts.push(cue_notes("kalimba", "at_s", 0.0f32, "mallets", 0.0f32, 0.0f32, 0.6f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_harp_arp(mut parts: Vec<str>) {
+    let notes: Vec<str> = []
+    let mids: [f32; 6] = [57.0f32, 60.0f32, 64.0f32, 69.0f32, 71.0f32, 76.0f32]
+    let offs: [f32; 6] = [0.0f32, 0.1f32, 0.2f32, 0.3f32, 0.4f32, 0.55f32]
+    let vels: [f32; 6] = [0.8f32, 0.76f32, 0.74f32, 0.72f32, 0.68f32, 0.62f32]
+    let j: u64 = 0u64
+    while j < 6u64 {
+        notes.push(note_s(offs[j], mids[j], vels[j], 3.2f32, 0.5f32, -1.0f32, -1.0f32))
+        j += 1u64
+    }
+    parts.push(cue_notes("folk_harp", "at_s", 0.0f32, "strings", 0.0f32, 0.0f32, 1.2f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_cello_swell(mut parts: Vec<str>) {
+    let notes: Vec<str> = []
+    notes.push(note_s(0.0f32, 50.0f32, 0.82f32, 3.4f32, 0.4f32, 0.78f32, 0.32f32))
+    notes.push(note_s(0.0f32, 57.0f32, 0.55f32, 3.2f32, 0.36f32, 0.62f32, 0.32f32))
+    parts.push(cue_notes("bowed_cello", "at_s", 0.0f32, "strings", 0.0f32, 0.0f32, 1.2f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_choir_hit(mut parts: Vec<str>) {
+    let notes = chord_notes_s(0.0f32, [48.0f32, 55.0f32, 60.0f32, 64.0f32], 0.72f32, 0.03f32, 3.8f32, 0.42f32, 0.68f32, 0.35f32)
+    parts.push(cue_notes("choir_velvet_ooh", "at_s", 0.0f32, "choir", 0.0f32, 0.0f32, 1.4f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_trumpet_phrase(mut parts: Vec<str>) {
+    let notes: Vec<str> = []
+    notes.push(note_s(0.0f32, 62.0f32, 0.8f32, 0.9f32, 0.48f32, 0.78f32, 0.25f32))
+    notes.push(note_s(0.55f32, 65.0f32, 0.76f32, 0.8f32, 0.48f32, 0.76f32, 0.25f32))
+    notes.push(note_s(1.1f32, 69.0f32, 0.82f32, 1.4f32, 0.48f32, 0.8f32, 0.3f32))
+    parts.push(cue_notes("muted_trumpet", "at_s", 0.0f32, "horns", 0.0f32, 0.0f32, 1.2f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_brass_swell(mut parts: Vec<str>) {
+    let notes = chord_notes_s(0.0f32, [48.0f32, 55.0f32, 60.0f32, 64.0f32], 0.72f32, 0.03f32, 2.8f32, 0.45f32, 0.65f32, -1.0f32)
+    parts.push(cue_notes("brass_section", "at_s", 0.0f32, "horns", 0.0f32, 0.0f32, 1.4f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+}
+
+fn sched_single_drum(mut parts: Vec<str>, kit: str, piece: str, vel: f32, pan: f32) {
+    parts.push(cue_drum(kit, piece, "at_s", 0.0f32, vel, 0.0f32, pan, "drums"))
+}
+
+// ---- musical loop schedules (base_beat is 0 for loop 1, bars*4 for loop 2) ----
+
+fn sched_loop_strings(mut parts: Vec<str>, base: f32) {
+    let chords: [[f32; 6]; 4] = [
+        [45.0f32, 52.0f32, 55.0f32, 59.0f32, 60.0f32, 64.0f32],
+        [41.0f32, 48.0f32, 52.0f32, 57.0f32, 60.0f32, 64.0f32],
+        [48.0f32, 55.0f32, 59.0f32, 64.0f32, 67.0f32, 71.0f32],
+        [40.0f32, 47.0f32, 50.0f32, 55.0f32, 59.0f32, 62.0f32],
+    ]
+    let basses: [f32; 4] = [45.0f32, 41.0f32, 48.0f32, 40.0f32]
+    let bar: u64 = 0u64
+    while bar < 4u64 {
+        let at: f32 = base + bar.to_f32() * 4.0f32
+        let notes = chord_notes_b(at, chords[bar], 0.62f32, 0.02f32, 3.8f32, 0.42f32, 0.6f32, -1.0f32)
+        parts.push(cue_notes("vintage_string_ensemble", "at_beat", at, "strings", -2.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+        let bass_notes: Vec<str> = []
+        bass_notes.push(note_b(0.0f32, basses[bar], 0.55f32, 3.8f32, 0.3f32, -1.0f32, -1.0f32))
+        parts.push(cue_notes("warm_poly_pad", "at_beat", at, "pad", -8.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(bass_notes, ",")))
+        bar += 1u64
+    }
+    let shim: Vec<str> = []
+    shim.push(note_b(0.0f32, 69.0f32, 0.5f32, 7.5f32, 0.45f32, -1.0f32, -1.0f32))
+    shim.push(note_b(8.0f32, 72.0f32, 0.5f32, 7.5f32, 0.45f32, -1.0f32, -1.0f32))
+    parts.push(cue_notes("tape_strings", "at_beat", base, "shimmer", -10.0f32, 0.2f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(shim, ",")))
+}
+
+fn sched_loop_rhodes_boombap(mut parts: Vec<str>, base: f32) {
+    let chords: [[f32; 5]; 4] = [
+        [50.0f32, 57.0f32, 60.0f32, 64.0f32, 65.0f32],
+        [46.0f32, 53.0f32, 57.0f32, 62.0f32, 65.0f32],
+        [43.0f32, 50.0f32, 55.0f32, 58.0f32, 62.0f32],
+        [45.0f32, 52.0f32, 55.0f32, 59.0f32, 60.0f32],
+    ]
+    let roots: [f32; 4] = [38.0f32, 34.0f32, 31.0f32, 33.0f32]
+    let bar: u64 = 0u64
+    while bar < 4u64 {
+        let b: f32 = base + bar.to_f32() * 4.0f32
+        let stabs: [f32; 2] = [0.0f32, 2.5f32]
+        let dur: [f32; 2] = [1.2f32, 1.0f32]
+        let k: u64 = 0u64
+        while k < 2u64 {
+            let notes = chord_notes_b(b + stabs[k], chords[bar], 0.65f32, 0.02f32, dur[k], 0.45f32, -1.0f32, -1.0f32)
+            parts.push(cue_notes("rhodes_mk1", "at_beat", b + stabs[k], "keys", -2.0f32, 0.0f32, 0.0f32, "smoky_keys_bus", 0.35f32, 0.3f32, std.text.join(notes, ",")))
+            k += 1u64
+        }
+        let root: f32 = roots[bar]
+        parts.push(cue_note("upright_bass", "at_beat", b, root, 0.78f32, "dur_beat", nf(1.6f32), 0.35f32, -1.0f32, -1.0f32, "bass", -4.0f32, 0.0f32, "", 1.0f32, 0.0f32))
+        parts.push(cue_note("upright_bass", "at_beat", b + 2.5f32, root + 7.0f32, 0.72f32, "dur_beat", nf(1.2f32), 0.35f32, -1.0f32, -1.0f32, "bass", -4.0f32, 0.0f32, "", 1.0f32, 0.0f32))
+        parts.push(cue_note("upright_bass", "at_beat", b + 3.5f32, root + 12.0f32, 0.62f32, "dur_beat", nf(0.4f32), 0.35f32, -1.0f32, -1.0f32, "bass", -4.0f32, 0.0f32, "", 1.0f32, 0.0f32))
+        // Drums.
+        let kicks: [f32; 3] = [0.0f32, 1.5f32, 2.5f32]
+        let kvels: [f32; 3] = [0.95f32, 0.7f32, 0.82f32]
+        let d: u64 = 0u64
+        while d < 3u64 {
+            parts.push(cue_drum("lofi_dusty", "kick", "at_beat", b + kicks[d], kvels[d], -2.0f32, 0.0f32, "drums"))
+            d += 1u64
+        }
+        parts.push(cue_drum("lofi_dusty", "snare", "at_beat", b + 1.0f32, 0.88f32, -3.0f32, 0.0f32, "drums"))
+        parts.push(cue_drum("lofi_dusty", "snare", "at_beat", b + 3.0f32, 0.9f32, -3.0f32, 0.0f32, "drums"))
+        let h: u64 = 0u64
+        while h < 8u64 {
+            let beat: f32 = h.to_f32() * 0.5f32 + if h % 2u64 == 1u64 { 0.08f32 } else { 0.0f32 }
+            if !(h == 3u64 || h == 7u64) || bar % 2u64 == 0u64 {
+                let hv: f32 = if h % 2u64 == 1u64 { 0.55f32 } else { 0.68f32 }
+                parts.push(cue_drum("lofi_dusty", "hat_closed", "at_beat", b + beat, hv, -8.0f32, 0.2f32, "drums"))
+            }
+            h += 1u64
+        }
+        if bar == 3u64 {
+            parts.push(cue_drum("lofi_dusty", "snare", "at_beat", b + 3.5f32, 0.4f32, -5.0f32, 0.0f32, "drums"))
+        }
+        bar += 1u64
+    }
+}
+
+fn sched_loop_choir(mut parts: Vec<str>, base: f32) {
+    let chords: [[f32; 6]; 4] = [
+        [45.0f32, 52.0f32, 57.0f32, 60.0f32, 64.0f32, 69.0f32],
+        [41.0f32, 48.0f32, 53.0f32, 57.0f32, 60.0f32, 65.0f32],
+        [48.0f32, 55.0f32, 60.0f32, 64.0f32, 67.0f32, 72.0f32],
+        [43.0f32, 50.0f32, 55.0f32, 59.0f32, 62.0f32, 67.0f32],
+    ]
+    let bar: u64 = 0u64
+    while bar < 4u64 {
+        let at: f32 = base + bar.to_f32() * 4.0f32
+        let notes = chord_notes_b(at, chords[bar], 0.62f32, 0.015f32, 3.7f32, 0.38f32, 0.65f32, 0.35f32)
+        parts.push(cue_notes("choir_cathedral", "at_beat", at, "choir", -1.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+        let padn: Vec<str> = []
+        padn.push(note_b(0.0f32, chords[bar][0] + 12.0f32, 0.45f32, 3.8f32, 0.3f32, -1.0f32, -1.0f32))
+        parts.push(cue_notes("gran_frozen_choir", "at_beat", at, "pad", -12.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(padn, ",")))
+        bar += 1u64
+    }
+}
+
+fn sched_loop_glass_bells(mut parts: Vec<str>, base: f32) {
+    let chords: [[f32; 6]; 4] = [
+        [48.0f32, 55.0f32, 59.0f32, 64.0f32, 67.0f32, 72.0f32],
+        [45.0f32, 52.0f32, 55.0f32, 59.0f32, 60.0f32, 64.0f32],
+        [41.0f32, 48.0f32, 52.0f32, 57.0f32, 60.0f32, 64.0f32],
+        [43.0f32, 50.0f32, 55.0f32, 59.0f32, 62.0f32, 64.0f32],
+    ]
+    let mel: [[f32; 8]; 4] = [
+        [76.0f32, 79.0f32, 83.0f32, 88.0f32, 83.0f32, 79.0f32, 76.0f32, 72.0f32],
+        [72.0f32, 76.0f32, 79.0f32, 84.0f32, 81.0f32, 76.0f32, 72.0f32, 69.0f32],
+        [72.0f32, 77.0f32, 81.0f32, 84.0f32, 88.0f32, 84.0f32, 81.0f32, 77.0f32],
+        [74.0f32, 79.0f32, 83.0f32, 86.0f32, 83.0f32, 79.0f32, 74.0f32, 71.0f32],
+    ]
+    let bar: u64 = 0u64
+    while bar < 4u64 {
+        let b: f32 = base + bar.to_f32() * 4.0f32
+        let padn = chord_notes_b(b, chords[bar], 0.45f32, 0.02f32, 3.9f32, 0.35f32, -1.0f32, -1.0f32)
+        parts.push(cue_notes("wt_evolving_pad", "at_beat", b, "pad", -7.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(padn, ",")))
+        let k: u64 = 0u64
+        while k < 8u64 {
+            if !(k % 2u64 == 1u64 && bar % 2u64 == 1u64 && k > 3u64) {
+                let at: f32 = b + k.to_f32() * 0.5f32 + if k % 2u64 == 1u64 { 0.07f32 } else { 0.0f32 }
+                let v: f32 = if k % 2u64 == 1u64 { 0.55f32 } else { 0.65f32 }
+                let pan: f32 = if k % 2u64 == 1u64 { 0.25f32 } else { -0.2f32 }
+                parts.push(cue_note("celesta", "at_beat", at, mel[bar][k], v, "dur_beat", nf(0.9f32), 0.48f32, -1.0f32, -1.0f32, "bells", -4.0f32, pan, "cathedral_shimmer", 0.25f32, 0.6f32))
+            }
+            k += 1u64
+        }
+        bar += 1u64
+    }
+}
+
+fn sched_loop_horns(mut parts: Vec<str>, base: f32) {
+    let chords: [[f32; 5]; 4] = [
+        [50.0f32, 57.0f32, 60.0f32, 64.0f32, 65.0f32],
+        [50.0f32, 57.0f32, 60.0f32, 64.0f32, 65.0f32],
+        [43.0f32, 50.0f32, 55.0f32, 58.0f32, 62.0f32],
+        [45.0f32, 52.0f32, 55.0f32, 59.0f32, 64.0f32],
+    ]
+    let bar: u64 = 0u64
+    while bar < 4u64 {
+        let b: f32 = base + bar.to_f32() * 4.0f32
+        let stabs: [f32; 2] = [0.0f32, 2.0f32]
+        let k: u64 = 0u64
+        while k < 2u64 {
+            let gn = chord_notes_b(b + stabs[k], chords[bar], 0.6f32, 0.0f32, 1.4f32, 0.42f32, -1.0f32, -1.0f32)
+            parts.push(cue_notes("jazz_guitar", "at_beat", b + stabs[k], "guitar", -6.0f32, -0.25f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(gn, ",")))
+            k += 1u64
+        }
+        bar += 1u64
+    }
+    let tr_beat: [f32; 13] = [0.0f32, 1.5f32, 2.5f32, 3.5f32, 4.0f32, 6.0f32, 7.0f32, 8.0f32, 9.5f32, 10.5f32, 12.0f32, 13.0f32, 14.0f32]
+    let tr_midi: [f32; 13] = [62.0f32, 65.0f32, 64.0f32, 62.0f32, 60.0f32, 62.0f32, 65.0f32, 67.0f32, 65.0f32, 62.0f32, 60.0f32, 61.0f32, 62.0f32]
+    let tr_dur: [f32; 13] = [1.2f32, 0.8f32, 0.8f32, 1.5f32, 1.5f32, 0.9f32, 1.0f32, 1.2f32, 0.8f32, 1.4f32, 0.9f32, 0.9f32, 2.0f32]
+    let tr_vel: [f32; 13] = [0.8f32, 0.75f32, 0.72f32, 0.78f32, 0.7f32, 0.72f32, 0.78f32, 0.8f32, 0.74f32, 0.76f32, 0.72f32, 0.74f32, 0.78f32]
+    let j: u64 = 0u64
+    while j < 13u64 {
+        parts.push(cue_note("muted_trumpet", "at_beat", base + tr_beat[j], tr_midi[j], tr_vel[j], "dur_beat", nf(tr_dur[j]), 0.48f32, 0.78f32, 0.25f32, "horn", -3.0f32, 0.12f32, "", 1.0f32, 0.0f32))
+        j += 1u64
+    }
+    let bs_beat: [f32; 10] = [0.0f32, 1.5f32, 3.0f32, 4.0f32, 6.0f32, 8.0f32, 10.0f32, 12.0f32, 13.5f32, 15.0f32]
+    let bs_midi: [f32; 10] = [38.0f32, 41.0f32, 45.0f32, 38.0f32, 36.0f32, 43.0f32, 46.0f32, 45.0f32, 43.0f32, 41.0f32]
+    let k2: u64 = 0u64
+    while k2 < 10u64 {
+        let dur: f32 = if bs_beat[k2] == 1.5f32 || bs_beat[k2] == 13.5f32 { 0.6f32 } else { 1.1f32 }
+        parts.push(cue_note("upright_bass", "at_beat", base + bs_beat[k2], bs_midi[k2], 0.8f32, "dur_beat", nf(dur), 0.35f32, -1.0f32, -1.0f32, "bass", -3.0f32, 0.0f32, "", 1.0f32, 0.0f32))
+        k2 += 1u64
+    }
+    let bar2: u64 = 0u64
+    while bar2 < 4u64 {
+        let b: f32 = base + bar2.to_f32() * 4.0f32
+        let beats: [f32; 4] = [0.0f32, 1.0f32, 2.0f32, 3.0f32]
+        let k3: u64 = 0u64
+        while k3 < 4u64 {
+            parts.push(cue_drum("jazz_brush", "brush_sweep", "at_beat", b + beats[k3], 0.55f32, -10.0f32, 0.0f32, "drums"))
+            k3 += 1u64
+        }
+        let kickb: [f32; 3] = [0.0f32, 1.5f32, 2.0f32]
+        let kickv: [f32; 3] = [0.6f32, 0.4f32, 0.5f32]
+        let k4: u64 = 0u64
+        while k4 < 3u64 {
+            parts.push(cue_drum("jazz_brush", "kick", "at_beat", b + kickb[k4], kickv[k4], -6.0f32, 0.0f32, "drums"))
+            k4 += 1u64
+        }
+        parts.push(cue_drum("jazz_brush", "brush_tap", "at_beat", b + 1.0f32, 0.55f32, -6.0f32, 0.0f32, "drums"))
+        parts.push(cue_drum("jazz_brush", "brush_tap", "at_beat", b + 3.0f32, 0.58f32, -6.0f32, 0.0f32, "drums"))
+        bar2 += 1u64
+    }
+}
+
+fn sched_loop_dusty_drums(mut parts: Vec<str>, base: f32) {
+    let bar: u64 = 0u64
+    while bar < 4u64 {
+        let b: f32 = base + bar.to_f32() * 4.0f32
+        let kicks: [f32; 3] = [0.0f32, 1.5f32, 2.5f32]
+        let kvels: [f32; 3] = [0.98f32, 0.65f32, 0.85f32]
+        let d: u64 = 0u64
+        while d < 3u64 {
+            parts.push(cue_drum("lofi_dusty", "kick", "at_beat", b + kicks[d], kvels[d], -1.5f32, 0.0f32, "drums"))
+            d += 1u64
+        }
+        parts.push(cue_drum("lofi_dusty", "snare", "at_beat", b + 1.0f32, 0.9f32, -2.0f32, 0.0f32, "drums"))
+        parts.push(cue_drum("lofi_dusty", "snare", "at_beat", b + 3.0f32, 0.92f32, -2.0f32, 0.0f32, "drums"))
+        let h: u64 = 0u64
+        while h < 8u64 {
+            let beat: f32 = h.to_f32() * 0.5f32 + if h % 2u64 == 1u64 { 0.09f32 } else { 0.0f32 }
+            if !(h == 7u64 && bar % 2u64 == 0u64) {
+                let hv: f32 = if h % 2u64 == 1u64 { 0.58f32 } else { 0.72f32 }
+                parts.push(cue_drum("lofi_dusty", "hat_closed", "at_beat", b + beat, hv, -7.0f32, 0.22f32, "drums"))
+            }
+            h += 1u64
+        }
+        if bar == 1u64 || bar == 3u64 {
+            parts.push(cue_drum("lofi_dusty", "hat_open", "at_beat", b + 3.5f32, 0.5f32, -9.0f32, 0.22f32, "drums"))
+        }
+        if bar == 2u64 {
+            parts.push(cue_drum("lofi_dusty", "rimshot", "at_beat", b + 2.75f32, 0.55f32, -6.0f32, 0.0f32, "drums"))
+        }
+        if bar == 3u64 {
+            parts.push(cue_drum("lofi_dusty", "snare", "at_beat", b + 3.5f32, 0.38f32, -6.0f32, 0.0f32, "drums"))
+        }
+        bar += 1u64
+    }
+}
+
+fn sched_loop_gran(mut parts: Vec<str>, base: f32) {
+    let chords: [[f32; 6]; 4] = [
+        [45.0f32, 52.0f32, 55.0f32, 59.0f32, 60.0f32, 64.0f32],
+        [41.0f32, 48.0f32, 52.0f32, 57.0f32, 60.0f32, 64.0f32],
+        [48.0f32, 55.0f32, 59.0f32, 64.0f32, 67.0f32, 71.0f32],
+        [43.0f32, 50.0f32, 55.0f32, 58.0f32, 62.0f32, 65.0f32],
+    ]
+    let bar: u64 = 0u64
+    while bar < 4u64 {
+        let at: f32 = base + bar.to_f32() * 4.0f32
+        let notes = chord_notes_b(at, chords[bar], 0.55f32, 0.02f32, 3.8f32, 0.35f32, -1.0f32, -1.0f32)
+        parts.push(cue_notes("gran_cloud_pad", "at_beat", at, "cloud", -2.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+        let strn: Vec<str> = []
+        strn.push(note_b(0.0f32, chords[bar][0], 0.5f32, 3.8f32, 0.3f32, -1.0f32, -1.0f32))
+        strn.push(note_b(0.0f32, chords[bar][1], 0.45f32, 3.8f32, 0.3f32, -1.0f32, -1.0f32))
+        parts.push(cue_notes("dark_string_machine", "at_beat", at, "strings", -9.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(strn, ",")))
+        bar += 1u64
+    }
+}
+
+fn build_loop_cue(key: str, mut parts: Vec<str>, base: f32) -> bool {
+    if key == "loop_strings" { sched_loop_strings(mut parts, base); true }
+    else if key == "loop_rhodes_boombap" { sched_loop_rhodes_boombap(mut parts, base); true }
+    else if key == "loop_choir" { sched_loop_choir(mut parts, base); true }
+    else if key == "loop_glass_bells" { sched_loop_glass_bells(mut parts, base); true }
+    else if key == "loop_horns" { sched_loop_horns(mut parts, base); true }
+    else if key == "loop_dusty_drums" { sched_loop_dusty_drums(mut parts, base); true }
+    else if key == "loop_gran" { sched_loop_gran(mut parts, base); true }
+    else { false }
+}
+
+fn build_oneshot_cue(r: Recipe, mut parts: Vec<str>) -> bool {
+    let key = r.cue_key
+    if key == "felt_chord" { sched_felt_chord(mut parts); true }
+    else if key == "rhodes_chord" { sched_rhodes_chord(mut parts); true }
+    else if key == "wurli_stab" { sched_wurli_stab(mut parts); true }
+    else if key == "celesta_bells" { sched_celesta_bells(mut parts); true }
+    else if key == "music_box_lullaby" { sched_music_box_lullaby(mut parts); true }
+    else if key == "kalimba_pluck" { sched_kalimba_pluck(mut parts); true }
+    else if key == "harp_arp" { sched_harp_arp(mut parts); true }
+    else if key == "cello_swell" { sched_cello_swell(mut parts); true }
+    else if key == "choir_hit" { sched_choir_hit(mut parts); true }
+    else if key == "trumpet_phrase" { sched_trumpet_phrase(mut parts); true }
+    else if key == "brass_swell" { sched_brass_swell(mut parts); true }
+    else if key == "drum_kick" { sched_single_drum(mut parts, "lofi_dusty", "kick", 0.95f32, 0.0f32); true }
+    else if key == "drum_snare" { sched_single_drum(mut parts, "lofi_dusty", "snare", 0.92f32, 0.0f32); true }
+    else if key == "drum_hat" { sched_single_drum(mut parts, "lofi_dusty", "hat_closed", 0.8f32, -0.15f32); true }
+    else if key == "drum_clap" { sched_single_drum(mut parts, "boom_bap", "clap", 0.9f32, 0.06f32); true }
+    else if key == "drum_rim" { sched_single_drum(mut parts, "trip_hop", "rimshot", 0.82f32, 0.0f32); true }
+    else { false }
+}
+
+/// Build the full CueSheet JSON for a cue-rendered recipe. Loops are rendered
+/// for two full passes so the host can crossfade the continuation back into
+/// the loop start; one-shots use `duration_s`.
+pub fn build_cue_for(r: Recipe, rate: u32, seed: u64) -> Option<str> {
+    let parts: Vec<str> = []
+    let title = r.title
+    if r.kind == KIND_LOOP {
+        let beats: f32 = r.bars.to_f32() * 4.0f32
+        if !build_loop_cue(r.cue_key, mut parts, 0.0f32) { return .None }
+        if !build_loop_cue(r.cue_key, mut parts, beats) { return .None }
+        if !build_loop_cue(r.cue_key, mut parts, beats * 2.0f32) { return .None }
+        let one_loop_frames: u64 = loop_frames(rate, r.bpm, r.bars)
+        let duration_s: f64 = (one_loop_frames.to_f64() * 3.0) / rate.to_f64()
+        let lufs: f32 = if r.target_lufs > -60.0f32 { r.target_lufs } else { -16.0f32 }
+        return .Some(sheet_json(title, rate, r.bpm, duration_s, lufs, seed, r.master_fx, r.master_mix, parts))
+    }
+    if !build_oneshot_cue(r, mut parts) { return .None }
+    let bpm: f32 = if r.bpm > 0.0f32 { r.bpm } else { 80.0f32 }
+    let lufs: f32 = if r.target_lufs > -60.0f32 { r.target_lufs } else { -16.0f32 }
+    .Some(sheet_json(title, rate, bpm, r.duration_s.to_f64(), lufs, seed, r.master_fx, r.master_mix, parts))
+}
+
+/// CueSheet JSON for a grain source: a 6 s sustained root-octave tone at the
+/// grain engine's 49-cycle/8192 root (MIDI 48.142094 = 131.89087 Hz).
+fn build_grain_cue(key: str, rate: u32, seed: u64) -> Option<str> {
+    let id: str = if key == "grain_vox" {
+        "choir_cathedral"
+    } else if key == "grain_strings" {
+        "vintage_string_ensemble"
+    } else if key == "grain_glass" {
+        "bowed_glass"
+    } else {
+        return .None
+    }
+    let root_midi: f32 = 48.142094f32
+    let notes: Vec<str> = []
+    let mids: [f32; 3] = [root_midi, root_midi + 12.0f32, root_midi + 24.0f32]
+    let vels: [f32; 3] = [0.72f32, 0.56f32, 0.38f32]
+    let bright: f32 = 0.45f32
+    let pressure: f32 = 0.64f32
+    let place: f32 = -1.0f32
+    if key == "grain_strings" { bright = 0.42f32; pressure = 0.7f32 }
+    if key == "grain_glass" { bright = 0.45f32; pressure = 0.75f32 }
+    if key == "grain_vox" { place = 0.35f32 }
+    let j: u64 = 0u64
+    while j < 3u64 {
+        notes.push(note_s(0.0f32, mids[j], vels[j], 5.4f32, bright, pressure, place))
+        j += 1u64
+    }
+    let parts: Vec<str> = []
+    parts.push(cue_notes(id, "at_s", 0.0f32, "grain", 0.0f32, 0.0f32, 0.0f32, "", 1.0f32, 0.0f32, std.text.join(notes, ",")))
+    .Some(sheet_json("grain_${key}", rate, 60.0f32, 6.0, -16.0f32, seed, "", 1.0f32, parts))
+}
+
+pub fn build_grain_cue_for(g: GrainRecipe, rate: u32, seed: u64) -> Option<str> {
+    if g.renderer == RENDER_CUE {
+        build_grain_cue(g.cue_key, rate, seed)
+    } else {
+        .None
+    }
+}

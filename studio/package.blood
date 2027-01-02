@@ -1,0 +1,7 @@
+Package {
+    name: "studio"
+    version: "0.1.0"
+    entry: "studio.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+    test_caps: []
+}
