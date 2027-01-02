@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xFFFFFFFE",
+  "expected_value": "0x00000009",
+  "reason": "The comparison branch at 0x02000232 uses an unsigned <= (ble.rr) instead of a signed comparison. As a result -2 (0xFFFFFFFE) beats -5 and 3, and 9 is incorrectly treated as smaller; the signed maximum is 9 (0x00000009)."
+}

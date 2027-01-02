@@ -1,0 +1,8 @@
+{
+  "fault_pc": "0x02000170",
+  "deref_function_entry": "0x02000170",
+  "null_source_addr": "0x01c52008",
+  "null_source_function_entry": "0x020001a8",
+  "null_source_write_pc": "0x020001ce",
+  "reason": "Function 0x020001a8 calls the store helper at 0x020001ce to write 0 to 0x01c52008; later 0x0200017a loads that null value and forwards it through trampoline 0x020001e0 to 0x02000170, whose ld.w r0,[r0+0] reads address 0."
+}

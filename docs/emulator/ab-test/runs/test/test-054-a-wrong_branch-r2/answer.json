@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xfffffffe",
+  "expected_value": "0x00000009",
+  "reason": "The conditional branch at 0x02000232 performs an unsigned <= comparison, so negative candidates are treated as large unsigned values. This lets -2 replace the running maximum and causes +9 to be skipped. With signed comparison, +9 is the maximum."
+}

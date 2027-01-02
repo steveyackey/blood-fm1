@@ -1,0 +1,7 @@
+{
+  "culprit_pc": "0x02000170",
+  "misaligned_addr": "0x01c54001",
+  "reported_pc": "0x02000176",
+  "requester_function_entry": "0x020001b6",
+  "reason": "Function at 0x020001b6 loads r0=0x01c54001 and calls the 32-bit load helper at 0x02000170 (ld.w [r0]). The misaligned-access exception is delayed and delivered 7 instruction units later at 0x02000176; rets=0x020001c2 confirms the return address after the call in 0x020001b6."
+}

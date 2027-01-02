@@ -1,0 +1,29 @@
+{
+  "run_id": "test-055-b-misaligned-r1",
+  "phase": "test",
+  "practice": false,
+  "order": 55,
+  "arm": "b",
+  "task": "misaligned",
+  "repeat": 1,
+  "started_at": "2027-01-02T01:10:42.760315+00:00",
+  "duration_s": 56.618,
+  "status": "solved",
+  "solved": true,
+  "wrong": false,
+  "missing": false,
+  "usage": {
+    "input_tokens": 18679,
+    "output_tokens": 2057,
+    "cached_tokens": 432128,
+    "total_tokens": 20736,
+    "calls": 28,
+    "error_calls": 2
+  },
+  "exit_code": 0,
+  "timeout": false,
+  "answer_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-055-b-misaligned-r1/answer.json",
+  "log_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-055-b-misaligned-r1/agent.log",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agent": ""
+}

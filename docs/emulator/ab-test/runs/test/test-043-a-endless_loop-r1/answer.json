@@ -1,0 +1,8 @@
+{
+  "loop_function_entry": "0x02000200",
+  "loop_branch_pc": "0x0200020e",
+  "poll_addr": "0x01c53000",
+  "poll_mask": "0x00000001",
+  "poll_value": "0x00000000",
+  "reason": "Function 0x02000200 repeatedly loads the word at 0x01c53000 (via helper 0x02000180) and branches back with beq.and.ri at 0x0200020e while (value & 1) == 0; the word stays 0x00000000, so bit 0 is never set."
+}

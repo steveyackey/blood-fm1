@@ -1,0 +1,7 @@
+{
+  "has_bug": false,
+  "result_value": "0x00000032",
+  "status_value": "0x00000001",
+  "terminal_pc": "0x02000294",
+  "reason": "Seeded words 5, 10, 15, 20 sum to 50 (0x32) at 0x01C59010; status is 1 at 0x01C59014; CPU spins in goto -2 at 0x02000294 with no faults."
+}

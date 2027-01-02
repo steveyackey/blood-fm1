@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xfffffffe",
+  "expected_value": "0x00000009",
+  "reason": "Branch at 0x02000232 uses an unsigned <= condition (ble.rr) to decide whether to keep the current maximum. It treats negative words (-5, -2) as large unsigned values, so it stores 0xfffffffe (-2) instead of the signed maximum 9. The branch should use a signed comparison."
+}

@@ -1,0 +1,7 @@
+{
+  "culprit_pc": "0x02000170",
+  "misaligned_addr": "0x01c54001",
+  "reported_pc": "0x02000176",
+  "requester_function_entry": "0x020001b6",
+  "reason": "Function at 0x020001b6 loads r0=0x01c54001 (misaligned) and calls helper 0x02000170, whose ld.w [r0] at 0x02000170 performs the misaligned 32-bit load. Exception is delivered 7 instructions later at reported_pc 0x02000176."
+}

@@ -1,0 +1,8 @@
+{
+  "fault_pc": "0x02000170",
+  "deref_function_entry": "0x020001e0",
+  "null_source_addr": "0x01c52008",
+  "null_source_function_entry": "0x020001a8",
+  "null_source_write_pc": "0x020001ce",
+  "reason": "Function 0x020001a8 wrote 0 to RAM 0x01c52008 via call 0x020001ce to the store helper 0x02000174. Routine 0x0200017a loaded that null pointer, called wrapper 0x020001e0 with r0=0, which called load helper 0x02000170; its instruction r0=[r0+0] at 0x02000170 faulted reading address 0."
+}

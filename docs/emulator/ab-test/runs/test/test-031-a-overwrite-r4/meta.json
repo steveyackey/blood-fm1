@@ -1,0 +1,29 @@
+{
+  "run_id": "test-031-a-overwrite-r4",
+  "phase": "test",
+  "practice": false,
+  "order": 31,
+  "arm": "a",
+  "task": "overwrite",
+  "repeat": 4,
+  "started_at": "2027-01-02T00:51:36.429709+00:00",
+  "duration_s": 42.332,
+  "status": "solved",
+  "solved": true,
+  "wrong": false,
+  "missing": false,
+  "usage": {
+    "input_tokens": 19385,
+    "output_tokens": 1764,
+    "cached_tokens": 189696,
+    "total_tokens": 21149,
+    "calls": 16,
+    "error_calls": 0
+  },
+  "exit_code": 0,
+  "timeout": false,
+  "answer_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-031-a-overwrite-r4/answer.json",
+  "log_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-031-a-overwrite-r4/agent.log",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agent": ""
+}

@@ -1,0 +1,7 @@
+{
+  "culprit_pc": "0x02000170",
+  "misaligned_addr": "0x01c54001",
+  "reported_pc": "0x02000176",
+  "requester_function_entry": "0x020001b6",
+  "reason": "The ld.w at 0x02000170 (helper entry 0x02000170) loaded from 0x01c54001, computed and passed in r0 by the function at 0x020001b6. The exception remained pending while execution continued through 0x02000172, 0x020001c2, 0x020001c4, 0x020001c6, 0x020001ca, 0x020001d0, and 0x02000174, and was delivered with reported PC 0x02000176."
+}

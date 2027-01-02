@@ -1,0 +1,8 @@
+{
+  "loop_function_entry": "0x02000200",
+  "loop_branch_pc": "0x0200020E",
+  "poll_addr": "0x01C53000",
+  "poll_mask": "0x00000001",
+  "poll_value": "0x00000000",
+  "reason": "Function at 0x02000200 polls the word at 0x01C53000 and loops at 0x0200020E while bit 0 is clear ((r0 & 1) == 0). The word is 0x00000000 and never changes, so the branch at 0x0200020E always returns to 0x02000208."
+}

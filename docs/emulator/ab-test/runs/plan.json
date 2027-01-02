@@ -1,45 +1,549 @@
 {
   "order_seed": 20270101,
   "pilot_seed": 20270102,
-  "phase": "pilot",
+  "phase": "test",
   "model": "opencode-go/deepseek-v4.1-flash",
   "agent": "",
   "runs": [
     {
-      "phase": "pilot",
-      "practice": true,
+      "phase": "test",
+      "practice": false,
       "arm": "b",
-      "task": "practice_wrong_offset",
+      "task": "no_bug",
       "repeat": 2,
       "order": 1,
-      "run_id": "pilot-001-b-practice_wrong_offset-r2"
+      "run_id": "test-001-b-no_bug-r2"
     },
     {
-      "phase": "pilot",
-      "practice": true,
-      "arm": "b",
-      "task": "practice_wrong_offset",
-      "repeat": 1,
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "endless_loop",
+      "repeat": 3,
       "order": 2,
-      "run_id": "pilot-002-b-practice_wrong_offset-r1"
+      "run_id": "test-002-a-endless_loop-r3"
     },
     {
-      "phase": "pilot",
-      "practice": true,
+      "phase": "test",
+      "practice": false,
       "arm": "a",
-      "task": "practice_wrong_offset",
-      "repeat": 1,
+      "task": "misaligned",
+      "repeat": 4,
       "order": 3,
-      "run_id": "pilot-003-a-practice_wrong_offset-r1"
+      "run_id": "test-003-a-misaligned-r4"
     },
     {
-      "phase": "pilot",
-      "practice": true,
-      "arm": "a",
-      "task": "practice_wrong_offset",
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "endless_loop",
       "repeat": 2,
       "order": 4,
-      "run_id": "pilot-004-a-practice_wrong_offset-r2"
+      "run_id": "test-004-b-endless_loop-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "no_bug",
+      "repeat": 1,
+      "order": 5,
+      "run_id": "test-005-b-no_bug-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "overwrite",
+      "repeat": 1,
+      "order": 6,
+      "run_id": "test-006-b-overwrite-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "crash_null",
+      "repeat": 4,
+      "order": 7,
+      "run_id": "test-007-b-crash_null-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "overwrite",
+      "repeat": 3,
+      "order": 8,
+      "run_id": "test-008-b-overwrite-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "overwrite",
+      "repeat": 2,
+      "order": 9,
+      "run_id": "test-009-b-overwrite-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "overwrite",
+      "repeat": 1,
+      "order": 10,
+      "run_id": "test-010-a-overwrite-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "endless_loop",
+      "repeat": 1,
+      "order": 11,
+      "run_id": "test-011-b-endless_loop-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "overwrite",
+      "repeat": 5,
+      "order": 12,
+      "run_id": "test-012-a-overwrite-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "wrong_branch",
+      "repeat": 3,
+      "order": 13,
+      "run_id": "test-013-b-wrong_branch-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "wrong_branch",
+      "repeat": 1,
+      "order": 14,
+      "run_id": "test-014-a-wrong_branch-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "misaligned",
+      "repeat": 4,
+      "order": 15,
+      "run_id": "test-015-b-misaligned-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "crash_null",
+      "repeat": 1,
+      "order": 16,
+      "run_id": "test-016-b-crash_null-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "no_bug",
+      "repeat": 4,
+      "order": 17,
+      "run_id": "test-017-b-no_bug-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "endless_loop",
+      "repeat": 3,
+      "order": 18,
+      "run_id": "test-018-b-endless_loop-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "crash_null",
+      "repeat": 3,
+      "order": 19,
+      "run_id": "test-019-a-crash_null-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "wrong_branch",
+      "repeat": 4,
+      "order": 20,
+      "run_id": "test-020-a-wrong_branch-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "misaligned",
+      "repeat": 1,
+      "order": 21,
+      "run_id": "test-021-a-misaligned-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "misaligned",
+      "repeat": 3,
+      "order": 22,
+      "run_id": "test-022-b-misaligned-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "endless_loop",
+      "repeat": 4,
+      "order": 23,
+      "run_id": "test-023-a-endless_loop-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "wrong_branch",
+      "repeat": 5,
+      "order": 24,
+      "run_id": "test-024-b-wrong_branch-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "crash_null",
+      "repeat": 2,
+      "order": 25,
+      "run_id": "test-025-a-crash_null-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "crash_null",
+      "repeat": 5,
+      "order": 26,
+      "run_id": "test-026-a-crash_null-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "overwrite",
+      "repeat": 2,
+      "order": 27,
+      "run_id": "test-027-a-overwrite-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "wrong_branch",
+      "repeat": 5,
+      "order": 28,
+      "run_id": "test-028-a-wrong_branch-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "misaligned",
+      "repeat": 3,
+      "order": 29,
+      "run_id": "test-029-a-misaligned-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "crash_null",
+      "repeat": 2,
+      "order": 30,
+      "run_id": "test-030-b-crash_null-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "overwrite",
+      "repeat": 4,
+      "order": 31,
+      "run_id": "test-031-a-overwrite-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "wrong_branch",
+      "repeat": 2,
+      "order": 32,
+      "run_id": "test-032-b-wrong_branch-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "crash_null",
+      "repeat": 4,
+      "order": 33,
+      "run_id": "test-033-a-crash_null-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "misaligned",
+      "repeat": 5,
+      "order": 34,
+      "run_id": "test-034-b-misaligned-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "wrong_branch",
+      "repeat": 1,
+      "order": 35,
+      "run_id": "test-035-b-wrong_branch-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "crash_null",
+      "repeat": 5,
+      "order": 36,
+      "run_id": "test-036-b-crash_null-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "misaligned",
+      "repeat": 2,
+      "order": 37,
+      "run_id": "test-037-a-misaligned-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "no_bug",
+      "repeat": 5,
+      "order": 38,
+      "run_id": "test-038-a-no_bug-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "overwrite",
+      "repeat": 5,
+      "order": 39,
+      "run_id": "test-039-b-overwrite-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "endless_loop",
+      "repeat": 4,
+      "order": 40,
+      "run_id": "test-040-b-endless_loop-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "overwrite",
+      "repeat": 4,
+      "order": 41,
+      "run_id": "test-041-b-overwrite-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "no_bug",
+      "repeat": 3,
+      "order": 42,
+      "run_id": "test-042-b-no_bug-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "endless_loop",
+      "repeat": 1,
+      "order": 43,
+      "run_id": "test-043-a-endless_loop-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "no_bug",
+      "repeat": 3,
+      "order": 44,
+      "run_id": "test-044-a-no_bug-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "misaligned",
+      "repeat": 2,
+      "order": 45,
+      "run_id": "test-045-b-misaligned-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "crash_null",
+      "repeat": 3,
+      "order": 46,
+      "run_id": "test-046-b-crash_null-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "endless_loop",
+      "repeat": 5,
+      "order": 47,
+      "run_id": "test-047-b-endless_loop-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "overwrite",
+      "repeat": 3,
+      "order": 48,
+      "run_id": "test-048-a-overwrite-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "misaligned",
+      "repeat": 5,
+      "order": 49,
+      "run_id": "test-049-a-misaligned-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "crash_null",
+      "repeat": 1,
+      "order": 50,
+      "run_id": "test-050-a-crash_null-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "wrong_branch",
+      "repeat": 4,
+      "order": 51,
+      "run_id": "test-051-b-wrong_branch-r4"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "wrong_branch",
+      "repeat": 3,
+      "order": 52,
+      "run_id": "test-052-a-wrong_branch-r3"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "endless_loop",
+      "repeat": 2,
+      "order": 53,
+      "run_id": "test-053-a-endless_loop-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "wrong_branch",
+      "repeat": 2,
+      "order": 54,
+      "run_id": "test-054-a-wrong_branch-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "misaligned",
+      "repeat": 1,
+      "order": 55,
+      "run_id": "test-055-b-misaligned-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "endless_loop",
+      "repeat": 5,
+      "order": 56,
+      "run_id": "test-056-a-endless_loop-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "no_bug",
+      "repeat": 2,
+      "order": 57,
+      "run_id": "test-057-a-no_bug-r2"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "no_bug",
+      "repeat": 1,
+      "order": 58,
+      "run_id": "test-058-a-no_bug-r1"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "b",
+      "task": "no_bug",
+      "repeat": 5,
+      "order": 59,
+      "run_id": "test-059-b-no_bug-r5"
+    },
+    {
+      "phase": "test",
+      "practice": false,
+      "arm": "a",
+      "task": "no_bug",
+      "repeat": 4,
+      "order": 60,
+      "run_id": "test-060-a-no_bug-r4"
     }
   ]
 }

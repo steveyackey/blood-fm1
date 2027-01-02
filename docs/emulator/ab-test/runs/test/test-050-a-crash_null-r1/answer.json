@@ -1,0 +1,8 @@
+{
+  "fault_pc": "0x02000170",
+  "deref_function_entry": "0x020001e0",
+  "null_source_addr": "0x01c52008",
+  "null_source_function_entry": "0x020001a8",
+  "null_source_write_pc": "0x020001ce",
+  "reason": "Init routine 0x020001a8 calls the store helper at 0x020001ce with r0=0x01c52008 and r1=0, leaving a null pointer at 0x01c52008. Worker 0x0200017a loads that null pointer and calls deref routine 0x020001e0, which calls the load helper 0x02000170 with r0=0; instruction 0x02000170 (r0 = [r0+0]) faults on address 0x00000000."
+}

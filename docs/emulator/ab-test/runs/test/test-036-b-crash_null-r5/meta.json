@@ -1,0 +1,29 @@
+{
+  "run_id": "test-036-b-crash_null-r5",
+  "phase": "test",
+  "practice": false,
+  "order": 36,
+  "arm": "b",
+  "task": "crash_null",
+  "repeat": 5,
+  "started_at": "2027-01-02T00:55:38.059758+00:00",
+  "duration_s": 64.93,
+  "status": "solved",
+  "solved": true,
+  "wrong": false,
+  "missing": false,
+  "usage": {
+    "input_tokens": 11723,
+    "output_tokens": 1159,
+    "cached_tokens": 107008,
+    "total_tokens": 12882,
+    "calls": 10,
+    "error_calls": 0
+  },
+  "exit_code": 0,
+  "timeout": false,
+  "answer_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-036-b-crash_null-r5/answer.json",
+  "log_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-036-b-crash_null-r5/agent.log",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agent": ""
+}

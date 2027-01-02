@@ -1,0 +1,8 @@
+{
+  "loop_function_entry": "0x02000200",
+  "loop_branch_pc": "0x0200020e",
+  "poll_addr": "0x01c53000",
+  "poll_mask": "0x00000001",
+  "poll_value": "0x00000000",
+  "reason": "Function 0x02000200 repeatedly calls the load helper at 0x02000180 to read status at 0x01c53000 and returns to the same loop via the conditional branch at 0x0200020e when (r0 & 1) == 0. The word at 0x01c53000 stays 0x00000000 (the init code wrote 0 there and 1 to the adjacent word at 0x01c53004), so bit 0 never becomes set and the loop never exits."
+}

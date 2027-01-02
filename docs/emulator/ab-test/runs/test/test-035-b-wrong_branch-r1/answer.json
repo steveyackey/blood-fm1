@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xfffffffe",
+  "expected_value": "0x00000009",
+  "reason": "The max-finding loop's comparison branch at 0x02000232 (ble.rr in function 0x02000200) uses an unsigned comparison instead of signed: it treats -5 (0xfffffffb) as greater than 0, stores -5, later stores -2 and treats 9 as not greater than 0xfffffffe, so the result is -2 instead of the signed maximum 9."
+}

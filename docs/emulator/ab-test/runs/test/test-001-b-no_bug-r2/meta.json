@@ -1,0 +1,29 @@
+{
+  "run_id": "test-001-b-no_bug-r2",
+  "phase": "test",
+  "practice": false,
+  "order": 1,
+  "arm": "b",
+  "task": "no_bug",
+  "repeat": 2,
+  "started_at": "2027-01-02T00:29:44.583709+00:00",
+  "duration_s": 20.355,
+  "status": "solved",
+  "solved": true,
+  "wrong": false,
+  "missing": false,
+  "usage": {
+    "input_tokens": 14324,
+    "output_tokens": 875,
+    "cached_tokens": 64000,
+    "total_tokens": 15199,
+    "calls": 10,
+    "error_calls": 0
+  },
+  "exit_code": 0,
+  "timeout": false,
+  "answer_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-001-b-no_bug-r2/answer.json",
+  "log_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-001-b-no_bug-r2/agent.log",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agent": ""
+}

@@ -1,0 +1,29 @@
+{
+  "run_id": "test-020-a-wrong_branch-r4",
+  "phase": "test",
+  "practice": false,
+  "order": 20,
+  "arm": "a",
+  "task": "wrong_branch",
+  "repeat": 4,
+  "started_at": "2027-01-02T00:43:21.135776+00:00",
+  "duration_s": 54.402,
+  "status": "solved",
+  "solved": true,
+  "wrong": false,
+  "missing": false,
+  "usage": {
+    "input_tokens": 17119,
+    "output_tokens": 1147,
+    "cached_tokens": 145664,
+    "total_tokens": 18266,
+    "calls": 14,
+    "error_calls": 0
+  },
+  "exit_code": 0,
+  "timeout": false,
+  "answer_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-020-a-wrong_branch-r4/answer.json",
+  "log_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-020-a-wrong_branch-r4/agent.log",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agent": ""
+}

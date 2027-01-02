@@ -1,0 +1,9 @@
+{
+  "corrupted_addr": "0x01c57010",
+  "expected_value": "0x000000a0",
+  "written_value": "0x00000000",
+  "writer_function_entry": "0x02000200",
+  "writer_call_pc": "0x0200021a",
+  "store_pc": "0x02000184",
+  "reason": "The checksum routine at 0x020001c0 sums the four log words at 0x01c57020..0x01c5702c and stores 0xa0 at 0x01c57010 (call at 0x020001f2, store via helper 0x02000184). The log-clearing routine at 0x02000200 clears five words from 0x01c57000 (loop uses <= with count*4 = 0x10), so its final iteration calls the 0x02000184 store at 0x0200021a with r0=0x01c57010 and r1=0, replacing the checksum with 0."
+}

@@ -1,0 +1,9 @@
+{
+  "corrupted_addr": "0x01c57010",
+  "expected_value": "0x000000a0",
+  "written_value": "0x00000000",
+  "writer_function_entry": "0x02000200",
+  "writer_call_pc": "0x0200021a",
+  "store_pc": "0x02000184",
+  "reason": "Checksum routine at 0x020001c0 writes 0x000000a0 to 0x01c57010. The log-clearing loop at 0x02000200 computes end = count*4 = 16 and uses a <= comparison, so it also zeroes offset 16 (0x01c57010) via the store helper at 0x02000184."
+}

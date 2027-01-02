@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xFFFFFFFE",
+  "expected_value": "0x00000009",
+  "reason": "The loop's max-comparison branch at 0x02000232 tests the candidate and current max with an unsigned <= condition (ble.rr encoded/behaving unsigned), so negative candidates are treated as large. With inputs -5, 3, -2, 9 it stores -2 (0xFFFFFFFE) instead of the signed maximum 9. At the branch, r7=0xFFFFFFFB (-5) and r0=0 were not skipped even though -5 <= 0 in signed arithmetic."
+}

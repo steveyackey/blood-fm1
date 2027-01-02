@@ -1,0 +1,9 @@
+{
+  "corrupted_addr": "0x01c57010",
+  "expected_value": "0x000000a0",
+  "written_value": "0x00000000",
+  "writer_function_entry": "0x02000200",
+  "writer_call_pc": "0x0200021a",
+  "store_pc": "0x02000184",
+  "reason": "The checksum routine at 0x020001c0 sums four words (16+32+48+64 = 0xA0) and stores the result at 0x01c57010. The later zero/clear routine entered at 0x02000200 loops r5 from 0 through 0x10 inclusive and calls the word-store helper at 0x02000184 with r0=0x01c57010 and r1=0, overwriting the checksum with 0."
+}

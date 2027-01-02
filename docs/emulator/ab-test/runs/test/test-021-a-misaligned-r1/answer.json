@@ -1,0 +1,7 @@
+{
+  "culprit_pc": "0x02000170",
+  "misaligned_addr": "0x01c54001",
+  "reported_pc": "0x02000176",
+  "requester_function_entry": "0x020001b6",
+  "reason": "The ld.w at 0x02000170 loaded from r0=0x01c54001 (misaligned) and the exception was delivered late at 0x02000176. r0 was set to 0x01c54001 by the function starting at 0x020001b6, which called the load helper at 0x02000170 from 0x020001be (return address/rets 0x020001c2)."
+}

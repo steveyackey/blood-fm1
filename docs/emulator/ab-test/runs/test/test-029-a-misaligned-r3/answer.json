@@ -1,0 +1,7 @@
+{
+  "culprit_pc": "0x02000170",
+  "misaligned_addr": "0x01c54001",
+  "reported_pc": "0x02000176",
+  "requester_function_entry": "0x020001b6",
+  "reason": "Function at 0x020001b6 loads immediate r0=0x01c54001 and calls load helper at 0x02000170 (call at 0x020001be), whose ld.w accesses the odd address; the misaligned-32 exception is delivered late at reported PC 0x02000176."
+}

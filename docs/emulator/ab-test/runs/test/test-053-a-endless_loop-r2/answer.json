@@ -1,0 +1,8 @@
+{
+  "loop_function_entry": "0x02000200",
+  "loop_branch_pc": "0x0200020e",
+  "poll_addr": "0x01c53000",
+  "poll_mask": "0x00000001",
+  "poll_value": "0x00000000",
+  "reason": "Function 0x02000200 loads r0=0x01c53000 and calls 0x02000180 (r0=[r0+0]), then at 0x0200020e executes `if ((r0 & 1) == 0) goto -10`, looping back to 0x02000208/0x0200020a. The status word at 0x01c53000 is 0x00000000 and never changes, so bit 0 (mask 1) stays clear and the branch always repeats."
+}

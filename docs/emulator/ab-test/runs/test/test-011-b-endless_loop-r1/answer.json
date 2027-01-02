@@ -1,0 +1,8 @@
+{
+  "loop_function_entry": "0x02000200",
+  "loop_branch_pc": "0x0200020e",
+  "poll_addr": "0x01c53000",
+  "poll_mask": "0x00000001",
+  "poll_value": "0x00000000",
+  "reason": "Function at 0x02000200 loads r4=0x01c53000, then repeatedly loads the 32-bit status word at 0x01c53000 and tests bit 0. The conditional branch at 0x0200020e (if (r0 & 1) == 0 goto 0x02000208) repeats the poll forever because the status word at 0x01c53000 remains 0x00000000."
+}

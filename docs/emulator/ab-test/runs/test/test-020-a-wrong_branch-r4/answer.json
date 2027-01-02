@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xfffffffe",
+  "expected_value": "0x00000009",
+  "reason": "At 0x02000232 the branch after loading the current element and running best performs an unsigned <= comparison (r7 <= r0) instead of a signed comparison. With inputs -5, 3, -2, 9 it stores -5, skips 3, stores -2, and skips 9, leaving 0xfffffffe (-2) instead of the signed maximum 9."
+}

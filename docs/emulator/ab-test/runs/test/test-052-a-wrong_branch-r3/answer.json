@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xfffffffe",
+  "expected_value": "0x00000009",
+  "reason": "The four signed inputs at 0x01c58000 are -5, 3, -2, 9. The comparison branch at 0x02000232 in the max routine (entry 0x02000200) uses an unsigned condition instead of signed, so negatives (-5, then -2) are treated as larger than positive values. It stores -2 (0xfffffffe) instead of the signed maximum 9 (0x00000009)."
+}

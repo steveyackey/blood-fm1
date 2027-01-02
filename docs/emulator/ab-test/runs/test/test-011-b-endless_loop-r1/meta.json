@@ -1,0 +1,29 @@
+{
+  "run_id": "test-011-b-endless_loop-r1",
+  "phase": "test",
+  "practice": false,
+  "order": 11,
+  "arm": "b",
+  "task": "endless_loop",
+  "repeat": 1,
+  "started_at": "2027-01-02T00:37:00.696531+00:00",
+  "duration_s": 17.362,
+  "status": "solved",
+  "solved": true,
+  "wrong": false,
+  "missing": false,
+  "usage": {
+    "input_tokens": 13397,
+    "output_tokens": 972,
+    "cached_tokens": 81408,
+    "total_tokens": 14369,
+    "calls": 11,
+    "error_calls": 2
+  },
+  "exit_code": 0,
+  "timeout": false,
+  "answer_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-011-b-endless_loop-r1/answer.json",
+  "log_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/test/test-011-b-endless_loop-r1/agent.log",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agent": ""
+}

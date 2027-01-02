@@ -1,0 +1,9 @@
+{
+  "corrupted_addr": "0x01c57010",
+  "expected_value": "0x000000a0",
+  "written_value": "0x00000000",
+  "writer_function_entry": "0x02000200",
+  "writer_call_pc": "0x0200021a",
+  "store_pc": "0x02000184",
+  "reason": "The checksum routine (0x020001c0) sums the four log values 16+32+48+64 = 0xA0 and stores it at 0x01c57010 via the store helper at 0x02000184. The log-clear routine (0x02000200) sets r4 = count<<2 = 16 and loops with 'if (r5 <= r4)', so it performs a fifth store at base 0x01c57000 + 16 = 0x01c57010, writing 0 over the checksum."
+}

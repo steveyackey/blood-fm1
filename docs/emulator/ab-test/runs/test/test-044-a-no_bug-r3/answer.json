@@ -1,0 +1,7 @@
+{
+  "has_bug": false,
+  "result_value": "0x00000032",
+  "status_value": "0x00000001",
+  "terminal_pc": "0x02000294",
+  "reason": "The routine seeds four unsigned words (5, 10, 15, 20) at 0x01C59000..0x01C5900C, sums them into 0x01C59010 yielding 0x32 (50), sets status at 0x01C59014 to 1, and spins at 0x02000294 (goto -2 self-loop) with no faults or exceptions."
+}

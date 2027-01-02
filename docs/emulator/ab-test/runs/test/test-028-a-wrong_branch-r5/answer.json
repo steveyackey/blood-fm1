@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xfffffffe",
+  "expected_value": "0x00000009",
+  "reason": "The max routine at 0x02000200 compares the current element r7 against the accumulator r0 with the branch at 0x02000232 (form ble.rr). At runtime with r7=0xfffffffb (-5) and r0=0 the condition evaluates as an unsigned comparison (branch not taken), so negative words are treated as huge unsigned values. Over [-5, 3, -2, 9] the computed/stored result is 0xfffffffe (-2) at 0x01c58010/0x01c58014, whereas the signed maximum is 9 (0x00000009)."
+}

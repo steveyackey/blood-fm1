@@ -1,0 +1,9 @@
+{
+  "corrupted_addr": "0x01c57010",
+  "expected_value": "0x000000a0",
+  "written_value": "0x00000000",
+  "writer_function_entry": "0x02000200",
+  "writer_call_pc": "0x0200021a",
+  "store_pc": "0x02000184",
+  "reason": "The checksum routine at 0x020001c0 stores the checksum 0xa0 at 0x01c57010. The log-clear routine at 0x02000200 loops with r5 <= count*4 (ble at 0x02000220), so it clears one word too many: word index 4 at 0x01c57010. It calls the store helper 0x02000184 with address 0x01c57010 and value 0 via the call at 0x0200021a, overwriting the checksum with 0."
+}

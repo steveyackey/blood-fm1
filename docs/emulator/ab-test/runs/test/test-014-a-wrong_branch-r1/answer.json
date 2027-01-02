@@ -1,0 +1,7 @@
+{
+  "branch_pc": "0x02000232",
+  "branch_function_entry": "0x02000200",
+  "stored_value": "0xFFFFFFFE",
+  "expected_value": "0x00000009",
+  "reason": "The max-finding routine compares current value r7 against stored result r0 with an unsigned <= branch at 0x02000232. Thus -5 (0xFFFFFFFB) is treated as greater than 0 and stored, then -2 (0xFFFFFFFE) replaces it, instead of selecting the signed maximum 9."
+}

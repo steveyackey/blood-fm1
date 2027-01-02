@@ -1,0 +1,8 @@
+{
+  "fault_pc": "0x02000170",
+  "deref_function_entry": "0x020001e0",
+  "null_source_addr": "0x01c52008",
+  "null_source_function_entry": "0x020001a8",
+  "null_source_write_pc": "0x020001ce",
+  "reason": "Function 0x020001a8 (config init) calls the store helper at 0x02000174 via the call at 0x020001ce with r0=0x01c52008 and r1=0, storing a null pointer into RAM at 0x01c52008. Later 0x0200017a loads that value (0) from 0x01c52008 and passes it to the deref wrapper at 0x020001e0, which calls the load helper at 0x02000170; the ld.w r0=[r0] at 0x02000170 then dereferences address 0x00000000."
+}

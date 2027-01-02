@@ -1,0 +1,7 @@
+{
+  "has_bug": false,
+  "result_value": "0x00000032",
+  "status_value": "0x00000001",
+  "terminal_pc": "0x02000294",
+  "reason": "Firmware seeds words 5, 10, 15, 20, sums them to 50 (0x32) into 0x01C59010, sets status at 0x01C59014 to 1, then spins at 0x02000294 (goto -2). No faults or exceptions."
+}

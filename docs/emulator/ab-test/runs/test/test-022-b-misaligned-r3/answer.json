@@ -1,0 +1,7 @@
+{
+  "culprit_pc": "0x02000170",
+  "misaligned_addr": "0x01c54001",
+  "reported_pc": "0x02000176",
+  "requester_function_entry": "0x020001b6",
+  "reason": "Function at 0x020001b6 loads constant 0x01c54001 into r0 and calls the ld.w helper at 0x02000170, which performs the misaligned 32-bit load [r0+0]. The exception is delivered later at 0x02000176 (rts after the subsequent st.w), seven instructions after the load."
+}

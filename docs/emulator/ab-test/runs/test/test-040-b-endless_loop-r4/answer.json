@@ -1,0 +1,8 @@
+{
+  "loop_function_entry": "0x02000200",
+  "loop_branch_pc": "0x0200020e",
+  "poll_addr": "0x01c53000",
+  "poll_mask": "0x00000001",
+  "poll_value": "0x00000000",
+  "reason": "Function 0x02000200 repeatedly loads the word at 0x01c53000 (initialized to 0) and branches back to 0x02000208 while (value & 1) == 0; nothing ever sets bit 0."
+}

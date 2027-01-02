@@ -1,0 +1,8 @@
+{
+  "loop_function_entry": "0x02000200",
+  "loop_branch_pc": "0x0200020e",
+  "poll_addr": "0x01c53000",
+  "poll_mask": "0x00000001",
+  "poll_value": "0x00000000",
+  "reason": "The function at 0x02000200 repeatedly loads the status word from 0x01c53000 via the helper at 0x02000180 and branches back to 0x02000208 while (r0 & 1) == 0. The word remains 0x00000000, so bit 0 is never set and the wait never completes."
+}

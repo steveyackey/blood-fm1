@@ -1,0 +1,8 @@
+{
+  "fault_pc": "0x02000170",
+  "deref_function_entry": "0x02000170",
+  "null_source_addr": "0x01c52008",
+  "null_source_function_entry": "0x020001a8",
+  "null_source_write_pc": "0x020001ce",
+  "reason": "Init routine 0x020001a8 zeroes the word at 0x01c52008 via the store helper call at 0x020001ce. Routine 0x0200017a later loads that null pointer from 0x01c52008 and passes it through 0x020001e0 to the load helper at 0x02000170, where ld.w [r0+0] at 0x02000170 dereferences 0x00000000."
+}
