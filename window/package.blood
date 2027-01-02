@@ -1,0 +1,15 @@
+Package {
+    name: "window"
+    version: "0.1.0"
+    entry: "window.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Clock]
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "emulator", caps: [.Env, .Fs, .Process, .Stdio] }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "board" }
+        Dep { name: "cpu" }
+        Dep { name: "chip" }
+    ]
+}

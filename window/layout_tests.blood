@@ -1,0 +1,348 @@
+namespace window
+
+fn assert_near(a: f32, b: f32, eps: f32) {
+    let d: f32 = a - b
+    let ad: f32 = if d < 0.0f32 { 0.0f32 - d } else { d }
+    assert ad <= eps
+}
+
+test "panel has 41 controls, 27 keys, 14 buttons and 7 encoders" {
+    assert CONTROLS.len() == 41u64
+    assert ENCODERS.len() == 7u64
+    let keys: u64 = 0u64
+    let buttons: u64 = 0u64
+    for i in 0..41u64 {
+        let c: Control = CONTROLS[i]
+        assert c.id.to_u64() == i
+        if c.is_key {
+            keys += 1u64
+        } else {
+            buttons += 1u64
+        }
+    }
+    assert keys == 27u64
+    assert buttons == 14u64
+    assert control_label(14u8) == "F3"
+    assert control_label(40u8) == "G5"
+    assert control_label(12u8) == "PLAY/STOP"
+    assert control_label(13u8) == "REC"
+}
+
+test "control matrix matches the board KEYMAP and every (row, col) is unique" {
+    let seen: [bool; 66] = [false; 66]
+    for i in 0..41u64 {
+        let c: Control = CONTROLS[i]
+        let idx: u64 = c.row.to_u64() * 11u64 + c.col.to_u64()
+        assert idx < 66u64
+        assert !seen[idx]
+        seen[idx] = true
+        let at: i8 = board.key_at(c.row.to_u64(), c.col.to_u64())
+        assert at.to_i32() == c.id.to_i32()
+    }
+    // Keys 14..40 are notes 0..26 in chromatic order.
+    for i in 0..27u64 {
+        let c: Control = CONTROLS[14u64 + i]
+        assert c.is_key
+        assert c.y < 560.0f32
+    }
+}
+
+test "fit letterboxes the 1000x620 panel and maps points both ways" {
+    let f1: Fit = fit(1000.0f32, 620.0f32)
+    assert_near(f1.scale, 1.0f32, 0.0001f32)
+    assert_near(f1.ox, 0.0f32, 0.0001f32)
+    assert_near(f1.oy, 0.0f32, 0.0001f32)
+
+    let f2: Fit = fit(2000.0f32, 1240.0f32)
+    assert_near(f2.scale, 2.0f32, 0.0001f32)
+    assert_near(f2.w, 2000.0f32, 0.001f32)
+    assert_near(f2.h, 1240.0f32, 0.001f32)
+
+    let fw: Fit = fit(1200.0f32, 620.0f32)
+    assert_near(fw.scale, 1.0f32, 0.0001f32)
+    assert_near(fw.ox, 100.0f32, 0.001f32)
+    assert_near(fw.oy, 0.0f32, 0.001f32)
+
+    let ft: Fit = fit(500.0f32, 620.0f32)
+    assert_near(ft.scale, 0.5f32, 0.0001f32)
+    assert_near(ft.ox, 0.0f32, 0.001f32)
+    assert_near(ft.oy, 155.0f32, 0.001f32)
+
+    // Round trip: design -> window -> design.
+    let dx: f32 = 300.2f32
+    let dy: f32 = 522.0f32
+    let px: f32 = ft.ox + dx * ft.scale
+    let py: f32 = ft.oy + dy * ft.scale
+    assert_near(ft.to_design_x(px), dx, 0.001f32)
+    assert_near(ft.to_design_y(py), dy, 0.001f32)
+}
+
+test "hit_design finds all 41 controls at their centers and rejects the LCD" {
+    for i in 0..41u64 {
+        let c: Control = CONTROLS[i]
+        let h: Hit = hit_design(c.cx, c.cy)
+        assert h.kind is HitKind.Control
+        assert h.id == c.id
+    }
+    // LCD active rect and screen glass margins never hit a control.
+    assert (hit_design(288.0f32 + 88.0f32, 94.0f32 + 88.0f32)).kind is HitKind.None
+    assert (hit_design(288.0f32 + 2.0f32, 94.0f32 + 2.0f32)).kind is HitKind.None
+    assert (hit_design(258.0f32 + 118.0f32, 62.0f32 + 120.0f32)).kind is HitKind.None
+    // Random panel gaps hit nothing.
+    assert (hit_design(5.0f32, 600.0f32)).kind is HitKind.None
+    assert (hit_design(500.0f32, 50.0f32)).kind is HitKind.None
+}
+
+test "hit_design finds power switch, encoders and MASTER" {
+    let p: Hit = hit_design(210.0f32, 20.0f32)
+    assert p.kind is HitKind.Power
+    let m: Hit = hit_design(68.0f32, 108.0f32)
+    assert m.kind is HitKind.Master
+    for i in 0..7u64 {
+        let e: Encoder = ENCODERS[i]
+        let h: Hit = hit_design(e.cx, e.cy)
+        assert h.kind is HitKind.Encoder
+        assert h.id == e.index
+        // Just past the hit radius misses the encoder.
+        let out: Hit = hit_design(e.cx + e.hit_r + 2.0f32, e.cy)
+        assert !(out.kind is HitKind.Encoder) || out.id != e.index
+    }
+}
+
+test "upper note keys win over lower keys where they overlap" {
+    // F#3 (control 15) sits over the boundary between F3 (14) and G3 (16).
+    let h: Hit = hit_design(99.65f32, 430.0f32)
+    assert h.kind is HitKind.Control
+    assert h.id == 15u8
+    // Lower key body below the upper key still hits the lower key.
+    let lo: Hit = hit_design(71.0f32, 540.0f32)
+    assert lo.kind is HitKind.Control
+    assert lo.id == 14u8
+}
+
+test "hit_pad extends button and key hit areas without stealing the gaps" {
+    // Button FX rect x=542..596, y=198..246, hit_pad 3.
+    let edge: Hit = hit_design(540.0f32, 222.0f32)
+    assert edge.kind is HitKind.Control
+    assert edge.id == 2u8
+    let gap: Hit = hit_design(538.0f32, 222.0f32)
+    assert gap.kind is HitKind.None
+    // Key F3 rect x=49..93, y=480..564, hit_pad 2.
+    let kedge: Hit = hit_design(47.5f32, 540.0f32)
+    assert kedge.kind is HitKind.Control
+    assert kedge.id == 14u8
+    let kgap: Hit = hit_design(45.0f32, 540.0f32)
+    assert kgap.kind is HitKind.None
+}
+
+test "hit_window maps scaled letterboxed window pixels to the same controls" {
+    // 2000x1240 (2x): FX center (569, 222) design -> (1138, 444) px.
+    let h: Hit = hit_window(1138.0f32, 444.0f32, 2000.0f32, 1240.0f32)
+    assert h.kind is HitKind.Control
+    assert h.id == 2u8
+    // Letterboxed 1200x620 (ox=100): FX center -> (100 + 569, 222).
+    let h2: Hit = hit_window(669.0f32, 222.0f32, 1200.0f32, 620.0f32)
+    assert h2.kind is HitKind.Control
+    assert h2.id == 2u8
+    // Left letterbox bar hits nothing.
+    let h3: Hit = hit_window(50.0f32, 222.0f32, 1200.0f32, 620.0f32)
+    assert h3.kind is HitKind.None
+    // LCD center at 3x scale (design 376,182 -> 1128,546) hits nothing.
+    let h4: Hit = hit_window(1128.0f32, 546.0f32, 3000.0f32, 1860.0f32)
+    assert h4.kind is HitKind.None
+}
+
+test "MASTER angle maps linearly to 10-bit ADC and back" {
+    assert master_angle_to_adc(-135.0f32) == 0u16
+    assert master_angle_to_adc(135.0f32) == 1023u16
+    assert master_angle_to_adc(0.0f32) == 512u16
+    assert master_angle_to_adc(-200.0f32) == 0u16
+    assert master_angle_to_adc(400.0f32) == 1023u16
+    assert_near(master_adc_to_angle(0u16), -135.0f32, 0.001f32)
+    assert_near(master_adc_to_angle(1023u16), 135.0f32, 0.001f32)
+    assert_near(master_adc_to_angle(512u16), 0.132f32, 0.01f32)
+    assert master_angle(999.0f32) == 135.0f32
+    assert master_angle(-999.0f32) == -135.0f32
+}
+
+test "pointer angle is clockwise from 12 o'clock" {
+    assert_near(pointer_angle(0.0f32, -1.0f32), 0.0f32, 0.001f32)
+    assert_near(pointer_angle(1.0f32, 0.0f32), 90.0f32, 0.001f32)
+    assert_near(pointer_angle(0.0f32, 1.0f32), 180.0f32, 0.001f32)
+    assert_near(pointer_angle(-1.0f32, 0.0f32), -90.0f32, 0.001f32)
+}
+
+test "encoder drag yields one step per 14 design units with remainder" {
+    let (s1, r1) = take_encoder_steps(14.0f32)
+    assert s1 == 1i32
+    assert_near(r1, 0.0f32, 0.001f32)
+    let (s2, r2) = take_encoder_steps(13.0f32)
+    assert s2 == 0i32
+    assert_near(r2, 13.0f32, 0.001f32)
+    let (s3, r3) = take_encoder_steps(-15.0f32)
+    assert s3 == -1i32
+    assert_near(r3, -1.0f32, 0.001f32)
+    let (s4, r4) = take_encoder_steps(28.0f32)
+    assert s4 == 2i32
+    assert_near(r4, 0.0f32, 0.001f32)
+}
+
+test "LED duty maps to key color, button alpha and pointer angles" {
+    let (r0, g0, b0) = key_led_rgb(0.0f32)
+    assert r0 == 116u8 && g0 == 122u8 && b0 == 131u8 // 0.25 mix toward #fff6e6
+    let (r1, g1, b1) = key_led_rgb(1.0f32)
+    assert r1 == 255u8 && g1 == 246u8 && b1 == 230u8
+    let (rm, gm, bm) = key_led_rgb(0.5f32)
+    assert rm > r0 && rm < r1
+    assert gm > g0 && gm < g1
+    assert bm > b0 && bm < b1
+
+    assert button_led_alpha(0.0f32) == 0.0f32
+    assert_near(button_led_alpha(1.0f32), 1.0f32, 0.0001f32)
+    assert_near(button_led_alpha(0.5f32), 0.675f32, 0.0001f32)
+    let (wr, wg, wb) = button_led_rgb(0u8)
+    assert wr == 255u8 && wg == 242u8 && wb == 220u8
+    let (gr, gg, gb) = button_led_rgb(1u8)
+    assert gr == 92u8 && gg == 255u8 && gb == 168u8
+    let (rr, rg, rb) = button_led_rgb(2u8)
+    assert rr == 255u8 && rg == 95u8 && rb == 111u8
+
+    assert key_led_alpha(0.0f32) == 0.0f32
+    assert key_led_alpha(1.0f32) > 0.9f32
+    assert_near(encoder_angle(-30.0f32, 2i32), 14.0f32, 0.001f32)
+}
+
+test "keyboard note map reaches every note control and ignores others" {
+    let seen: [bool; 41] = [false; 41]
+    let codes: [u32; 27] = [
+        122u32, 115u32, 120u32, 100u32, 99u32, 118u32, 103u32, 98u32, 104u32, 110u32,
+        106u32, 109u32, 44u32, 108u32, 46u32, 59u32, 47u32, 113u32, 50u32, 119u32,
+        51u32, 101u32, 114u32, 53u32, 116u32, 54u32, 121u32,
+    ]
+    for i in 0..27u64 {
+        let cid: u8 = note_for_key(codes[i])
+        assert cid.to_u64() == 14u64 + i
+        seen[cid.to_u64()] = true
+    }
+    for i in 0..27u64 {
+        assert seen[14u64 + i]
+    }
+    assert note_for_key(97u32) == 0u8 // 'a' is not mapped
+    assert note_for_key(32u32) == 0u8
+}
+
+test "LCD RGBA extraction uses RGB565 and goes dark when unlit" {
+    let scr: board.Screen = board.Screen.new()
+    scr.fb[0] = 0xF800u16
+    scr.fb[1] = 0x07E0u16
+    scr.fb[2] = 0x001Fu16
+    let out: Vec<u8> = Vec.filled<u8>(240u64 * 240u64 * 4u64, 0u8)
+    fill_lcd_rgba(scr, mut out, true)
+    assert out[0] == 255u8 && out[1] == 0u8 && out[2] == 0u8 && out[3] == 255u8
+    assert out[4] == 0u8 && out[5] == 255u8 && out[6] == 0u8 && out[7] == 255u8
+    assert out[8] == 0u8 && out[9] == 0u8 && out[10] == 255u8 && out[11] == 255u8
+    fill_lcd_rgba(scr, mut out, false)
+    assert out[0] == 5u8 && out[1] == 7u8 && out[2] == 11u8 && out[3] == 255u8
+    assert out[8] == 5u8 && out[9] == 7u8 && out[10] == 11u8 && out[11] == 255u8
+}
+
+priv fn test_machine() -> emulator.Machine {
+    emulator.Machine.new(cpu.Cpu.boot_recorded(0u8, 0x02000120u32), chip.Chip.new(), board.Board.new())
+}
+
+priv fn test_state(move m: emulator.Machine) -> WindowState {
+    WindowState {
+        machine: m
+        panel_img: ui.ImageId.none()
+        lcd_img: ui.ImageId.none()
+        lcd_pixels: Vec.new<u8>()
+        leds: [0.0f32; 41]
+        pressed: [false; 41]
+        power: true
+        paused: false
+        hover: no_hit()
+        drag_kind: DRAG_NONE
+        drag_control: 0u8
+        drag_encoder: 0u8
+        drag_accum: 0.0f32
+        drag_last_y: 0.0f32
+        enc_deg: [
+            encoder_angle(ENCODERS[0].rest_deg, 0i32), encoder_angle(ENCODERS[1].rest_deg, 0i32), encoder_angle(ENCODERS[2].rest_deg, 0i32),
+            encoder_angle(ENCODERS[3].rest_deg, 0i32), encoder_angle(ENCODERS[4].rest_deg, 0i32), encoder_angle(ENCODERS[5].rest_deg, 0i32),
+            encoder_angle(ENCODERS[6].rest_deg, 0i32),
+        ]
+        master_deg: master_adc_to_angle(900u16)
+        lcd_force: true
+        last_rev: 0u32
+        last_lit: false
+        frames: 0u64
+        speed_pct: 0u64
+        halted: false
+        win_w: 1000.0f32
+        win_h: 620.0f32
+        save_requested: false
+    }
+}
+
+test "pointer input presses, drags and releases controls, encoders, MASTER and power" {
+    let st: WindowState = test_state(move test_machine())
+    // Click FX (control 2) at its design center; release on up.
+    pointer_down(mut st, 569.0f32, 222.0f32)
+    assert st.pressed[2u64]
+    assert st.machine.bus.board.keys.keys_down[2u64]
+    assert st.drag_kind == DRAG_CONTROL
+    assert st.hover.kind is HitKind.Control && st.hover.id == 2u8
+    pointer_up(mut st, 569.0f32, 222.0f32)
+    assert !st.pressed[2u64]
+    assert !st.machine.bus.board.keys.keys_down[2u64]
+    assert st.drag_kind == DRAG_NONE
+
+    // Click on the LCD does nothing.
+    pointer_down(mut st, 376.0f32, 182.0f32)
+    assert st.drag_kind == DRAG_NONE
+    pointer_up(mut st, 376.0f32, 182.0f32)
+
+    // Drag encoder KNOB1 (index 2 at 564,108) down by 28 design units -> 2 clockwise clicks.
+    pointer_down(mut st, 564.0f32, 108.0f32)
+    assert st.drag_kind == DRAG_ENCODER
+    assert st.drag_encoder == 2u8
+    pointer_move(mut st, 564.0f32, 122.0f32)
+    pointer_move(mut st, 564.0f32, 136.0f32)
+    assert st.machine.bus.board.keys.enc_pending[2u64] < 0i32
+    assert_near(st.enc_deg[2u64], ENCODERS[2].rest_deg + 44.0f32, 0.01f32)
+    pointer_up(mut st, 564.0f32, 136.0f32)
+    assert st.drag_kind == DRAG_NONE
+
+    // MASTER rotary drag: right of center maps to +90 degrees -> ADC ~852.
+    pointer_down(mut st, MASTER_CX + 20.0f32, MASTER_CY)
+    assert st.drag_kind == DRAG_MASTER
+    let adc: u16 = st.machine.bus.board.pot
+    assert adc > 840u16 && adc < 865u16
+    assert_near(st.master_deg, 90.0f32, 0.5f32)
+    pointer_up(mut st, MASTER_CX + 20.0f32, MASTER_CY)
+
+    // Power switch click toggles UI power off and releases held keys.
+    pointer_down(mut st, 210.0f32, 20.0f32)
+    assert !st.power
+    pointer_down(mut st, 210.0f32, 20.0f32)
+    assert st.power
+}
+
+test "keyboard note mapping presses and releases matrix keys" {
+    let st: WindowState = test_state(move test_machine())
+    note_down(mut st, 122i32) // z -> F3 (control 14)
+    assert st.pressed[14u64]
+    assert st.machine.bus.board.keys.keys_down[14u64]
+    note_up(mut st, 122i32)
+    assert !st.pressed[14u64]
+    assert !st.machine.bus.board.keys.keys_down[14u64]
+    // Unmapped key is ignored.
+    note_down(mut st, 97i32)
+    assert !st.pressed[0u64]
+    // Dragging an encoder left (upward) emits negative clicks.
+    pointer_down(mut st, 564.0f32, 108.0f32)
+    pointer_move(mut st, 564.0f32, 94.0f32)
+    pointer_move(mut st, 564.0f32, 80.0f32)
+    assert st.machine.bus.board.keys.enc_pending[2u64] > 0i32
+    pointer_up(mut st, 564.0f32, 80.0f32)
+}

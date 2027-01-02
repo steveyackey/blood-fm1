@@ -15,6 +15,7 @@
     let
       systems = builtins.attrNames blood-nix.packages;
       forEach = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system} system);
+      pkgCacheHash = "sha256-Unpsa7tw9RFnWZl5ysICuc188EoNPswnbmJ/mWwYH98=";
 
       # Open pi32v2 LLVM toolchain (clang + ld.lld + picolibc), pinned release.
       # Used only to compile Blood's emitted LLVM IR for the FM-1; the emulator
@@ -72,7 +73,18 @@
             programs = [ { name = "fm1"; entry = "emulator.main"; } ];
             # Host compiler: LLVM 22 (see docs/emulator/README.md, LLVM: stay current).
             llvmPackages = pkgs.llvmPackages_22;
-            pkgCacheHash = "sha256-qa67cSz+nZyAsBMG5qmvJ981swksDyNQp6AgsX27zNU=";
+            pkgCacheHash = pkgCacheHash;
+          };
+          window = blood-nix.lib.${system}.mkBloodPackage {
+            pname = "fm1-window";
+            version = "0.1.0";
+            src = ./.;
+            programs = [ { name = "fm1-window"; entry = "window.main"; } ];
+            llvmPackages = pkgs.llvmPackages_22;
+            pkgCacheHash = pkgCacheHash;
+            # Workspace-wide lint currently has unrelated emulator warnings;
+            # window itself lints clean (run `blood lint window`).
+            doLint = false;
           };
           firmware-blink = pkgs.stdenvNoCC.mkDerivation {
             pname = "fm1-firmware-blink";
@@ -105,7 +117,7 @@
         in
         {
           default = fm1;
-          inherit firmware-blink;
+          inherit window firmware-blink;
           pi32v2-llvm = pi32v2Llvm system;
         }
       );
@@ -117,7 +129,18 @@
             version = "0.1.0";
             src = ./.;
             llvmPackages = pkgs.llvmPackages_22;
-            pkgCacheHash = "sha256-qa67cSz+nZyAsBMG5qmvJ981swksDyNQp6AgsX27zNU=";
+            pkgCacheHash = pkgCacheHash;
+          };
+          window = blood-nix.lib.${system}.mkBloodPackage {
+            pname = "fm1-window";
+            version = "0.1.0";
+            src = ./.;
+            programs = [ { name = "fm1-window"; entry = "window.main"; } ];
+            llvmPackages = pkgs.llvmPackages_22;
+            pkgCacheHash = pkgCacheHash;
+            # Workspace-wide lint currently has unrelated emulator warnings;
+            # window itself lints clean (run `blood lint window`).
+            doLint = false;
           };
         }
       );

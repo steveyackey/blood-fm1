@@ -1,0 +1,407 @@
+// FM-1 panel geometry, hit testing and state-to-visual helpers.
+//
+// Pure module (no caps, no UI types): constants transcribed from
+// docs/emulator/ui/layout.json and docs/emulator/ui/palette.json; shared by
+// the window draw code and headless tests.
+
+namespace window
+
+pub const DESIGN_W: f32 = 1000.0f32
+pub const DESIGN_H: f32 = 620.0f32
+pub const SCREEN_X: f32 = 288.0f32
+pub const SCREEN_Y: f32 = 94.0f32
+pub const SCREEN_W: f32 = 176.0f32
+pub const SCREEN_H: f32 = 176.0f32
+pub const LCD_PX: f32 = 240.0f32
+pub const SCREEN_X0: f32 = 258.0f32
+pub const SCREEN_Y0: f32 = 62.0f32
+pub const SCREEN_W0: f32 = 236.0f32
+pub const SCREEN_H0: f32 = 240.0f32
+pub const POWER_X: f32 = 182.0f32
+pub const POWER_Y: f32 = 4.0f32
+pub const POWER_W: f32 = 64.0f32
+pub const POWER_H: f32 = 40.0f32
+pub const SWITCH_TRACK_X: f32 = 186.0f32
+pub const SWITCH_TRACK_Y: f32 = 10.0f32
+pub const SWITCH_TRACK_W: f32 = 56.0f32
+pub const SWITCH_TRACK_H: f32 = 17.0f32
+pub const SWITCH_SLIDER_Y: f32 = 7.5f32
+pub const SWITCH_SLIDER_W: f32 = 24.0f32
+pub const SWITCH_SLIDER_H: f32 = 17.0f32
+pub const SWITCH_OFF_X: f32 = 190.0f32
+pub const SWITCH_ON_X: f32 = 214.0f32
+pub const POWER_LED_X: f32 = 170.0f32
+pub const POWER_LED_Y: f32 = 34.0f32
+pub const POWER_LED_R: f32 = 4.2f32
+pub const CONTROL_COUNT: u64 = 41u64
+pub const ENCODER_COUNT: u64 = 7u64
+pub const KEYBED_COUNT: u64 = 27u64
+
+// Panel controls 0..40: buttons 0..13, note keys 14..40 (F3..G5).
+// row is the hardware row index (0 PA0, 1 PA5, 2 PA6, 3 PA7, 4 PA8, 5 PB7)
+// and col is the 74HC595 column 0..10; led_kind 0 white, 1 green, 2 red, 3 warm white.
+@derive(Copy)
+pub struct Control {
+    pub id: u8
+    pub is_key: bool
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub cx: f32
+    pub cy: f32
+    pub hit_pad: f32
+    pub row: u8
+    pub col: u8
+    pub led_kind: u8
+    pub led_cx: f32
+    pub led_cy: f32
+    pub led_w: f32
+    pub led_h: f32
+}
+
+// Encoders E0..E6: relative, no push switch. Pointer angles are degrees clockwise from 12 o'clock.
+// The index-to-label order for E0/E1/E6 is our provisional convention (layout.json notes).
+@derive(Copy)
+pub struct Encoder {
+    pub index: u8
+    pub cx: f32
+    pub cy: f32
+    pub r: f32
+    pub hit_r: f32
+    pub rest_deg: f32
+}
+
+pub const CONTROLS: [Control; 41] = [
+    Control { id: 0u8, is_key: false, x: 65.0f32, y: 286.0f32, w: 56f32, h: 32f32, cx: 93f32, cy: 302f32, hit_pad: 3.0f32, row: 4u8, col: 0u8, led_kind: 0u8, led_cx: 93f32, led_cy: 302f32, led_w: 56f32, led_h: 32f32 },
+    Control { id: 1u8, is_key: false, x: 147.0f32, y: 286.0f32, w: 56f32, h: 32f32, cx: 175f32, cy: 302f32, hit_pad: 3.0f32, row: 4u8, col: 1u8, led_kind: 0u8, led_cx: 175f32, led_cy: 302f32, led_w: 56f32, led_h: 32f32 },
+    Control { id: 2u8, is_key: false, x: 542.0f32, y: 198.0f32, w: 54f32, h: 48f32, cx: 569.0f32, cy: 222.0f32, hit_pad: 3.0f32, row: 1u8, col: 6u8, led_kind: 0u8, led_cx: 569.0f32, led_cy: 222.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 3u8, is_key: false, x: 607.4f32, y: 198.0f32, w: 54f32, h: 48f32, cx: 634.4f32, cy: 222.0f32, hit_pad: 3.0f32, row: 1u8, col: 4u8, led_kind: 0u8, led_cx: 634.4f32, led_cy: 222.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 4u8, is_key: false, x: 672.8f32, y: 198.0f32, w: 54f32, h: 48f32, cx: 699.8f32, cy: 222.0f32, hit_pad: 3.0f32, row: 1u8, col: 2u8, led_kind: 0u8, led_cx: 699.8f32, led_cy: 222.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 5u8, is_key: false, x: 738.2f32, y: 198.0f32, w: 54f32, h: 48f32, cx: 765.2f32, cy: 222.0f32, hit_pad: 3.0f32, row: 1u8, col: 0u8, led_kind: 0u8, led_cx: 765.2f32, led_cy: 222.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 6u8, is_key: false, x: 803.6f32, y: 198.0f32, w: 54f32, h: 48f32, cx: 830.6f32, cy: 222.0f32, hit_pad: 3.0f32, row: 2u8, col: 9u8, led_kind: 0u8, led_cx: 830.6f32, led_cy: 222.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 7u8, is_key: false, x: 869.0f32, y: 198.0f32, w: 54f32, h: 48f32, cx: 896.0f32, cy: 222.0f32, hit_pad: 3.0f32, row: 2u8, col: 8u8, led_kind: 0u8, led_cx: 896.0f32, led_cy: 222.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 8u8, is_key: false, x: 542.0f32, y: 262.0f32, w: 54f32, h: 48f32, cx: 569.0f32, cy: 286.0f32, hit_pad: 3.0f32, row: 1u8, col: 7u8, led_kind: 0u8, led_cx: 569.0f32, led_cy: 286.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 9u8, is_key: false, x: 607.4f32, y: 262.0f32, w: 54f32, h: 48f32, cx: 634.4f32, cy: 286.0f32, hit_pad: 3.0f32, row: 1u8, col: 5u8, led_kind: 0u8, led_cx: 634.4f32, led_cy: 286.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 10u8, is_key: false, x: 672.8f32, y: 262.0f32, w: 54f32, h: 48f32, cx: 699.8f32, cy: 286.0f32, hit_pad: 3.0f32, row: 1u8, col: 3u8, led_kind: 0u8, led_cx: 699.8f32, led_cy: 286.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 11u8, is_key: false, x: 738.2f32, y: 262.0f32, w: 54f32, h: 48f32, cx: 765.2f32, cy: 286.0f32, hit_pad: 3.0f32, row: 1u8, col: 1u8, led_kind: 0u8, led_cx: 765.2f32, led_cy: 286.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 12u8, is_key: false, x: 803.6f32, y: 262.0f32, w: 54f32, h: 48f32, cx: 830.6f32, cy: 286.0f32, hit_pad: 3.0f32, row: 2u8, col: 10u8, led_kind: 1u8, led_cx: 830.6f32, led_cy: 286.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 13u8, is_key: false, x: 869.0f32, y: 262.0f32, w: 54f32, h: 48f32, cx: 896.0f32, cy: 286.0f32, hit_pad: 3.0f32, row: 2u8, col: 7u8, led_kind: 2u8, led_cx: 896.0f32, led_cy: 286.0f32, led_w: 54f32, led_h: 48f32 },
+    Control { id: 14u8, is_key: true, x: 49.0f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 71.0f32, cy: 522.0f32, hit_pad: 2.0f32, row: 4u8, col: 3u8, led_kind: 3u8, led_cx: 71.0f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 15u8, is_key: true, x: 77.65f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 99.65f32, cy: 423.0f32, hit_pad: 2.0f32, row: 4u8, col: 2u8, led_kind: 3u8, led_cx: 99.65f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 16u8, is_key: true, x: 106.3f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 128.3f32, cy: 522.0f32, hit_pad: 2.0f32, row: 4u8, col: 5u8, led_kind: 3u8, led_cx: 128.3f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 17u8, is_key: true, x: 134.95f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 156.95f32, cy: 423.0f32, hit_pad: 2.0f32, row: 4u8, col: 4u8, led_kind: 3u8, led_cx: 156.95f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 18u8, is_key: true, x: 163.6f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 185.6f32, cy: 522.0f32, hit_pad: 2.0f32, row: 4u8, col: 7u8, led_kind: 3u8, led_cx: 185.6f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 19u8, is_key: true, x: 192.25f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 214.25f32, cy: 423.0f32, hit_pad: 2.0f32, row: 4u8, col: 6u8, led_kind: 3u8, led_cx: 214.25f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 20u8, is_key: true, x: 220.9f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 242.9f32, cy: 522.0f32, hit_pad: 2.0f32, row: 4u8, col: 8u8, led_kind: 3u8, led_cx: 242.9f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 21u8, is_key: true, x: 278.2f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 300.2f32, cy: 522.0f32, hit_pad: 2.0f32, row: 4u8, col: 9u8, led_kind: 3u8, led_cx: 300.2f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 22u8, is_key: true, x: 306.85f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 328.85f32, cy: 423.0f32, hit_pad: 2.0f32, row: 4u8, col: 10u8, led_kind: 3u8, led_cx: 328.85f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 23u8, is_key: true, x: 335.5f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 357.5f32, cy: 522.0f32, hit_pad: 2.0f32, row: 3u8, col: 0u8, led_kind: 3u8, led_cx: 357.5f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 24u8, is_key: true, x: 364.15f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 386.15f32, cy: 423.0f32, hit_pad: 2.0f32, row: 3u8, col: 1u8, led_kind: 3u8, led_cx: 386.15f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 25u8, is_key: true, x: 392.8f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 414.8f32, cy: 522.0f32, hit_pad: 2.0f32, row: 3u8, col: 2u8, led_kind: 3u8, led_cx: 414.8f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 26u8, is_key: true, x: 450.1f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 472.1f32, cy: 522.0f32, hit_pad: 2.0f32, row: 3u8, col: 3u8, led_kind: 3u8, led_cx: 472.1f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 27u8, is_key: true, x: 478.75f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 500.75f32, cy: 423.0f32, hit_pad: 2.0f32, row: 3u8, col: 4u8, led_kind: 3u8, led_cx: 500.75f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 28u8, is_key: true, x: 507.4f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 529.4f32, cy: 522.0f32, hit_pad: 2.0f32, row: 3u8, col: 5u8, led_kind: 3u8, led_cx: 529.4f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 29u8, is_key: true, x: 536.05f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 558.05f32, cy: 423.0f32, hit_pad: 2.0f32, row: 3u8, col: 6u8, led_kind: 3u8, led_cx: 558.05f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 30u8, is_key: true, x: 564.7f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 586.7f32, cy: 522.0f32, hit_pad: 2.0f32, row: 3u8, col: 7u8, led_kind: 3u8, led_cx: 586.7f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 31u8, is_key: true, x: 593.35f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 615.35f32, cy: 423.0f32, hit_pad: 2.0f32, row: 3u8, col: 8u8, led_kind: 3u8, led_cx: 615.35f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 32u8, is_key: true, x: 622.0f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 644.0f32, cy: 522.0f32, hit_pad: 2.0f32, row: 3u8, col: 9u8, led_kind: 3u8, led_cx: 644.0f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 33u8, is_key: true, x: 679.3f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 701.3f32, cy: 522.0f32, hit_pad: 2.0f32, row: 3u8, col: 10u8, led_kind: 3u8, led_cx: 701.3f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 34u8, is_key: true, x: 707.95f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 729.95f32, cy: 423.0f32, hit_pad: 2.0f32, row: 2u8, col: 0u8, led_kind: 3u8, led_cx: 729.95f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 35u8, is_key: true, x: 736.6f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 758.6f32, cy: 522.0f32, hit_pad: 2.0f32, row: 2u8, col: 1u8, led_kind: 3u8, led_cx: 758.6f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 36u8, is_key: true, x: 765.25f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 787.25f32, cy: 423.0f32, hit_pad: 2.0f32, row: 2u8, col: 2u8, led_kind: 3u8, led_cx: 787.25f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 37u8, is_key: true, x: 793.9f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 815.9f32, cy: 522.0f32, hit_pad: 2.0f32, row: 2u8, col: 3u8, led_kind: 3u8, led_cx: 815.9f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 38u8, is_key: true, x: 851.2f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 873.2f32, cy: 522.0f32, hit_pad: 2.0f32, row: 2u8, col: 4u8, led_kind: 3u8, led_cx: 873.2f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 39u8, is_key: true, x: 879.85f32, y: 379.0f32, w: 44.0f32, h: 88.0f32, cx: 901.85f32, cy: 423.0f32, hit_pad: 2.0f32, row: 2u8, col: 6u8, led_kind: 3u8, led_cx: 901.85f32, led_cy: 417.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+    Control { id: 40u8, is_key: true, x: 908.5f32, y: 480.0f32, w: 44.0f32, h: 84.0f32, cx: 930.5f32, cy: 522.0f32, hit_pad: 2.0f32, row: 2u8, col: 5u8, led_kind: 3u8, led_cx: 930.5f32, led_cy: 516.0f32, led_w: 6.5f32, led_h: 34.0f32 },
+]
+
+pub const ENCODERS: [Encoder; 7] = [
+    Encoder { index: 0u8, cx: 177f32, cy: 108f32, r: 24f32, hit_r: 32f32, rest_deg: -30f32 },
+    Encoder { index: 1u8, cx: 69f32, cy: 214f32, r: 24f32, hit_r: 32f32, rest_deg: 40f32 },
+    Encoder { index: 2u8, cx: 564f32, cy: 108f32, r: 24f32, hit_r: 32f32, rest_deg: -15f32 },
+    Encoder { index: 3u8, cx: 679f32, cy: 108f32, r: 24f32, hit_r: 32f32, rest_deg: 60f32 },
+    Encoder { index: 4u8, cx: 794f32, cy: 108f32, r: 24f32, hit_r: 32f32, rest_deg: -70f32 },
+    Encoder { index: 5u8, cx: 909f32, cy: 108f32, r: 24f32, hit_r: 32f32, rest_deg: 20f32 },
+    Encoder { index: 6u8, cx: 177f32, cy: 214f32, r: 24f32, hit_r: 32f32, rest_deg: 100f32 },
+]
+
+pub const CONTROL_LABELS: [str; 41] = ["OCT-", "OCT+", "FX", "SEL", "ENV", "LFO", "EDIT", "GLO", "HOME", "SAVE", "ARP", "SEQ", "PLAY/STOP", "REC", "F3", "F#3", "G3", "G#3", "A3", "A#3", "B3", "C4", "C#4", "D4", "D#4", "E4", "F4", "F#4", "G4", "G#4", "A4", "A#4", "B4", "C5", "C#5", "D5", "D#5", "E5", "F5", "F#5", "G5"]
+
+priv fn control_label(control: u8) -> str {
+    if control.to_u64() < CONTROL_COUNT {
+        return CONTROL_LABELS[control.to_u64()]
+    }
+    ""
+}
+
+pub const MASTER_CX: f32 = 68.0f32
+pub const MASTER_CY: f32 = 108.0f32
+pub const MASTER_R: f32 = 27.0f32
+pub const MASTER_HIT_R: f32 = 37.0f32
+pub const MASTER_MIN_DEG: f32 = -135.0f32
+pub const MASTER_MAX_DEG: f32 = 135.0f32
+pub const MASTER_ADC_MAX: f32 = 1023.0f32
+pub const ENCODER_DEG_PER_STEP: f32 = 22.0f32
+pub const ENCODER_UNITS_PER_STEP: f32 = 14.0f32
+
+// Fit transform from design units (1000 x 620) to logical window points.
+@derive(Copy, Show)
+pub struct Fit {
+    pub scale: f32
+    pub ox: f32
+    pub oy: f32
+    pub w: f32
+    pub h: f32
+}
+
+pub fn fit(win_w: f32, win_h: f32) -> Fit {
+    let ww: f32 = if win_w > 1.0f32 { win_w } else { 1.0f32 }
+    let wh: f32 = if win_h > 1.0f32 { win_h } else { 1.0f32 }
+    let sx: f32 = ww / DESIGN_W
+    let sy: f32 = wh / DESIGN_H
+    let s: f32 = if sx < sy { sx } else { sy }
+    let pw: f32 = DESIGN_W * s
+    let ph: f32 = DESIGN_H * s
+    Fit { scale: s, ox: (ww - pw) * 0.5f32, oy: (wh - ph) * 0.5f32, w: pw, h: ph }
+}
+
+pub fn Fit.to_design_x(f: Fit, px: f32) -> f32 {
+    (px - f.ox) / f.scale
+}
+
+pub fn Fit.to_design_y(f: Fit, py: f32) -> f32 {
+    (py - f.oy) / f.scale
+}
+
+pub fn in_rect(x: f32, y: f32, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    x >= rx && x <= rx + rw && y >= ry && y <= ry + rh
+}
+
+pub fn in_lcd(x: f32, y: f32) -> bool {
+    in_rect(x, y, SCREEN_X, SCREEN_Y, SCREEN_W, SCREEN_H)
+}
+
+@derive(Copy, Eq, Show)
+pub enum HitKind {
+    None
+    Power
+    Control
+    Encoder
+    Master
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub kind: HitKind
+    pub id: u8
+}
+
+pub fn no_hit() -> Hit {
+    Hit { kind: HitKind.None, id: 0u8 }
+}
+
+pub fn control_at(control: u8) -> Option<Control> {
+    if control.to_u64() < CONTROL_COUNT {
+        return .Some(CONTROLS[control.to_u64()])
+    }
+    .None
+}
+
+/// Hit test in design units. Order: power switch, MASTER, encoders, buttons,
+/// upper note keys, lower note keys. The LCD area hits nothing by itself.
+pub fn hit_design(x: f32, y: f32) -> Hit {
+    if in_rect(x, y, POWER_X, POWER_Y, POWER_W, POWER_H) {
+        return Hit { kind: HitKind.Power, id: 0u8 }
+    }
+    let mdx: f32 = x - MASTER_CX
+    let mdy: f32 = y - MASTER_CY
+    if mdx * mdx + mdy * mdy <= MASTER_HIT_R * MASTER_HIT_R {
+        return Hit { kind: HitKind.Master, id: 0u8 }
+    }
+    let ei: u64 = 0u64
+    while ei < ENCODER_COUNT {
+        let e: Encoder = ENCODERS[ei]
+        let dx: f32 = x - e.cx
+        let dy: f32 = y - e.cy
+        if dx * dx + dy * dy <= e.hit_r * e.hit_r {
+            return Hit { kind: HitKind.Encoder, id: e.index }
+        }
+        ei += 1u64
+    }
+    // Buttons 0..13.
+    let bi: u64 = 0u64
+    while bi < 14u64 {
+        let c: Control = CONTROLS[bi]
+        if in_rect(x, y, c.x - c.hit_pad, c.y - c.hit_pad, c.w + 2.0f32 * c.hit_pad, c.h + 2.0f32 * c.hit_pad) {
+            return Hit { kind: HitKind.Control, id: c.id }
+        }
+        bi += 1u64
+    }
+    // Upper (black) keys first so they win where they overlap the lower row.
+    let ui: u64 = 14u64
+    while ui < CONTROL_COUNT {
+        let c: Control = CONTROLS[ui]
+        if c.is_key && c.cy < 460.0f32 {
+            if in_rect(x, y, c.x - c.hit_pad, c.y - c.hit_pad, c.w + 2.0f32 * c.hit_pad, c.h + 2.0f32 * c.hit_pad) {
+                return Hit { kind: HitKind.Control, id: c.id }
+            }
+        }
+        ui += 1u64
+    }
+    // Lower (white) keys.
+    let li: u64 = 14u64
+    while li < CONTROL_COUNT {
+        let c: Control = CONTROLS[li]
+        if c.is_key && c.cy >= 460.0f32 {
+            if in_rect(x, y, c.x - c.hit_pad, c.y - c.hit_pad, c.w + 2.0f32 * c.hit_pad, c.h + 2.0f32 * c.hit_pad) {
+                return Hit { kind: HitKind.Control, id: c.id }
+            }
+        }
+        li += 1u64
+    }
+    no_hit()
+}
+
+pub fn hit_window(px: f32, py: f32, win_w: f32, win_h: f32) -> Hit {
+    let f: Fit = fit(win_w, win_h)
+    hit_design(f.to_design_x(px), f.to_design_y(py))
+}
+
+// ---- State-to-visual helpers ---------------------------------------------
+
+pub fn clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { 0.0f32 } else if v > 1.0f32 { 1.0f32 } else { v }
+}
+
+fn mix_u8(a: u8, b: u8, t: f32) -> u8 {
+    let af: f32 = a.to_f32()
+    let bf: f32 = b.to_f32()
+    let v: f32 = af + (bf - af) * t
+    if v < 0.0f32 { 0u8 } else if v > 255.0f32 { 255u8 } else { v.round().to_u8() }
+}
+
+/// Key LED core color from emulated column duty 0..1:
+/// mix(#465062, #fff6e6, 0.25 + 0.75*duty).
+pub fn key_led_rgb(duty: f32) -> (u8, u8, u8) {
+    let d: f32 = clamp01(duty)
+    let t: f32 = 0.25f32 + 0.75f32 * d
+    (mix_u8(70u8, 255u8, t), mix_u8(80u8, 246u8, t), mix_u8(98u8, 230u8, t))
+}
+
+/// Button LED glow color by led_kind: 0 warm white, 1 green, 2 red.
+pub fn button_led_rgb(kind: u8) -> (u8, u8, u8) {
+    if kind == 1u8 {
+        (92u8, 255u8, 168u8)
+    } else if kind == 2u8 {
+        (255u8, 95u8, 111u8)
+    } else {
+        (255u8, 242u8, 220u8)
+    }
+}
+
+/// Button legend/glow opacity from duty: 0 when unlit, else 0.35 + 0.65*duty.
+pub fn button_led_alpha(duty: f32) -> f32 {
+    let d: f32 = clamp01(duty)
+    if d <= 0.0001f32 { 0.0f32 } else { 0.35f32 + 0.65f32 * d }
+}
+
+/// Key LED core opacity: lit slot when duty > 0, else 0 (base art shows the unlit slot).
+pub fn key_led_alpha(duty: f32) -> f32 {
+    let d: f32 = clamp01(duty)
+    if d <= 0.0001f32 { 0.0f32 } else { 0.35f32 + 0.65f32 * d }
+}
+
+/// Encoder pointer angle (degrees clockwise from 12) from its rest angle and accumulated UI steps.
+priv fn encoder_angle(rest_deg: f32, ui_steps: i32) -> f32 {
+    rest_deg + ui_steps.to_f32() * ENCODER_DEG_PER_STEP
+}
+
+/// MASTER pointer angle (degrees clockwise from 12) clamped to -135..+135.
+pub fn master_angle(deg: f32) -> f32 {
+    let d: f32 = if deg < MASTER_MIN_DEG { MASTER_MIN_DEG } else if deg > MASTER_MAX_DEG { MASTER_MAX_DEG } else { deg }
+    d
+}
+
+/// MASTER ADC value 0..1023 from pointer angle in degrees (clockwise from 12).
+pub fn master_angle_to_adc(deg: f32) -> u16 {
+    let d: f32 = master_angle(deg)
+    let v: f32 = ((d - MASTER_MIN_DEG) / (MASTER_MAX_DEG - MASTER_MIN_DEG)) * MASTER_ADC_MAX
+    if v < 0.0f32 { 0u16 } else if v > MASTER_ADC_MAX { 1023u16 } else { v.round().to_u16() }
+}
+
+/// MASTER pointer angle from a 10-bit ADC value.
+pub fn master_adc_to_angle(adc: u16) -> f32 {
+    let a: f32 = if adc > 1023u16 { 1023.0f32 } else { adc.to_f32() }
+    MASTER_MIN_DEG + (a / MASTER_ADC_MAX) * (MASTER_MAX_DEG - MASTER_MIN_DEG)
+}
+
+/// Pointer angle from a drag point relative to (cx, cy): atan2(dx, -dy) in degrees clockwise from 12.
+pub fn pointer_angle(dx: f32, dy: f32) -> f32 {
+    std.f32.atan2(dx, 0.0f32 - dy) * 180.0f32 / std.f32.PI
+}
+
+/// Signed encoder steps from accumulated vertical travel (design units) and the previous
+/// remainder. One detent = 14 units; positive travel (downward drag) is clockwise.
+pub fn take_encoder_steps(accum_units: f32) -> (i32, f32) {
+    let total: f32 = accum_units / ENCODER_UNITS_PER_STEP
+    let steps: i32 = total.to_i32()
+    let rem: f32 = accum_units - steps.to_f32() * ENCODER_UNITS_PER_STEP
+    (steps, rem)
+}
+
+// ---- Palette (RGB, from docs/emulator/ui/palette.json) --------------------
+
+pub fn rgb(r: u8, g: u8, b: u8, a: f32) -> ui.Color {
+    ui.Color.srgb(r, g, b, a)
+}
+
+pub fn col_bg() -> ui.Color { ui.Color.from_rgb(0x0a1220u32, 1.0f32) }
+pub fn col_key_led_off() -> ui.Color { ui.Color.from_rgb(0x465062u32, 1.0f32) }
+pub fn col_key_led_glow() -> ui.Color { ui.Color.from_rgb(0xffe9c4u32, 1.0f32) }
+pub fn col_hover() -> ui.Color { ui.Color.from_rgb(0x59b8ffu32, 1.0f32) }
+pub fn col_knob_top() -> ui.Color { ui.Color.from_rgb(0x353b45u32, 1.0f32) }
+pub fn col_knob_cap() -> ui.Color { ui.Color.from_rgb(0x3f4652u32, 1.0f32) }
+pub fn col_knob_pointer() -> ui.Color { ui.Color.from_rgb(0xeef2f6u32, 1.0f32) }
+pub fn col_power_led_off() -> ui.Color { ui.Color.from_rgb(0x36423cu32, 1.0f32) }
+pub fn col_power_led_on() -> ui.Color { ui.Color.from_rgb(0x57f08cu32, 1.0f32) }
+pub fn col_switch_track() -> ui.Color { ui.Color.from_rgb(0x5f6975u32, 1.0f32) }
+pub fn col_switch_slider() -> ui.Color { ui.Color.from_rgb(0xc2c9d2u32, 1.0f32) }
+pub fn col_lcd_off() -> ui.Color { ui.Color.from_rgb(0x05070bu32, 1.0f32) }
+pub fn col_pressed_shade() -> ui.Color { ui.Color.srgb(0u8, 0u8, 0u8, 1.0f32) }
+
+/// Keyboard-to-control note map (lower row Z..M etc. in the usual tracker layout).
+/// Returns a control id 14..40, or 0 when the character is not a note key.
+pub fn note_for_key(code: u32) -> u8 {
+    // Lower row: Z=F3(14), S=F#3(15), X=G3(16), D=G#3(17), C=A3(18), V=A#3(19), G=B3(20),
+    // B=C4(21), H=C#4(22), N=D4(23), J=D#4(24), M=E4(25), ,=F4(26), L=F#4(27), .=G4(28), ;=A4(29), /=A#4(30)
+    if code == 122u32 { return 14u8 } // z
+    if code == 115u32 { return 15u8 } // s
+    if code == 120u32 { return 16u8 } // x
+    if code == 100u32 { return 17u8 } // d
+    if code == 99u32 { return 18u8 }  // c
+    if code == 118u32 { return 19u8 } // v
+    if code == 103u32 { return 20u8 } // g
+    if code == 98u32 { return 21u8 }  // b
+    if code == 104u32 { return 22u8 } // h
+    if code == 110u32 { return 23u8 } // n
+    if code == 106u32 { return 24u8 } // j
+    if code == 109u32 { return 25u8 } // m
+    if code == 44u32 { return 26u8 }  // ,
+    if code == 108u32 { return 27u8 } // l
+    if code == 46u32 { return 28u8 }  // .
+    if code == 59u32 { return 29u8 }  // ;
+    if code == 47u32 { return 30u8 }  // /
+    // Upper row: Q=F#4? Keep simple: Q..P map to F#5..? Use number keys 1..9,0,-,= for remaining notes 31..40.
+    if code == 113u32 { return 31u8 } // q
+    if code == 50u32 { return 32u8 }  // 2
+    if code == 119u32 { return 33u8 } // w
+    if code == 51u32 { return 34u8 }  // 3
+    if code == 101u32 { return 35u8 } // e
+    if code == 114u32 { return 36u8 } // r
+    if code == 53u32 { return 37u8 }  // 5
+    if code == 116u32 { return 38u8 } // t
+    if code == 54u32 { return 39u8 }  // 6
+    if code == 121u32 { return 40u8 } // y
+    0u8
+}

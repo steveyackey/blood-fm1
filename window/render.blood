@@ -1,0 +1,344 @@
+// Window state and the Blood-ui drawing of the FM-1 close-illustration panel.
+//
+// Base art: docs/emulator/ui/panel.png (original vector panel, 2000x1240).
+// The LCD is a separate uploaded 240x240 RGBA texture updated from the
+// emulated ST7789 framebuffer; dynamic overlays (knob pointers, pressed
+// controls, LED glow, power switch/LED, hover outline) are canvas vector
+// layers on top, all placed from layout.blood coordinates.
+
+namespace window
+
+@derive(Copy, Eq)
+pub enum Msg { Noop }
+
+pub const DRAG_NONE: u8 = 0u8
+pub const DRAG_CONTROL: u8 = 1u8
+pub const DRAG_ENCODER: u8 = 2u8
+pub const DRAG_MASTER: u8 = 3u8
+
+pub struct WindowState {
+    pub machine: emulator.Machine
+    pub panel_img: ui.ImageId
+    pub lcd_img: ui.ImageId
+    pub lcd_pixels: Vec<u8>
+    pub leds: [f32; 41]
+    pub pressed: [bool; 41]
+    pub power: bool
+    pub paused: bool
+    pub hover: Hit
+    pub drag_kind: u8
+    pub drag_control: u8
+    pub drag_encoder: u8
+    pub drag_accum: f32
+    pub drag_last_y: f32
+    pub enc_deg: [f32; 7]
+    pub master_deg: f32
+    pub lcd_force: bool
+    pub last_rev: u32
+    pub last_lit: bool
+    pub frames: u64
+    pub speed_pct: u64
+    pub halted: bool
+    pub win_w: f32
+    pub win_h: f32
+    pub save_requested: bool
+}
+
+// ---- canvas primitives (coordinates in logical points) --------------------
+
+fn quad(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let a = ui.canvas.Pt.new(x, y)
+    let b = ui.canvas.Pt.new(x + w, y)
+    let d = ui.canvas.Pt.new(x + w, y + h)
+    let e = ui.canvas.Pt.new(x, y + h)
+    c.tri_solid(a, b, d, ink, 0u32)
+    c.tri_solid(a, d, e, ink, 0u32)
+}
+
+fn circle_fan(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, sides: u64, ink: ui.Color) {
+    if r <= 0.0f32 || sides < 3u64 {
+        return
+    }
+    let center = ui.canvas.Pt.new(cx, cy)
+    let tau: f32 = 2.0f32 * std.f32.PI
+    let i: u64 = 0u64
+    while i < sides {
+        let a0: f32 = (i.to_f32() / sides.to_f32()) * tau - std.f32.HALF_PI
+        let a1: f32 = ((i + 1u64).to_f32() / sides.to_f32()) * tau - std.f32.HALF_PI
+        let p0 = ui.canvas.Pt.new(cx + std.f32.cos(a0) * r, cy + std.f32.sin(a0) * r)
+        let p1 = ui.canvas.Pt.new(cx + std.f32.cos(a1) * r, cy + std.f32.sin(a1) * r)
+        c.tri_solid(center, p0, p1, ink, 0u32)
+        i += 1u64
+    }
+}
+
+fn line(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, ink: ui.Color) {
+    let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: width, ink: ink, caps: ui.CAP_ROUND }
+    c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), st)
+}
+
+fn draw_knob(
+    mut c: ui.canvas.Ctx,
+    cx_d: f32,
+    cy_d: f32,
+    r_d: f32,
+    angle_deg: f32,
+    scale: f32,
+    is_master: bool,
+) {
+    let cx: f32 = cx_d * scale
+    let cy: f32 = cy_d * scale
+    let r: f32 = (r_d - 0.5f32) * scale
+    let ring: ui.Color = ui.Color.from_rgb(0x454e5au32, 1.0f32)
+    let cap: ui.Color = col_knob_cap()
+    let tint: ui.Color = ui.Color.from_rgb(0x2b323eu32, 1.0f32)
+    circle_fan(mut c, cx, cy, r, 14u64, ring)
+    circle_fan(mut c, cx, cy, r * 0.70f32, 10u64, tint)
+    circle_fan(mut c, cx, cy, r * 0.58f32, 10u64, cap)
+    let rad: f32 = angle_deg * std.f32.PI / 180.0f32
+    let dirx: f32 = std.f32.sin(rad)
+    let diry: f32 = 0.0f32 - std.f32.cos(rad)
+    let inner: f32 = if is_master { r * 0.38f32 } else { r * 0.46f32 }
+    let outer: f32 = if is_master { r * 0.93f32 } else { r * 0.94f32 }
+    let w: f32 = if is_master { 4.0f32 } else { 3.2f32 } * scale
+    line(mut c, cx + dirx * inner, cy + diry * inner, cx + dirx * outer, cy + diry * outer, w, col_knob_pointer())
+    let dot_r: f32 = if is_master { 2.6f32 } else { 2.1f32 } * scale
+    circle_fan(mut c, cx, cy, dot_r, 8u64, ui.Color.from_rgb(0x181b20u32, 1.0f32))
+}
+
+fn paint_knobs_left(mut c: ui.canvas.Ctx, s: WindowState, scale: f32) {
+    draw_knob(mut c, MASTER_CX, MASTER_CY, MASTER_R, s.master_deg, scale, true)
+    draw_knob(mut c, ENCODERS[0].cx, ENCODERS[0].cy, ENCODERS[0].r, s.enc_deg[0], scale, false)
+    draw_knob(mut c, ENCODERS[1].cx, ENCODERS[1].cy, ENCODERS[1].r, s.enc_deg[1], scale, false)
+    draw_knob(mut c, ENCODERS[6].cx, ENCODERS[6].cy, ENCODERS[6].r, s.enc_deg[6], scale, false)
+}
+
+fn paint_knobs_right(mut c: ui.canvas.Ctx, s: WindowState, scale: f32) {
+    draw_knob(mut c, ENCODERS[2].cx, ENCODERS[2].cy, ENCODERS[2].r, s.enc_deg[2], scale, false)
+    draw_knob(mut c, ENCODERS[3].cx, ENCODERS[3].cy, ENCODERS[3].r, s.enc_deg[3], scale, false)
+    draw_knob(mut c, ENCODERS[4].cx, ENCODERS[4].cy, ENCODERS[4].r, s.enc_deg[4], scale, false)
+    draw_knob(mut c, ENCODERS[5].cx, ENCODERS[5].cy, ENCODERS[5].r, s.enc_deg[5], scale, false)
+}
+
+fn paint_pressed(mut c: ui.canvas.Ctx, s: WindowState, scale: f32) {
+    let shade: ui.Color = ui.Color.srgb(0u8, 0u8, 0u8, 0.20f32)
+    let i: u64 = 0u64
+    while i < 41u64 {
+        if s.pressed[i] {
+            let ctl: Control = CONTROLS[i]
+            let inset: f32 = 1.0f32
+            quad(
+                mut c,
+                (ctl.x + inset) * scale,
+                (ctl.y + inset) * scale,
+                (ctl.w - 2.0f32 * inset) * scale,
+                (ctl.h - 2.0f32 * inset) * scale,
+                shade,
+            )
+        }
+        i += 1u64
+    }
+}
+
+fn paint_key_leds(mut c: ui.canvas.Ctx, s: WindowState, scale: f32) {
+    if !s.power {
+        return
+    }
+    let i: u64 = 0u64
+    while i < 27u64 {
+        let ctl: Control = CONTROLS[14u64 + i]
+        let d: f32 = clamp01(s.leds[ctl.id.to_u64()])
+        let a: f32 = key_led_alpha(d)
+        if a > 0.0001f32 {
+            let (r, g, b) = key_led_rgb(d)
+            // Soft halo around the LED slot.
+            let gx: f32 = (ctl.led_cx - ctl.led_w * 0.5f32 - 2.0f32) * scale
+            let gy: f32 = (ctl.led_cy - ctl.led_h * 0.5f32 - 2.0f32) * scale
+            let gw: f32 = (ctl.led_w + 4.0f32) * scale
+            let gh: f32 = (ctl.led_h + 4.0f32) * scale
+            quad(mut c, gx, gy, gw, gh, ui.Color.srgb(255u8, 233u8, 196u8, 0.32f32 * a))
+            // Lit slot core.
+            let x: f32 = (ctl.led_cx - ctl.led_w * 0.5f32) * scale
+            let y: f32 = (ctl.led_cy - ctl.led_h * 0.5f32) * scale
+            quad(mut c, x, y, ctl.led_w * scale, ctl.led_h * scale, ui.Color.srgb(r, g, b, a))
+        }
+        i += 1u64
+    }
+}
+
+fn paint_button_leds(mut c: ui.canvas.Ctx, s: WindowState, scale: f32) {
+    if !s.power {
+        return
+    }
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let ctl: Control = CONTROLS[i]
+        let d: f32 = clamp01(s.leds[i])
+        let a: f32 = button_led_alpha(d)
+        if a > 0.0001f32 {
+            let (r, g, b) = button_led_rgb(ctl.led_kind)
+            // Cap backlight tint plus a brighter legend-area core.
+            quad(
+                mut c,
+                ctl.x * scale,
+                ctl.y * scale,
+                ctl.w * scale,
+                ctl.h * scale,
+                ui.Color.srgb(r, g, b, 0.20f32 * a),
+            )
+            let ix: f32 = (ctl.x + 10.0f32) * scale
+            let iy: f32 = (ctl.y + 8.0f32) * scale
+            let iw: f32 = (ctl.w - 20.0f32) * scale
+            let ih: f32 = (ctl.h - 16.0f32) * scale
+            quad(mut c, ix, iy, iw, ih, ui.Color.srgb(r, g, b, 0.22f32 * a))
+        }
+        i += 1u64
+    }
+}
+
+fn paint_power(mut c: ui.canvas.Ctx, s: WindowState, scale: f32) {
+    if s.power {
+        // Power LED on: glow + lit core over the idle off LED in the base art.
+        let cx: f32 = POWER_LED_X * scale
+        let cy: f32 = POWER_LED_Y * scale
+        circle_fan(mut c, cx, cy, (POWER_LED_R + 3.0f32) * scale, 12u64, ui.Color.srgb(87u8, 240u8, 140u8, 0.22f32))
+        circle_fan(mut c, cx, cy, POWER_LED_R * scale, 12u64, col_power_led_on())
+        // Switch moved right: cover the idle left slider and draw the on slider.
+        quad(mut c, SWITCH_OFF_X * scale, SWITCH_SLIDER_Y * scale, SWITCH_SLIDER_W * scale, (SWITCH_TRACK_Y - SWITCH_SLIDER_Y) * scale, col_bg())
+        quad(
+            mut c,
+            SWITCH_OFF_X * scale,
+            SWITCH_TRACK_Y * scale,
+            SWITCH_SLIDER_W * scale,
+            (SWITCH_SLIDER_Y + SWITCH_SLIDER_H - SWITCH_TRACK_Y) * scale,
+            ui.Color.from_rgb(0x5f6975u32, 1.0f32),
+        )
+        quad(
+            mut c,
+            SWITCH_ON_X * scale,
+            SWITCH_SLIDER_Y * scale,
+            SWITCH_SLIDER_W * scale,
+            SWITCH_SLIDER_H * scale,
+            col_switch_slider(),
+        )
+        let grip: ui.Color = ui.Color.from_rgb(0x7c8591u32, 1.0f32)
+        line(mut c, (SWITCH_ON_X + 8.0f32) * scale, 11.0f32 * scale, (SWITCH_ON_X + 8.0f32) * scale, 21.0f32 * scale, 1.0f32 * scale, grip)
+        line(mut c, (SWITCH_ON_X + 12.0f32) * scale, 11.0f32 * scale, (SWITCH_ON_X + 12.0f32) * scale, 21.0f32 * scale, 1.0f32 * scale, grip)
+        line(mut c, (SWITCH_ON_X + 16.0f32) * scale, 11.0f32 * scale, (SWITCH_ON_X + 16.0f32) * scale, 21.0f32 * scale, 1.0f32 * scale, grip)
+    }
+}
+
+fn outline_rect(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, width: f32, ink: ui.Color) {
+    line(mut c, x, y, x + w, y, width, ink)
+    line(mut c, x + w, y, x + w, y + h, width, ink)
+    line(mut c, x + w, y + h, x, y + h, width, ink)
+    line(mut c, x, y + h, x, y, width, ink)
+}
+
+fn paint_hover(mut c: ui.canvas.Ctx, s: WindowState, scale: f32) {
+    let ink: ui.Color = ui.Color.from_rgb(0x59b8ffu32, 0.75f32)
+    let w: f32 = 1.6f32 * scale
+    match s.hover.kind {
+        HitKind.Control => {
+            if s.hover.id.to_u64() < 41u64 {
+                let ctl: Control = CONTROLS[s.hover.id.to_u64()]
+                let pad: f32 = 1.2f32
+                outline_rect(
+                    mut c,
+                    (ctl.x - pad) * scale,
+                    (ctl.y - pad) * scale,
+                    (ctl.w + 2.0f32 * pad) * scale,
+                    (ctl.h + 2.0f32 * pad) * scale,
+                    w,
+                    ink,
+                )
+            }
+        }
+        HitKind.Encoder => {
+            if s.hover.id.to_u64() < 7u64 {
+                let e: Encoder = ENCODERS[s.hover.id.to_u64()]
+                let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND }
+                c.arc(ui.canvas.Pt.new(e.cx * scale, e.cy * scale), (e.r + 5.0f32) * scale, 0.0f32, 2.0f32 * std.f32.PI, st)
+            }
+        }
+        HitKind.Master => {
+            let st: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { width: w, ink: ink, caps: ui.CAP_ROUND }
+            c.arc(ui.canvas.Pt.new(MASTER_CX * scale, MASTER_CY * scale), (MASTER_R + 5.0f32) * scale, 0.0f32, 2.0f32 * std.f32.PI, st)
+        }
+        HitKind.Power => {
+            let pad: f32 = 2.0f32
+            outline_rect(
+                mut c,
+                (POWER_X - pad) * scale,
+                (POWER_Y - pad) * scale,
+                (POWER_W + 2.0f32 * pad) * scale,
+                (POWER_H + 2.0f32 * pad) * scale,
+                w,
+                ink,
+            )
+        }
+        HitKind.None => ()
+    }
+}
+
+// ---- frame declaration ----------------------------------------------------
+
+pub fn draw(s: WindowState, mut v: ui.View<Msg>) {
+    let vp: ui.Size = v.vp()
+    let f: Fit = fit(vp.w, vp.h)
+    let scale: f32 = f.scale
+    let stage_w: f32 = f.w
+    let stage_h: f32 = f.h
+    let root_style: ui.StyleId = v.style(ui.Style { bg: .Some(col_bg()) })
+    let wrap_style: ui.StyleId = v.style(ui.Style {
+        pad: ui.Insets { left: f.ox, top: f.oy, right: 0.0f32, bottom: 0.0f32 },
+    })
+    let lcd_x: f32 = SCREEN_X * scale
+    let lcd_y: f32 = SCREEN_Y * scale
+    let lcd_w: f32 = SCREEN_W * scale
+    let lcd_h: f32 = SCREEN_H * scale
+    let lcd_style: ui.StyleId = v.style(ui.Style {
+        pad: ui.Insets { left: lcd_x, top: lcd_y, right: 0.0f32, bottom: 0.0f32 },
+    })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_style }) { mut v =>
+        // The stage is offset by the letterbox origin (ox, oy) inside the window.
+        v.col("stagewrap", ui.Box {
+            w: .Fixed { pt: f.ox + stage_w },
+            h: .Fixed { pt: f.oy + stage_h },
+            style: wrap_style,
+        }) { mut v =>
+            v.stack("stage", ui.Box { w: .Fixed { pt: stage_w }, h: .Fixed { pt: stage_h } }) { mut v =>
+                v.image("panel", ui.Size { w: stage_w, h: stage_h }, s.panel_img)
+                v.canvas("knobs_left", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
+                    paint_knobs_left(mut c, s, scale)
+                })
+                v.canvas("knobs_right", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
+                    paint_knobs_right(mut c, s, scale)
+                })
+                v.canvas("pressed", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
+                    paint_pressed(mut c, s, scale)
+                })
+                v.canvas("leds_keys", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
+                    paint_key_leds(mut c, s, scale)
+                })
+                v.canvas("leds_buttons", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
+                    paint_button_leds(mut c, s, scale)
+                })
+                v.canvas("power", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
+                    paint_power(mut c, s, scale)
+                })
+                // LCD image sits at the design LCD rect (288, 94, 176, 176).
+                v.col("lcdwrap", ui.Box {
+                    w: .Fixed { pt: lcd_x + lcd_w },
+                    h: .Fixed { pt: lcd_y + lcd_h },
+                    style: lcd_style,
+                }) { mut v =>
+                    v.image("lcd", ui.Size { w: lcd_w, h: lcd_h }, s.lcd_img)
+                }
+                v.canvas("hover", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
+                    paint_hover(mut c, s, scale)
+                })
+            }
+        }
+    }
+}
