@@ -1,0 +1,326 @@
+namespace emulator
+
+// Hermetic tests for `fm1 trace`: bounded JSONL ring, summary, stop/breakpoint
+// semantics matching run, caps, trap/exception events and parser teaching.
+
+fn tr_path(t_path: str, leaf: str) -> str {
+    std.path.join(t_path, leaf)
+}
+
+fn tr_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+fn tr_open_opts(file: str, session: str, raw: bool, entry: u32) -> OpenOptions {
+    OpenOptions {
+        firmware: file.clone(),
+        session: .Some(session.clone()),
+        raw: raw,
+        has_entry: raw || entry != 0u32,
+        entry: entry,
+        profile: PROFILE_COMPAT_240.clone(),
+        json: true,
+    }
+}
+
+fn tr_run_opts(session: str, cond: RunCond, cond_text: str, steps: u64) -> RunOpOptions {
+    RunOpOptions {
+        session: .Some(session.clone()),
+        json: true,
+        cond: cond,
+        cond_text: cond_text.clone(),
+        steps: .Some(steps),
+        ms: .None,
+    }
+}
+
+fn tr_trace_opts(
+    session: str,
+    cond: RunCond,
+    cond_text: str,
+    steps: u64,
+    max: Option<u64>,
+    out: Option<str>,
+) -> TraceOptions {
+    TraceOptions {
+        session: .Some(session.clone()),
+        json: true,
+        cond: cond,
+        cond_text: cond_text.clone(),
+        steps: .Some(steps),
+        ms: .None,
+        max: max,
+        out: out.clone(),
+    }
+}
+
+fn tr_bp_opts_add(session: str, spec: str) -> BreakpointOptions {
+    let adds = Vec.new<str>()
+    adds.push(spec.clone())
+    BreakpointOptions {
+        session: .Some(session.clone()),
+        json: true,
+        adds: adds,
+        removes: Vec.new<str>(),
+        list: false,
+        clear: false,
+    }
+}
+
+@overflow(wrap)
+fn tr_emit_imm(mut p: Vec<u8>, reg: u8, val: u32) {
+    p.push(0xC0u8 | reg)
+    p.push(0xFFu8)
+    p.push((val & 0xFFu32).to_u8())
+    p.push(((val >> 8u32) & 0xFFu32).to_u8())
+    p.push(((val >> 16u32) & 0xFFu32).to_u8())
+    p.push(((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+@overflow(wrap)
+fn tr_emit_store(mut p: Vec<u8>, addr: u32, val: u32) {
+    tr_emit_imm(mut p, 0u8, addr)
+    tr_emit_imm(mut p, 1u8, val)
+    p.push(0x81u8)
+    p.push(0x60u8)
+}
+
+@overflow(wrap)
+fn tr_trap_image() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    tr_emit_store(mut p, TRAP_MAILBOX_ADDR, 4u32)
+    tr_emit_store(mut p, TRAP_MAILBOX_ADDR + 4u32, 22u32)
+    tr_emit_store(mut p, TRAP_MAILBOX_ADDR + 8u32, 0x12345678u32)
+    tr_emit_store(mut p, TRAP_MAILBOX_ADDR + 12u32, 0u32)
+    p.push(0x23u8)
+    p.push(0x00u8)
+    p.push(0x19u8)
+    p.push(0x1Cu8)
+    p.push(0xF0u8)
+    p.push(0x5Eu8)
+    p
+}
+
+test "trace argument parser teaches bad input" {
+    match parse_trace_args(["--help"]) {
+        TraceParse.Help => {}
+        _ => { assert false }
+    }
+    match parse_trace_args(["--max", "0"]) {
+        TraceParse.Usage { message } => { assert message.contains("--max must be at least 1") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--max", "x"]) {
+        TraceParse.Usage { message } => { assert message.contains("invalid --max") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--max"]) {
+        TraceParse.Usage { message } => { assert message.contains("--max needs") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--steps", "nope"]) {
+        TraceParse.Usage { message } => { assert message.contains("invalid --steps") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--ms", "999999999999999999"]) {
+        TraceParse.Usage { message } => { assert message.contains("invalid --ms") || message.contains("too large") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--until", "weird"]) {
+        TraceParse.Usage { message } => { assert message.contains("unknown --until") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--until", "pc=zz"]) {
+        TraceParse.Usage { message } => { assert message.contains("invalid --until pc") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--out"]) {
+        TraceParse.Usage { message } => { assert message.contains("--out needs") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--out="]) {
+        TraceParse.Usage { message } => { assert message.contains("non-empty") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--bogus"]) {
+        TraceParse.Usage { message } => { assert message.contains("unknown option") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["file.bin"]) {
+        TraceParse.Usage { message } => { assert message.contains("takes no FILE") }
+        _ => { assert false }
+    }
+    match parse_trace_args(["--session", "s1", "--steps=5", "--max=7", "--until=pc=0x02000002", "--out=out.jsonl"]) {
+        TraceParse.Go { options } => {
+            assert options.session is .Some("s1")
+            assert options.steps is .Some(5u64)
+            assert options.max is .Some(7u64)
+            assert options.out is .Some("out.jsonl")
+            assert options.cond_text == "pc=0x02000002"
+        }
+        _ => { assert false }
+    }
+}
+
+test "trace records insns and summary writes JSONL and matches run state" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1tr")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = tr_path(t.path(), ".fm1")
+        let bin: str = tr_path(t.path(), "loop.bin")
+        tr_write(bin, b"\x19\x1c\xf0\x5e")?
+
+        let _o1: OpenResult = op_open(root, tr_open_opts(bin, "t1", true, 0x02000000u32))?
+        let tr: TraceResult = op_trace(root, tr_trace_opts("t1", RunCond.Limit, "limit", 20u64, .None, .None))?
+        assert tr.stopped == "limit_guest"
+        assert tr.steps == 20u64
+        assert tr.cycle == 20u64
+        assert tr.count == 21u64 // 20 insns + stop event
+        assert tr.events_total == 21u64
+        assert tr.events_omitted == 0u64
+        assert !tr.truncated
+        assert !tr.file_truncated
+        assert tr.distinct_pcs == 2u64
+        assert tr.hotspots.len() == 2u64
+        assert tr.hotspots[0].count == 10u64
+        assert tr.hotspots[1].count == 10u64
+        assert tr.hotspots_omitted == 0u64
+        assert tr.path_bytes > 0u64
+        assert tr.path_hash.len() == 64u64
+        let file_bytes: Vec<u8> = std.sys.Fs.read(tr.path)?
+        assert file_bytes.len() == tr.path_bytes
+        assert sha256_hex(file_bytes.view_of()) == tr.path_hash
+        let text: str = std.text.from_utf8_slice(file_bytes.view_of())?
+        let lines: Vec<str> = text.lines()
+        assert lines.len() == 21u64
+        assert text.contains("\"kind\":\"insn\"")
+        assert text.contains("\"form\":\"add.rrr\"")
+        assert text.contains("\"kind\":\"stop\"")
+        assert text.contains("\"pc\":\"0x02000000\"")
+        let tr_json: str = std.json.encode<TraceResult>(tr)
+        assert tr_json.contains("\"state_hash\"")
+        assert tr_json.contains("\"path_hash\"")
+        assert tr_json.len() < 32768u64
+
+        // Same run on an identical session produces the same stop and state.
+        let _o2: OpenResult = op_open(root, tr_open_opts(bin, "r1", true, 0x02000000u32))?
+        let rn: RunOpResult = op_run(root, tr_run_opts("r1", RunCond.Limit, "limit", 20u64))?
+        assert rn.stopped == tr.stopped
+        assert rn.steps == tr.steps
+        assert rn.cycle == tr.cycle
+        assert rn.pc == tr.pc
+        assert rn.state_hash == tr.state_hash
+        let st: StateOpResult = op_state(root, SimpleOptions { session: .Some("t1"), json: true })?
+        assert st.state_hash == tr.state_hash
+        let log_text: str = std.sys.Fs.read_text(tr_path(t.path(), ".fm1/t1/log"))?
+        assert log_text.contains("op=trace")
+        assert log_text.contains("count=21")
+
+        // Ring cap keeps the most recent records and reports omissions.
+        let _o3: OpenResult = op_open(root, tr_open_opts(bin, "t3", true, 0x02000000u32))?
+        let capped: TraceResult = op_trace(root, tr_trace_opts("t3", RunCond.Limit, "limit", 30u64, .Some(5u64), .None))?
+        assert capped.max_records == 5u64
+        assert capped.count == 5u64
+        assert capped.events_total == 31u64
+        assert capped.events_omitted == 26u64
+        assert capped.truncated
+        assert capped.note.contains("ring retained last 5")
+        let cap_bytes: Vec<u8> = std.sys.Fs.read(capped.path)?
+        let cap_text: str = std.text.from_utf8_slice(cap_bytes.view_of())?
+        let cap_lines: Vec<str> = cap_text.lines()
+        assert cap_lines.len() == 5u64
+        assert cap_lines[4].contains("\"kind\":\"stop\"")
+        assert cap_lines[0].contains("\"seq\":26")
+
+        // --out writes to the requested path; hard max cap is reported.
+        let custom: str = tr_path(t.path(), "custom-trace.jsonl")
+        let _o4: OpenResult = op_open(root, tr_open_opts(bin, "t4", true, 0x02000000u32))?
+        let out_res: TraceResult = op_trace(root, tr_trace_opts("t4", RunCond.Limit, "limit", 3u64, .Some(100000u64), .Some(custom.clone())))?
+        assert out_res.path == custom
+        assert out_res.max_records == TRACE_MAX_RECORDS
+        assert out_res.note.contains("capped to")
+        assert out_res.count == 4u64 // 3 insns + stop
+        assert std.sys.Fs.exists(custom) ?? false
+        let ctext: str = std.sys.Fs.read_text(custom)?
+        assert ctext.lines().len() == 4u64
+        assert ctext.contains("\"kind\":\"insn\"")
+    }
+}
+
+test "trace stops on breakpoints conditions faults and traps" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1trb")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = tr_path(t.path(), ".fm1")
+        let bin: str = tr_path(t.path(), "loop.bin")
+        tr_write(bin, b"\x19\x1c\xf0\x5e")?
+
+        // Exec breakpoint at the loop's second instruction (same as run).
+        let _o1: OpenResult = op_open(root, tr_open_opts(bin, "b1", true, 0x02000000u32))?
+        let _bp1: BreakpointOpResult = op_breakpoint(root, tr_bp_opts_add("b1", "exec:0x02000002"))?
+        let tb: TraceResult = op_trace(root, tr_trace_opts("b1", RunCond.Limit, "limit", 100u64, .Some(32u64), .None))?
+        assert tb.stopped == "breakpoint"
+        assert tb.steps == 1u64
+        assert tb.breakpoint is .Some(_)
+        if tb.breakpoint is .Some(bp_hit) {
+            assert bp_hit.id == 1u64
+            assert bp_hit.kind == "exec"
+            assert bp_hit.addr == "0x02000002"
+        } else {
+            assert false
+        }
+        assert tb.count == 2u64 // one insn + stop
+
+        let _o2: OpenResult = op_open(root, tr_open_opts(bin, "b2", true, 0x02000000u32))?
+        let _bp2: BreakpointOpResult = op_breakpoint(root, tr_bp_opts_add("b2", "exec:0x02000002"))?
+        let rb: RunOpResult = op_run(root, tr_run_opts("b2", RunCond.Limit, "limit", 100u64))?
+        assert rb.stopped == tb.stopped
+        assert rb.steps == tb.steps
+        assert rb.state_hash == tb.state_hash
+
+        // --until pc stops before executing the target pc.
+        let _o3: OpenResult = op_open(root, tr_open_opts(bin, "c1", true, 0x02000000u32))?
+        let tc: TraceResult = op_trace(root, tr_trace_opts("c1", RunCond.Pc { addr: 0x02000002u32 }, "pc=0x02000002", 100u64, .None, .None))?
+        assert tc.stopped == "condition"
+        assert tc.steps == 1u64
+        assert tc.count == 2u64
+        assert tc.hotspots.len() == 1u64
+        assert tc.hotspots[0].count == 1u64
+
+        // Unknown instruction stops and is recorded in the file.
+        let bad: str = tr_path(t.path(), "bad.bin")
+        tr_write(bad, b"\x04\x00")?
+        let _o4: OpenResult = op_open(root, tr_open_opts(bad, "u1", true, 0x02000000u32))?
+        let tu: TraceResult = op_trace(root, tr_trace_opts("u1", RunCond.Limit, "limit", 10u64, .None, .None))?
+        assert tu.stopped == "unknown_instruction"
+        assert tu.count == 1u64 // only the stop event
+        assert tu.hotspots.is_empty()
+        let ut: str = std.sys.Fs.read_text(tu.path)?
+        assert ut.contains("\"kind\":\"stop\"")
+        assert ut.contains("\"detail\":\"unknown_instruction\"")
+
+        // Blood trap: stopped early with trap/exception/stop events and fields.
+        let trap_bin: str = tr_path(t.path(), "trap.bin")
+        let img: Vec<u8> = tr_trap_image()
+        tr_write(trap_bin, img.view_of())?
+        let _o5: OpenResult = op_open(root, tr_open_opts(trap_bin, "x1", true, 0x02000000u32))?
+        let tx: TraceResult = op_trace(root, tr_trace_opts("x1", RunCond.Limit, "limit", 1000u64, .None, .None))?
+        assert tx.stopped == "fault"
+        assert tx.trap_kind is .Some(4u32)
+        assert tx.trap_name == "bounds_check"
+        assert tx.trap_expr_id is .Some(22u32)
+        assert tx.trap_fn_id is .Some(0x12345678u32)
+        assert exit_code_for_stopped(tx.stopped) == 1u8
+        let ttext: str = std.sys.Fs.read_text(tx.path)?
+        assert ttext.contains("\"kind\":\"trap\"")
+        assert ttext.contains("\"form\":\"bounds_check\"")
+        assert ttext.contains("\"kind\":\"exception\"")
+        assert ttext.contains("\"kind\":\"stop\"")
+
+        let _o6: OpenResult = op_open(root, tr_open_opts(trap_bin, "x2", true, 0x02000000u32))?
+        let rx: RunOpResult = op_run(root, tr_run_opts("x2", RunCond.Limit, "limit", 1000u64))?
+        assert rx.stopped == tx.stopped
+        assert rx.state_hash == tx.state_hash
+        assert rx.trap_name == tx.trap_name
+    }
+}

@@ -626,6 +626,10 @@ pub struct CheckPackageResult {
     @std.Json(omit_empty) pub unknown_sample: Vec<str>,
     pub exceptions: u64,
     @std.Json(omit_empty) pub exception_first: str,
+    @std.Json(omit_empty) pub trap_kind: Option<u32>,
+    @std.Json(omit_empty) pub trap_name: str,
+    @std.Json(omit_empty) pub trap_expr_id: Option<u32>,
+    @std.Json(omit_empty) pub trap_fn_id: Option<u32>,
     pub dropouts: u64,
     pub silent: bool,
     pub silent_expected: bool,
@@ -997,6 +1001,10 @@ fn check_missing_result(label: str, reason: str, info: CheckCatalogInfo) -> Chec
         unknown_sample: Vec.new<str>(),
         exceptions: 0u64,
         exception_first: "",
+        trap_kind: .None,
+        trap_name: "",
+        trap_expr_id: .None,
+        trap_fn_id: .None,
         dropouts: 0u64,
         silent: true,
         silent_expected: false,
@@ -1041,6 +1049,10 @@ fn check_fail_simple(parts: CheckFailParts) -> CheckPackageResult {
         unknown_sample: Vec.new<str>(),
         exceptions: 0u64,
         exception_first: "",
+        trap_kind: .None,
+        trap_name: "",
+        trap_expr_id: .None,
+        trap_fn_id: .None,
         dropouts: 0u64,
         silent: true,
         silent_expected: false,
@@ -1100,6 +1112,10 @@ fn check_run_machine(
     let retired: u64 = 0u64
     let exceptions: u64 = 0u64
     let exception_first: str = ""
+    let trap_kind: u32 = 0u32
+    let trap_name: str = ""
+    let trap_expr_id: u32 = 0u32
+    let trap_fn_id: u32 = 0u32
     let halted: bool = false
     while m.cycle() < limit_cycles && !halted {
         let inner: u64 = 0u64
@@ -1136,17 +1152,47 @@ fn check_run_machine(
                 stop_pc = sr.pc
                 stop_fault_kind = sr.fault_kind
                 stop_fault_addr = sr.fault_addr
+                if sr.fault_kind == cpu.EXC_ILLEGAL {
+                    match read_trap_mailbox_machine(m) {
+                        .Some(t) => {
+                            trap_kind = t.kind
+                            trap_name = t.name.clone()
+                            trap_expr_id = t.expr_id
+                            trap_fn_id = t.fn_id
+                        }
+                        .None => {}
+                    }
+                }
                 halted = true
                 break
             }
+            let trap_hit: bool = false
             match sr.exception {
                 .Some(ex) => {
                     exceptions += 1u64
                     if exception_first.is_empty() {
                         exception_first = check_exception_text(ex)
                     }
+                    if ex.kind == cpu.EXC_ILLEGAL {
+                        match read_trap_mailbox_machine(m) {
+                            .Some(t) => {
+                                trap_hit = true
+                                trap_kind = t.kind
+                                trap_name = t.name.clone()
+                                trap_expr_id = t.expr_id
+                                trap_fn_id = t.fn_id
+                            }
+                            .None => {}
+                        }
+                    }
                 }
                 .None => {}
+            }
+            if trap_hit {
+                stopped = "fault"
+                stop_pc = sr.pc
+                halted = true
+                break
             }
             inner += 1u64
         }
@@ -1209,7 +1255,12 @@ fn check_run_machine(
         reason = "truncated instruction at ${hex32(stop_pc)}"
     } else if stopped == "fault" {
         status = "fail"
-        reason = "fault kind ${stop_fault_kind} at ${hex32(stop_pc)} near ${hex32(stop_fault_addr)}"
+        if trap_kind != 0u32 {
+            let msg: str = trap_message(trap_name, trap_expr_id, trap_fn_id)
+            reason = "$msg at ${hex32(stop_pc)}: fatal Blood runtime trap"
+        } else {
+            reason = "fault kind ${stop_fault_kind} at ${hex32(stop_pc)} near ${hex32(stop_fault_addr)}"
+        }
     } else if stopped == "limit_wall" {
         status = "fail"
         reason = "wall-time limit reached at ${hex32(stop_pc)} (${wall_ms} ms wall)"
@@ -1233,10 +1284,17 @@ fn check_run_machine(
         }
     }
 
-    let pc_str: str = hex32(m.cpu.pc)
+    let result_pc: u32 = if stopped == "fault" || stopped == "unimplemented"
+        || stopped == "unknown_instruction" || stopped == "truncated"
+        || stopped == "limit_wall" {
+        stop_pc
+    } else {
+        m.cpu.pc
+    }
+    let pc_str: str = hex32(result_pc)
     let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
-    let halt_pc: u32 = m.cpu.pc
+    let halt_pc: u32 = result_pc
     let st: MachineState = MachineState {
         machine: m,
         profile: 0u8,
@@ -1270,6 +1328,10 @@ fn check_run_machine(
         unknown_sample: unknown_sample,
         exceptions: exceptions_total,
         exception_first: exception_first,
+        trap_kind: if trap_kind != 0u32 { .Some(trap_kind) } else { .None },
+        trap_name: trap_name.clone(),
+        trap_expr_id: if trap_kind != 0u32 { .Some(trap_expr_id) } else { .None },
+        trap_fn_id: if trap_kind != 0u32 { .Some(trap_fn_id) } else { .None },
         dropouts: audio_info.dropouts,
         silent: audio_info.silent,
         silent_expected: audio_info.silent_expected,

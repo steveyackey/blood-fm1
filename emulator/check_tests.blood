@@ -121,6 +121,20 @@ fn ct_soft_reset_image() -> Vec<u8> {
     p
 }
 
+/// Writes the Blood trap mailbox (bounds_check, expr 22) then executes btbclr
+/// (illegal trap instruction), followed by a loop. Trap PC is offset 56.
+fn ct_trap_image() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    ct_emit_store(mut p, TRAP_MAILBOX_ADDR, 4u32)
+    ct_emit_store(mut p, TRAP_MAILBOX_ADDR + 4u32, 22u32)
+    ct_emit_store(mut p, TRAP_MAILBOX_ADDR + 8u32, 0x12345678u32)
+    ct_emit_store(mut p, TRAP_MAILBOX_ADDR + 12u32, 0u32)
+    p.push(0x23u8)
+    p.push(0x00u8)
+    ct_append_loop(mut p)
+    p
+}
+
 fn ct_sample_entry(pkg: str) -> CatalogEntry {
     CatalogEntry {
         id: "tiny",
@@ -685,6 +699,40 @@ test "check runner gates unknown access reset and exception" {
         assert r3.exception_first.contains("misaligned")
         assert r3.reason.contains("CPU exception")
         assert s3.exception_packages == 1u64
+    }
+}
+
+test "check runner stops early on blood trap and reports name and pc" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1checktrap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let entries: Vec<CatalogEntry> = Vec.new<CatalogEntry>()
+        let trap_file: Vec<u8> = ct_wrap(ct_trap_image().view_of())?
+        let trap_path: str = std.path.join(t.path(), "trap.fwsc")
+        ct_write_file(trap_path, trap_file.view_of())?
+        let ids = Vec.new<str>()
+        ids.push(trap_path.clone())
+        let summary: CheckSummary = check_execute(ct_plan(move ids, 5u64), "", entries.view_of())
+        assert summary.checked == 1u64 && summary.fail == 1u64 && summary.pass == 0u64
+        assert check_exit_code(summary) == 1u8
+        let r: CheckPackageResult = summary.results[0]
+        assert r.status == "fail"
+        assert r.stopped == "fault"
+        assert r.trap_kind is .Some(4u32)
+        assert r.trap_name == "bounds_check"
+        assert r.trap_expr_id is .Some(22u32)
+        assert r.trap_fn_id is .Some(0x12345678u32)
+        assert r.pc == hex32(package.APP_ENTRY + 56u32)
+        assert r.reason.contains("Blood trap bounds_check")
+        assert r.reason.contains(hex32(package.APP_ENTRY + 56u32))
+        assert r.reason.contains("fatal Blood runtime trap")
+        // Stopped early at the trap, far before the 5 ms guest limit.
+        assert r.cycle < 5u64 * CYCLES_PER_MS
+        let rjson: str = std.json.encode<CheckPackageResult>(r)
+        assert rjson.contains("\"trap_name\":\"bounds_check\"")
+        assert rjson.contains("\"trap_kind\":4")
+        assert summary.failures.len() == 1u64
+        assert summary.failures[0].reason.contains("bounds_check")
     }
 }
 

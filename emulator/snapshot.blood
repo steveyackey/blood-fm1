@@ -877,6 +877,8 @@ pub fn human_snapshot(r: SnapshotResult) -> str {
             s.push("\n")
             k += 1u64
         }
+    } else if r.action == "list" {
+        s.push("snapshots: none (0)\n")
     }
     s.push("cycle: ${r.cycle} (${r.ms} ms), state_hash: ${r.state_hash}\n")
     s

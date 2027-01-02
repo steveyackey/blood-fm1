@@ -681,6 +681,7 @@ pub struct WhoWroteResult {
     pub pc: str,
     pub disasm: str,
     pub form: str,
+    @std.Json(omit_empty) pub source: str,
     pub cycle: u64,
     pub ms: f64,
     pub write_cycle: u64,
@@ -946,6 +947,7 @@ pub fn op_who_wrote(root: str, opts: WhoWroteOptions) -> WhoWroteResult needs { 
         writer_disasm = d.0
         writer_form = d.1
     }
+    let writer_source: str = if found { format_source_line(meta.lines, writer_pc) } else { "" }
     let cycles_covered: u64 = if h_end >= h_start { h_end - h_start } else { 0u64 }
     let addr_str: str = hex32(addr)
     let final_value_str: str = hex32(h_final_word)
@@ -973,6 +975,9 @@ pub fn op_who_wrote(root: str, opts: WhoWroteOptions) -> WhoWroteResult needs { 
         evidence.push("write: cycle=$writer_cycle instruction=$writer_insn aligned_before=${writer_before} aligned_after=${writer_after}".clone())
         if !writer_disasm.is_empty() {
             evidence.push("instruction: ${writer_disasm}".clone())
+        }
+        if !writer_source.is_empty() {
+            evidence.push("source: ${writer_source}".clone())
         }
     } else {
         evidence.push("horizon: start_cycle=$h_start end_cycle=$h_end cycles_covered=$cycles_covered truncated=$h_truncated".clone())
@@ -1009,6 +1014,7 @@ pub fn op_who_wrote(root: str, opts: WhoWroteOptions) -> WhoWroteResult needs { 
         pc: pc_str,
         disasm: writer_disasm,
         form: writer_form,
+        source: writer_source,
         cycle: cur_cycle,
         ms: cur_cycle.to_f64() / 240000.0,
         write_cycle: writer_cycle,
@@ -1026,7 +1032,7 @@ pub fn op_who_wrote(root: str, opts: WhoWroteOptions) -> WhoWroteResult needs { 
     }
 }
 
-pub const WHO_WROTE_USAGE: str = "usage: fm1 who_wrote [--session S] --addr HEX [--horizon N] [--json]  (alias: who-wrote)\n  --session S          session name (may be omitted when exactly one session exists)\n  --addr HEX           memory or MMIO address to inspect (e.g. 0x01c40000)\n  --horizon N          only search the last N retired instructions (default: retained rewind history)\n  --json               print one JSON object\n  --help, -h           show this help\nReplays from the earliest retained rewind snapshot (or the snapshot before the horizon) on a copy with a write watch and reports the last instruction that changed the address. Read-only: state_hash is unchanged.\n"
+pub const WHO_WROTE_USAGE: str = "usage: fm1 who_wrote [--session S] --addr HEX [--horizon N] [--json]  (alias: who-wrote)\n  --session S          session name (may be omitted when exactly one session exists)\n  --addr HEX           memory or MMIO address to inspect (e.g. 0x01c40000)\n  --horizon N          only search the last N retired instructions (default: retained rewind history)\n  --json               print one JSON object\n  --help, -h           show this help\nReplays from the earliest retained rewind snapshot (or the snapshot before the horizon) on a copy with a write watch and reports the last instruction that changed the address. Read-only: state_hash is unchanged.\nWhen the session ELF has DWARF .debug_line (v2-4), source reports the writer's file:line.\n"
 
 pub fn human_step_back(r: StepBackResult) -> str {
     let s: str = "rewound: ${r.from_pc} -> ${r.pc} (${r.steps} instruction(s), ${r.replayed} replayed)\n"
@@ -1072,6 +1078,9 @@ pub fn human_who_wrote(r: WhoWroteResult) -> str {
         s.push("value: ${r.value} (width ${r.width}) aligned ${r.before} -> ${r.after}\n")
         if !r.disasm.is_empty() {
             s.push("instruction: ${r.disasm}\n")
+        }
+        if !r.source.is_empty() {
+            s.push("source: ${r.source}\n")
         }
     } else {
         s.push("\n")

@@ -1099,3 +1099,386 @@ test "explain covers access faults exceptions gap watchdog and audio dropout" {
         assert lx.disasm.contains("goto -4")
     }
 }
+
+// ---------------------------------------------------------------------------
+// DWARF .debug_line fixture and source-line integration tests.
+
+fn s5_push_sh(
+    mut b: std.bytes.Bytes,
+    name: u32,
+    stype: u32,
+    off: u32,
+    size: u32,
+    link: u32,
+    align: u32,
+    entsize: u32,
+) {
+    b.push_u32_le(name)
+    b.push_u32_le(stype)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(off)
+    b.push_u32_le(size)
+    b.push_u32_le(link)
+    b.push_u32_le(0u32)
+    b.push_u32_le(align)
+    b.push_u32_le(entsize)
+}
+
+fn s5_dwarf_line_unit_base_ver(base: u32, ver: u16) -> Vec<u8> {
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_byte(1u8) // min_inst_len
+    if ver >= 4u16 {
+        hdr.push_byte(1u8) // max_ops_per_inst
+    }
+    hdr.push_byte(1u8) // default_is_stmt
+    hdr.push_byte(0xFBu8) // line_base = -5
+    hdr.push_byte(14u8) // line_range
+    hdr.push_byte(13u8) // opcode_base
+    let lens: [u8; 12] = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8]
+    for i in 0..12u64 {
+        hdr.push_byte(lens[i])
+    }
+    hdr.push_bytes(b"src\x00\x00") // dir 1 = src, terminated by empty string
+    hdr.push_bytes(b"main.c\x00")
+    hdr.push_byte(1u8) // file dir index
+    hdr.push_byte(0u8) // mtime
+    hdr.push_byte(0u8) // size
+    hdr.push_byte(0u8) // end file table
+
+    let prog = std.bytes.Bytes.new()
+    // DW_LNE_set_address 0x02000120
+    prog.push_byte(0u8)
+    prog.push_byte(5u8)
+    prog.push_byte(2u8)
+    prog.push_u32_le(base)
+    // DW_LNS_advance_line +9 (line 1 -> 10)
+    prog.push_byte(3u8)
+    prog.push_byte(9u8)
+    prog.push_byte(1u8) // DW_LNS_copy -> row line 10
+    prog.push_byte(2u8) // advance_pc 2
+    prog.push_byte(2u8)
+    prog.push_byte(22u8) // special opcode: +4 lines -> line 14, addr +0
+    prog.push_byte(2u8) // advance_pc 2 -> end_sequence addr 0x02000124
+    prog.push_byte(2u8)
+    prog.push_byte(0u8) // DW_LNE_end_sequence
+    prog.push_byte(1u8)
+    prog.push_byte(1u8)
+
+    let ulen: u64 = 2u64 + 4u64 + hdr.len() + prog.len()
+    let unit = std.bytes.Bytes.new()
+    unit.push_u32_le(ulen.to_u32())
+    unit.push_u16_le(ver)
+    unit.push_u32_le(hdr.len().to_u32())
+    unit.push_bytes(hdr.view_of())
+    unit.push_bytes(prog.view_of())
+    std.bytes.Bytes.into_vec(move unit)
+}
+
+fn s5_dwarf_line_unit_ver(ver: u16) -> Vec<u8> {
+    s5_dwarf_line_unit_base_ver(0x02000120u32, ver)
+}
+
+fn s5_dwarf_line_unit() -> Vec<u8> {
+    s5_dwarf_line_unit_ver(4u16)
+}
+
+fn s5_elf_lines_bytes() -> Vec<u8> {
+    let dbg: Vec<u8> = s5_dwarf_line_unit()
+    let code_off: u64 = 84u64
+    let sym_off: u64 = 88u64
+    let str_off: u64 = 120u64
+    let str_len: u64 = 10u64
+    let dbg_off: u64 = str_off + str_len
+    let shstr_off: u64 = dbg_off + dbg.len()
+    let shstr_len: u64 = 39u64
+    let sh_off: u64 = shstr_off + shstr_len
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    b.push_u16_le(2u16)
+    b.push_u16_le(ELF_EM_PI32V2)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0x02000120u32) // e_entry
+    b.push_u32_le(52u32) // e_phoff
+    b.push_u32_le(sh_off.to_u32()) // e_shoff
+    b.push_u32_le(0u32)
+    b.push_u16_le(52u16)
+    b.push_u16_le(32u16)
+    b.push_u16_le(1u16) // e_phnum
+    b.push_u16_le(40u16)
+    b.push_u16_le(5u16) // e_shnum
+    b.push_u16_le(4u16) // e_shstrndx = .shstrtab
+    // Program header: code in XIP.
+    b.push_u32_le(1u32)
+    b.push_u32_le(code_off.to_u32())
+    b.push_u32_le(0x02000120u32)
+    b.push_u32_le(0x02000120u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(5u32)
+    b.push_u32_le(0x1000u32)
+    // Code bytes: add.rrr r1 = r1 + r1; bnez r0, -4
+    b.push_bytes(b"\x19\x1c\xf0\x5e")
+    // .symtab at 88: null + fw_entry
+    b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    b.push_u32_le(1u32)
+    b.push_u32_le(0x02000120u32)
+    b.push_u32_le(4u32)
+    b.push_byte(0x12u8)
+    b.push_byte(0u8)
+    b.push_u16_le(1u16)
+    // .strtab at 120: "\0fw_entry\0" (10 bytes)
+    b.push_bytes(b"\x00fw_entry\x00")
+    // .debug_line
+    b.push_bytes(dbg.view_of())
+    // .shstrtab: offsets 0 "", 1 ".symtab", 9 ".strtab", 17 ".debug_line", 29 ".shstrtab"
+    b.push_bytes(b"\x00.symtab\x00.strtab\x00.debug_line\x00.shstrtab\x00")
+    // Section headers.
+    b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    s5_push_sh(mut b, 1u32, 2u32, sym_off.to_u32(), 32u32, 2u32, 4u32, 16u32)
+    s5_push_sh(mut b, 9u32, 3u32, str_off.to_u32(), str_len.to_u32(), 0u32, 1u32, 0u32)
+    s5_push_sh(mut b, 17u32, 1u32, dbg_off.to_u32(), dbg.len().to_u32(), 0u32, 1u32, 0u32)
+    s5_push_sh(mut b, 29u32, 3u32, shstr_off.to_u32(), shstr_len.to_u32(), 0u32, 1u32, 0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "dwarf debug_line parses versions 2 to 4 and rejects bad versions" {
+    let v: u64 = 2u64
+    while v <= 4u64 {
+        let unit: Vec<u8> = s5_dwarf_line_unit_ver(v.to_u16())
+        let tbl: ElfLineTable = parse_debug_line(unit.view_of())?
+        assert tbl.version == v
+        assert tbl.files.len() == 1u64
+        assert tbl.files[0] == "src/main.c"
+        assert tbl.rows.len() == 2u64
+        assert format_source_line(tbl, 0x02000120u32) == "src/main.c:10"
+        assert format_source_line(tbl, 0x02000121u32) == "src/main.c:10"
+        assert format_source_line(tbl, 0x02000122u32) == "src/main.c:14"
+        assert format_source_line(tbl, 0x02000123u32) == "src/main.c:14"
+        assert format_source_line(tbl, 0x02000124u32).is_empty()
+        match source_line(tbl, 0x02000122u32) {
+            .Some(loc) => {
+                assert loc.file == "src/main.c"
+                assert loc.line == 14u64
+            }
+            .None => { assert false }
+        }
+        v += 1u64
+    }
+    let bad_v: Vec<u8> = s5_dwarf_line_unit_ver(4u16)
+    bad_v[4] = 5u8
+    match try { parse_debug_line(bad_v.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("DWARF line version 5") }
+    }
+    let short: Vec<u8> = s5_dwarf_line_unit()[0..8u64].to_vec()
+    match try { parse_debug_line(short.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains(".debug_line") }
+    }
+}
+
+test "open elf stores line table metadata and source in outputs" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s5dw")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = s5_path(t.path(), ".fm1")
+        let elf: str = s5_path(t.path(), "lines.elf")
+        let bytes: Vec<u8> = s5_elf_lines_bytes()
+        s5_write(elf, bytes.view_of())?
+
+        let img: ElfImage = parse_elf(bytes.view_of())?
+        assert img.debug_line_error.is_empty()
+        assert img.lines.version == 4u64
+        assert img.lines.rows.len() == 2u64
+        assert format_source_line(img.lines, 0x02000120u32) == "src/main.c:10"
+        let load: ElfLoad = machine_from_elf(bytes.view_of())?
+        assert load.lines.rows.len() == 2u64
+
+        let opened: OpenResult = op_open(root, s5_open_opts(elf, "l1", false, 0u32))?
+        assert opened.kind == "elf"
+        assert opened.source == "src/main.c:10"
+        let data: SessionData = load_session_data(root, "l1")?
+        assert data.meta.lines.rows.len() == 2u64
+        assert data.meta.symbols.len() == 1u64
+        let raw_state: Vec<u8> = std.sys.Fs.read(s5_path(t.path(), ".fm1/l1/state.bin"))?
+        assert !s5_contains_ascii(raw_state.view_of(), "main.c")
+
+        let dis: DisassembleOpResult = op_disassemble(root, DisassembleOptions {
+            session: .Some("l1"),
+            json: true,
+            at: .Some(0x02000120u32),
+            count: 2u64,
+            count_given: 2u64,
+        })?
+        assert dis.at == "0x02000120 <fw_entry+0x0>"
+        assert dis.at_source == "src/main.c:10"
+        assert dis.items.len() == 2u64
+        assert dis.items[0].source == "src/main.c:10"
+        assert dis.items[1].source == "src/main.c:14"
+        let dis_json: str = std.json.encode<DisassembleOpResult>(dis)
+        assert dis_json.contains("\"source\":\"src/main.c:10\"")
+
+        let st0: StateOpResult = op_state(root, s5_simple("l1"))?
+        assert st0.source == "src/main.c:10"
+        assert st0.next_disasm[0].source == "src/main.c:10"
+
+        let sp: StepOpResult = op_step(root, s5_step_opts("l1", 1u64))?
+        assert sp.pc == "0x02000122 <fw_entry+0x2>"
+        assert sp.next_source == "src/main.c:14"
+        let st1: StateOpResult = op_state(root, s5_simple("l1"))?
+        assert st1.source == "src/main.c:14"
+        assert st1.next_disasm[0].source == "src/main.c:14"
+
+        // Session run reports the source line at the stop PC.
+        let _o2: OpenResult = op_open(root, s5_open_opts(elf, "l2", false, 0u32))?
+        let rn: RunOpResult = op_run(root, s5_run_opts("l2", RunCond.Limit, "limit", 1u64))?
+        assert rn.stopped == "limit_guest"
+        assert rn.pc == "0x02000122 <fw_entry+0x2>"
+        assert rn.source == "src/main.c:14"
+        let rn_json: str = std.json.encode<RunOpResult>(rn)
+        assert rn_json.contains("\"source\":\"src/main.c:14\"")
+
+        // File-mode run_machine_loaded_src carries source too.
+        let load2: ElfLoad = machine_from_elf(bytes.view_of())?
+        let syms: Vec<ElfSymbol> = load2.symbols
+        let lines2: ElfLineTable = load2.lines
+        let fres: RunResult = run_machine_loaded_src(
+            move load2.machine,
+            1u64,
+            PROFILE_COMPAT_240,
+            false,
+            syms.view_of(),
+            lines2,
+        )
+        assert fres.stopped == "limit_guest"
+        assert fres.source == "src/main.c:14"
+
+        // Explain includes source for faults and non-fault stops.
+        let fx: ExplainResult = op_explain(root, s5_simple("l2"))?
+        assert fx.source == "src/main.c:14"
+        let has_src: bool = false
+        let ei: u64 = 0u64
+        while ei < fx.evidence.len() {
+            if fx.evidence[ei] == "source: src/main.c:14" {
+                has_src = true
+            }
+            ei += 1u64
+        }
+        assert has_src
+
+        // Fault explain source at culprit pc.
+        let _o3: OpenResult = op_open(root, s5_open_opts(elf, "l3", false, 0u32))?
+        let ld: SessionData = load_session_data(root, "l3")?
+        let prof: u8 = ld.state.profile
+        let dmm: Machine = ld.state.machine
+        dmm.cpu.exceptions.push(cpu.PendingException {
+            due_insn: 8u32,
+            kind: cpu.EXC_DIV_ZERO,
+            addr: 0u32,
+            value: 0u32,
+            pc: 0x02000120u32,
+        })
+        s5_resave(root, "l3", move dmm, "fault", prof, HALT_FAULT, 0x02000120u32)?
+        let ex: ExplainResult = op_explain(root, s5_simple("l3"))?
+        assert ex.cause == "divide_by_zero"
+        assert ex.source == "src/main.c:10"
+
+        // Trace lines include source for executed instructions.
+        let _o4: OpenResult = op_open(root, s5_open_opts(elf, "l4", false, 0u32))?
+        let tr: TraceResult = op_trace(root, TraceOptions {
+            session: .Some("l4"),
+            json: true,
+            cond: RunCond.Limit,
+            cond_text: "limit",
+            steps: .Some(1u64),
+            ms: .None,
+            max: .Some(8u64),
+            out: .None,
+        })?
+        assert tr.count == 2u64
+        assert tr.source == "src/main.c:14"
+        let tr_text: str = std.sys.Fs.read_text(tr.path)?
+        assert tr_text.contains("\"form\":\"add.rrr\"")
+        assert tr_text.contains("\"source\":\"src/main.c:10\"")
+        assert tr_text.contains("\"kind\":\"stop\"")
+
+        // Malformed .debug_line in an ELF does not break loading; error is recorded.
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(bytes.view_of())
+        // Section header 3 (.debug_line) is near the end; corrupt its size to run past EOF.
+        let bad_vec: Vec<u8> = std.bytes.Bytes.into_vec(move bad)
+        let sh_off2: u64 = bad_vec.len() - 200u64
+        let dh: u64 = sh_off2 + 3u64 * 40u64
+        bad_vec[dh + 20u64] = 0xFFu8
+        bad_vec[dh + 21u64] = 0xFFu8
+        bad_vec[dh + 22u64] = 0x7Fu8
+        let bad_elf: str = s5_path(t.path(), "badlines.elf")
+        s5_write(bad_elf, bad_vec.view_of())?
+        let bad_op: OpenResult = op_open(root, s5_open_opts(bad_elf, "lbad", false, 0u32))?
+        assert bad_op.kind == "elf"
+        let bimg: ElfImage = parse_elf(bad_vec.view_of())?
+        assert bimg.lines.rows.len() == 0u64
+        assert !bimg.debug_line_error.is_empty()
+    }
+}
+
+
+test "who_wrote reports source line from line table" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s5wws")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = s5_path(t.path(), ".fm1")
+        let bin: str = s5_path(t.path(), "store.bin")
+        s5_write_hex(bin, "8160f05e")?
+        let _o: OpenResult = op_open(root, s5_open_opts(bin, "w1", true, 0x02000000u32))?
+        let _st: StepOpResult = op_step(root, s5_step_opts("w1", 5u64))?
+        let data: SessionData = load_session_data(root, "w1")?
+        let mut_meta: SessionMeta = data.meta
+        let unit: Vec<u8> = s5_dwarf_line_unit_base_ver(0x02000000u32, 4u16)
+        mut_meta.lines = parse_debug_line(unit.view_of())?
+        save_meta(root, "w1", mut_meta)?
+        let wr: WhoWroteResult = op_who_wrote(root, s5_who_opts("w1", 0x01C7FE08u32))?
+        assert wr.found
+        assert wr.pc == "0x02000000"
+        assert wr.source == "src/main.c:10"
+        let wr_json: str = std.json.encode<WhoWroteResult>(wr)
+        assert wr_json.contains("\"source\":\"src/main.c:10\"")
+        let has_src: bool = false
+        let i: u64 = 0u64
+        while i < wr.evidence.len() {
+            if wr.evidence[i] == "source: src/main.c:10" {
+                has_src = true
+            }
+            i += 1u64
+        }
+        assert has_src
+        let human: str = human_who_wrote(wr)
+        assert human.contains("source: src/main.c:10")
+    }
+}
+
+fn s5_contains_ascii(bytes: [u8], needle: str) -> bool {
+    let n: u64 = needle.len()
+    if n == 0u64 || n > bytes.len() {
+        return false
+    }
+    let last: u64 = bytes.len() - n
+    let i: u64 = 0u64
+    while i <= last {
+        let j: u64 = 0u64
+        let ok: bool = true
+        while j < n {
+            if bytes[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}

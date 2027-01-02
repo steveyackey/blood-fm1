@@ -87,6 +87,7 @@ pub struct RunResult {
     ms: f64
     state_hash: str
     profile: str
+    @std.Json(omit_empty) source: str
     steps: u64
     gap: bool
     core1_active: bool
@@ -920,6 +921,7 @@ pub fn run_loaded(
         ms: ms,
         state_hash: hash,
         profile: profile.clone(),
+        source: "",
         steps: steps,
         gap: gap,
         core1_active: false,
@@ -959,8 +961,20 @@ pub fn run_machine_loaded(move m: Machine, limit_steps: u64, profile: str, until
     run_machine_loaded_sym(move m, limit_steps, profile, until_fault, symbols_holder.view_of())
 }
 
-@overflow(wrap)
 pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, until_fault: bool, symbols: [ElfSymbol]) -> RunResult {
+    let no_lines = empty_line_table()
+    run_machine_loaded_src(move m, limit_steps, profile, until_fault, symbols, no_lines)
+}
+
+@overflow(wrap)
+pub fn run_machine_loaded_src(
+    move m: Machine,
+    limit_steps: u64,
+    profile: str,
+    until_fault: bool,
+    symbols: [ElfSymbol],
+    lines: ElfLineTable,
+) -> RunResult {
     let cache: cpu.DecodeCache = cpu.DecodeCache.new()
     let exceptions = Vec.new<ExceptionInfo>()
     let errors = Vec.new<ErrorInfo>()
@@ -1163,6 +1177,7 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
         ms: ms,
         state_hash: hash,
         profile: profile.clone(),
+        source: format_source_line(lines, result_pc),
         steps: retired,
         gap: stopped_for_gap,
         core1_active: core1_active_v,
@@ -1202,6 +1217,9 @@ pub fn exit_code_for_stopped(stopped: str) -> u8 {
 fn human_text(result: RunResult) -> str {
     let out = "stopped: ${result.stopped} (core ${result.core}) at ${result.pc}\n"
     out.push("summary: ${result.summary}\n")
+    if !result.source.is_empty() {
+        out.push("source: ${result.source}\n")
+    }
     out.push("profile: ${result.profile}\n")
     out.push("cycle: ${result.cycle} (${result.ms} ms at 240 MHz), steps: ${result.steps}\n")
     if result.core1_active || result.core1_faulted {
@@ -1284,12 +1302,13 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         match try { machine_from_elf(bytes.view_of())? } {
             .Ok(elf_load) => {
                 let symbols: Vec<ElfSymbol> = elf_load.symbols
+                let lines: ElfLineTable = elf_load.lines
                 let mut_m: Machine = elf_load.machine
                 if options.has_entry {
                     mut_m.entry = options.entry
                     mut_m.cpu = cpu.Cpu.boot_recorded(0u8, options.entry)
                 }
-                execute_machine_syms(mut_m, options, symbols)
+                execute_machine_syms(mut_m, options, symbols, lines)
             }
             .Err(e) => {
                 std.sys.Stdio.eprintln("fm1 run: invalid ELF firmware '${options.file}': ${e.message()}")
@@ -1343,11 +1362,34 @@ fn execute_flat_loaded(move program: LoadedProgram, options: RunOptions) -> u8 n
 
 fn execute_machine(move m: Machine, options: RunOptions) -> u8 needs { std.sys.Stdio } {
     let no_syms = Vec.new<ElfSymbol>()
-    execute_machine_syms(move m, options, no_syms)
+    let no_lines = empty_line_table()
+    execute_machine_syms(move m, options, no_syms, no_lines)
 }
 
-fn execute_machine_syms(move m: Machine, options: RunOptions, symbols: Vec<ElfSymbol>) -> u8 needs { std.sys.Stdio } {
-    let result: RunResult = run_machine_loaded_sym(move m, options.steps, options.profile, options.until_fault, symbols.view_of())
+fn execute_machine_syms(
+    move m: Machine,
+    options: RunOptions,
+    symbols: Vec<ElfSymbol>,
+    lines: ElfLineTable,
+) -> u8 needs { std.sys.Stdio } {
+    let result: RunResult = if lines.rows.len() == 0u64 {
+        run_machine_loaded_sym(
+            move m,
+            options.steps,
+            options.profile,
+            options.until_fault,
+            symbols.view_of(),
+        )
+    } else {
+        run_machine_loaded_src(
+            move m,
+            options.steps,
+            options.profile,
+            options.until_fault,
+            symbols.view_of(),
+            lines,
+        )
+    }
     let code: u8 = exit_code_for_stopped(result.stopped)
     let written: bool = print_result(result, options)
     if !written {

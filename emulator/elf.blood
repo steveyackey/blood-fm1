@@ -8,8 +8,9 @@ namespace emulator
 //     flash window (0x02000000..0x02100000)
 //   * .symtab / .strtab symbols (STT_NOTYPE / OBJECT / FUNC) used by session
 //     metadata and address formatting
+//   * .debug_line (DWARF 2, 3 and 4, 32-bit) line tables mapped to source
+//     file:line for disassembly, state, run, explain and who_wrote
 //
-// No DWARF/source-line parsing yet (see docs/emulator/README.md, step 5).
 // All parsing is bounded by the input length and returns teaching errors.
 
 pub const ELF_EM_PI32V2: u16 = 241u16;
@@ -36,10 +37,43 @@ pub struct ElfSegment {
     pub flags: u32
 }
 
+@derive(Copy, std.Json)
+pub struct ElfSourceLine {
+    /// First address covered by this row.
+    pub start: u64
+    /// One past the last address covered (next row or end_sequence).
+    pub end: u64
+    /// Index into ElfLineTable.files.
+    pub file: u64
+    pub line: u64
+}
+
+@derive(std.Json)
+pub struct ElfLineTable {
+    pub version: u64
+    pub files: Vec<str>
+    pub rows: Vec<ElfSourceLine>
+}
+
+pub fn empty_line_table() -> ElfLineTable {
+    ElfLineTable {
+        version: 0u64,
+        files: Vec.new<str>(),
+        rows: Vec.new<ElfSourceLine>(),
+    }
+}
+
+pub struct SourceLoc {
+    pub file: str
+    pub line: u64
+}
+
 pub struct ElfImage {
     pub entry: u32
     pub segments: Vec<ElfSegment>
     pub symbols: Vec<ElfSymbol>
+    pub lines: ElfLineTable
+    pub debug_line_error: str
 }
 
 pub enum ElfError {
@@ -58,6 +92,7 @@ pub enum ElfError {
     EntryUnmapped { entry: u64 }
     BadSection { index: u64, reason: str }
     BadSymtab { reason: str }
+    BadDebugLine { reason: str }
 }
 
 pub fn ElfError.message(e: ElfError) -> str {
@@ -106,6 +141,9 @@ pub fn ElfError.message(e: ElfError) -> str {
         }
         ElfError.BadSymtab { reason } => {
             "malformed ELF symbol table: $reason"
+        }
+        ElfError.BadDebugLine { reason } => {
+            "malformed .debug_line table: $reason"
         }
     }
 }
@@ -161,6 +199,490 @@ fn copy_cstr(strtab: [u8], off: u64) -> str {
         i += 1u64
     }
     out.to_str() ?? ""
+}
+
+// ---------------------------------------------------------------------------
+// Minimal DWARF .debug_line (versions 2-4) parser.
+//
+// Supports the standard line number program needed to map instructions to
+// `file:line`: set_address/end_sequence extended opcodes, standard opcodes,
+// special opcodes, include_directories and file_names tables. 64-bit DWARF,
+// DWARF 5 (directory/file index encodings and .debug_line_str) and the
+// VLIW op_index form (maximum_operations_per_instruction > 1) are not
+// modelled; the former two fail with a teaching error and the latter is
+// treated as operation index 0.
+
+struct DwFile {
+    name: str
+    dir: u64
+}
+
+@derive(Copy)
+struct DwRow {
+    addr: u64
+    file: u64
+    line: i64
+}
+
+const DW_LNS_copy: u8 = 1u8;
+const DW_LNS_advance_pc: u8 = 2u8;
+const DW_LNS_advance_line: u8 = 3u8;
+const DW_LNS_set_file: u8 = 4u8;
+const DW_LNS_set_column: u8 = 5u8;
+const DW_LNS_negate_stmt: u8 = 6u8;
+const DW_LNS_set_basic_block: u8 = 7u8;
+const DW_LNS_const_add_pc: u8 = 8u8;
+const DW_LNS_fixed_advance_pc: u8 = 9u8;
+const DW_LNS_set_prologue_end: u8 = 10u8;
+const DW_LNS_set_epilogue_begin: u8 = 11u8;
+const DW_LNS_set_isa: u8 = 12u8;
+
+fn dw_bad(reason: str) -> ElfError {
+    ElfError.BadDebugLine { reason: reason.clone() }
+}
+
+@overflow(wrap)
+fn elf_u64(b: [u8], off: u64) -> u64 {
+    elf_u32(b, off).to_u64() | (elf_u32(b, off + 4u64).to_u64() << 32u64)
+}
+
+@overflow(wrap)
+fn dw_uleb(data: [u8], pos: u64, end: u64) -> (u64, u64) fails { ElfError } {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    let i: u64 = pos
+    while true {
+        if i >= end {
+            fail dw_bad("truncated ULEB128 value at offset $pos")
+        }
+        let b: u8 = data[i]
+        if shift >= 64u64 {
+            fail dw_bad("ULEB128 value at offset $pos is wider than 64 bits")
+        }
+        result = result | ((b & 0x7Fu8).to_u64() << shift)
+        i += 1u64
+        if (b & 0x80u8) == 0u8 {
+            return (result, i)
+        }
+        shift += 7u64
+    }
+    (result, i)
+}
+
+@overflow(wrap)
+fn dw_sleb(data: [u8], pos: u64, end: u64) -> (i64, u64) fails { ElfError } {
+    let raw: u64 = 0u64
+    let shift: u64 = 0u64
+    let last: u8 = 0u8
+    let i: u64 = pos
+    while true {
+        if i >= end {
+            fail dw_bad("truncated SLEB128 value at offset $pos")
+        }
+        let b: u8 = data[i]
+        if shift >= 64u64 {
+            fail dw_bad("SLEB128 value at offset $pos is wider than 64 bits")
+        }
+        raw = raw | ((b & 0x7Fu8).to_u64() << shift)
+        last = b
+        i += 1u64
+        shift += 7u64
+        if (b & 0x80u8) == 0u8 {
+            if (last & 0x40u8) != 0u8 && shift < 64u64 {
+                raw = raw | (0xFFFFFFFFFFFFFFFFu64 << shift)
+            }
+            return (raw.to_i64(), i)
+        }
+    }
+    (raw.to_i64(), i)
+}
+
+fn dw_cstr(data: [u8], pos: u64, end: u64) -> (str, u64) fails { ElfError } {
+    let i: u64 = pos
+    while i < end {
+        if data[i] == 0u8 {
+            let s: str = try { std.text.from_utf8_slice(data[pos..i])? } catch {
+                std.Malformed { .. } => {
+                    fail dw_bad("non-UTF-8 string in line table header at offset $pos")
+                }
+            }
+            return (s, i + 1u64)
+        }
+        i += 1u64
+    }
+    fail dw_bad("unterminated string in line table header at offset $pos")
+    ("", i)
+}
+
+fn dw_global_file(local_file: u64, file_base: u64, local_count: u64) -> u64 {
+    if local_file >= 1u64 && local_file < local_count {
+        file_base + (local_file - 1u64)
+    } else {
+        file_base
+    }
+}
+
+fn dw_join_path(dir: str, name: str) -> str {
+    if dir.is_empty() || name.starts_with("/") {
+        return name.clone()
+    }
+    if dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+fn dw_flush_sequence(
+    mut table: ElfLineTable,
+    rows: [DwRow],
+    end_addr: u64,
+) {
+    if rows.len() == 0u64 {
+        return
+    }
+    // Keep only the last row at each address (DWARF addresses within one
+    // sequence are non-decreasing; equal addresses collapse to the last row).
+    let distinct = Vec.new<DwRow>()
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let j: u64 = i
+        while j + 1u64 < rows.len() && rows[j + 1u64].addr == rows[i].addr {
+            j += 1u64
+        }
+        distinct.push(rows[j])
+        i = j + 1u64
+    }
+    let k: u64 = 0u64
+    while k < distinct.len() {
+        let start: u64 = distinct[k].addr
+        let end: u64 = if k + 1u64 < distinct.len() {
+            distinct[k + 1u64].addr
+        } else {
+            end_addr
+        }
+        if end > start {
+            let line_v: u64 = if distinct[k].line > 0i64 { distinct[k].line.to_u64() } else { 0u64 }
+            table.rows.push(ElfSourceLine {
+                start: start,
+                end: end,
+                file: distinct[k].file,
+                line: line_v,
+            })
+        }
+        k += 1u64
+    }
+}
+
+fn dw_sort_rows(mut rows: Vec<ElfSourceLine>) {
+    let n: u64 = rows.len()
+    let i: u64 = 1u64
+    while i < n {
+        let cur: ElfSourceLine = rows[i]
+        let j: i64 = i.to_i64() - 1i64
+        while j >= 0i64 {
+            let ju: u64 = j.to_u64()
+            let prev: ElfSourceLine = rows[ju]
+            let before: bool = if prev.start != cur.start {
+                prev.start > cur.start
+            } else if prev.end != cur.end {
+                prev.end > cur.end
+            } else {
+                prev.file > cur.file
+            }
+            if !before {
+                break
+            }
+            rows[ju + 1u64] = prev
+            j -= 1i64
+        }
+        rows[(j + 1i64).to_u64()] = cur
+        i += 1u64
+    }
+}
+
+pub fn parse_debug_line(data: [u8]) -> ElfLineTable fails { ElfError } {
+    let table = ElfLineTable {
+        version: 0u64,
+        files: Vec.new<str>(),
+        rows: Vec.new<ElfSourceLine>(),
+    }
+    let total: u64 = data.len()
+    if total == 0u64 {
+        return table
+    }
+    let mut_unit_pos: u64 = 0u64
+    while mut_unit_pos < total {
+        if mut_unit_pos + 4u64 > total {
+            fail dw_bad("truncated unit length at offset $mut_unit_pos")
+        }
+        let unit_len32: u32 = elf_u32(data, mut_unit_pos)
+        if unit_len32 == 0xFFFFFFFFu32 {
+            fail dw_bad("64-bit DWARF line table is not supported (offerset 0xffffffff at offset $mut_unit_pos)")
+        }
+        if unit_len32 == 0u32 {
+            fail dw_bad("zero-length DWARF line unit at offset $mut_unit_pos")
+        }
+        let unit_len: u64 = unit_len32.to_u64()
+        let unit_start: u64 = mut_unit_pos + 4u64
+        if unit_len < 7u64 || unit_len > total - unit_start {
+            fail dw_bad("line unit at offset $mut_unit_pos has length $unit_len, outside the ${total}-byte section")
+        }
+        let unit_end: u64 = unit_start + unit_len
+        let version: u64 = elf_u16(data, unit_start).to_u64()
+        if version < 2u64 || version > 4u64 {
+            fail dw_bad("unsupported DWARF line version $version (supported: 2, 3, 4)")
+        }
+        if table.version == 0u64 {
+            table.version = version
+        }
+        let header_len: u64 = elf_u32(data, unit_start + 2u64).to_u64()
+        let header_start: u64 = unit_start + 6u64
+        if header_len > unit_end - header_start {
+            fail dw_bad("line unit header length $header_len runs past unit end at offset $unit_end")
+        }
+        let header_end: u64 = header_start + header_len
+        let h: u64 = header_start
+        if h + 4u64 > header_end {
+            fail dw_bad("line unit header is too short for the required fields")
+        }
+        let min_inst: u64 = data[h].to_u64()
+        h += 1u64
+        if min_inst == 0u64 {
+            fail dw_bad("minimum_instruction_length is 0")
+        }
+        if version >= 4u64 {
+            let max_ops: u64 = data[h].to_u64()
+            h += 1u64
+            if max_ops == 0u64 {
+                fail dw_bad("maximum_operations_per_instruction is 0")
+            }
+        }
+        // default_is_stmt
+        h += 1u64
+        let line_base_raw: u8 = data[h]
+        h += 1u64
+        let line_base: i64 = if line_base_raw >= 128u8 {
+            line_base_raw.to_i64() - 256i64
+        } else {
+            line_base_raw.to_i64()
+        }
+        let line_range: u64 = data[h].to_u64()
+        h += 1u64
+        if line_range == 0u64 {
+            fail dw_bad("line_range is 0")
+        }
+        let opcode_base: u64 = data[h].to_u64()
+        h += 1u64
+        if opcode_base == 0u64 {
+            fail dw_bad("opcode_base is 0")
+        }
+        if h + (opcode_base - 1u64) > header_end {
+            fail dw_bad("standard_opcode_lengths table runs past the unit header")
+        }
+        let opcode_lengths = Vec.with_capacity<u8>(opcode_base - 1u64)
+        let oi: u64 = 0u64
+        while oi < opcode_base - 1u64 {
+            opcode_lengths.push(data[h + oi])
+            oi += 1u64
+        }
+        h += opcode_base - 1u64
+
+        // include_directories: index 0 is the (unknown) compilation directory.
+        let dirs = Vec.new<str>()
+        dirs.push("")
+        while true {
+            let ds: (str, u64) = dw_cstr(data, h, header_end)?
+            h = ds.1
+            if ds.0.is_empty() {
+                break
+            }
+            dirs.push(ds.0.clone())
+        }
+        // file_names: index 0 is unused; entries are 1-based in DWARF 2-4.
+        let local_files = Vec.new<DwFile>()
+        local_files.push(DwFile { name: "", dir: 0u64 })
+        while true {
+            let fs: (str, u64) = dw_cstr(data, h, header_end)?
+            h = fs.1
+            if fs.0.is_empty() {
+                break
+            }
+            let dir_idx: (u64, u64) = dw_uleb(data, h, header_end)?
+            h = dir_idx.1
+            let _mtime: (u64, u64) = dw_uleb(data, h, header_end)?
+            h = _mtime.1
+            let _size: (u64, u64) = dw_uleb(data, h, header_end)?
+            h = _size.1
+            local_files.push(DwFile { name: fs.0.clone(), dir: dir_idx.0 })
+        }
+
+        // Register this unit's file paths globally; local file i (1-based)
+        // becomes global index file_base + (i - 1).
+        let file_base: u64 = table.files.len()
+        let fi: u64 = 1u64
+        while fi < local_files.len() {
+            let dir_s: str = if local_files[fi].dir < dirs.len() {
+                dirs[local_files[fi].dir].clone()
+            } else {
+                ""
+            }
+            let path: str = dw_join_path(dir_s, local_files[fi].name)
+            table.files.push(path)
+            fi += 1u64
+        }
+        // Run the line number program.
+        let pc_pos: u64 = header_end
+        let mut_addr: u64 = 0u64
+        let mut_file: u64 = 1u64
+        let mut_line: i64 = 1i64
+        let mut_seq_rows: Vec<DwRow> = Vec.new<DwRow>()
+        while pc_pos < unit_end {
+            let op: u8 = data[pc_pos]
+            pc_pos += 1u64
+            if op == 0u8 {
+                let len_leb: (u64, u64) = dw_uleb(data, pc_pos, unit_end)?
+                pc_pos = len_leb.1
+                let ext_len: u64 = len_leb.0
+                if ext_len == 0u64 {
+                    fail dw_bad("extended opcode with zero length at offset $pc_pos")
+                }
+                if ext_len > unit_end - pc_pos {
+                    fail dw_bad("extended opcode of length $ext_len runs past unit end")
+                }
+                let ext_end: u64 = pc_pos + ext_len
+                let sub: u8 = data[pc_pos]
+                if sub == 1u8 {
+                    // DW_LNE_end_sequence
+                    dw_flush_sequence(mut table, mut_seq_rows.view_of(), mut_addr)
+                    mut_seq_rows = Vec.new<DwRow>()
+                    mut_addr = 0u64
+                    mut_file = 1u64
+                    mut_line = 1i64
+                } else if sub == 2u8 {
+                    // DW_LNE_set_address: 2, 4 or 8 byte address.
+                    let alen: u64 = ext_len - 1u64
+                    if alen == 4u64 {
+                        mut_addr = elf_u32(data, pc_pos + 1u64).to_u64()
+                    } else if alen == 8u64 {
+                        mut_addr = elf_u64(data, pc_pos + 1u64)
+                    } else if alen == 2u64 {
+                        mut_addr = elf_u16(data, pc_pos + 1u64).to_u64()
+                    } else {
+                        fail dw_bad("unsupported set_address length $alen in line table")
+                    }
+                }
+                // Other extended opcodes (define_file, set_discriminator) are ignored.
+                pc_pos = ext_end
+            } else if op.to_u64() < opcode_base {
+                if op == DW_LNS_copy {
+                    mut_seq_rows.push(DwRow {
+                        addr: mut_addr,
+                        file: dw_global_file(mut_file, file_base, local_files.len()),
+                        line: mut_line,
+                    })
+                } else if op == DW_LNS_advance_pc {
+                    let d: (u64, u64) = dw_uleb(data, pc_pos, unit_end)?
+                    pc_pos = d.1
+                    mut_addr += min_inst * d.0
+                } else if op == DW_LNS_advance_line {
+                    let d: (i64, u64) = dw_sleb(data, pc_pos, unit_end)?
+                    pc_pos = d.1
+                    mut_line += d.0
+                } else if op == DW_LNS_set_file {
+                    let d: (u64, u64) = dw_uleb(data, pc_pos, unit_end)?
+                    pc_pos = d.1
+                    mut_file = d.0
+                } else if op == DW_LNS_set_column {
+                    let d: (u64, u64) = dw_uleb(data, pc_pos, unit_end)?
+                    pc_pos = d.1
+                } else if op == DW_LNS_negate_stmt || op == DW_LNS_set_basic_block {
+                    // no address/line effect
+                } else if op == DW_LNS_const_add_pc {
+                    let adj: u64 = (255u64 - opcode_base) / line_range
+                    mut_addr += min_inst * adj
+                } else if op == DW_LNS_fixed_advance_pc {
+                    if pc_pos + 2u64 > unit_end {
+                        fail dw_bad("truncated fixed_advance_pc operand")
+                    }
+                    mut_addr += elf_u16(data, pc_pos).to_u64()
+                    pc_pos += 2u64
+                } else if op == DW_LNS_set_prologue_end || op == DW_LNS_set_epilogue_begin {
+                    // no operands
+                } else if op == DW_LNS_set_isa {
+                    let d: (u64, u64) = dw_uleb(data, pc_pos, unit_end)?
+                    pc_pos = d.1
+                } else {
+                    let idx: u64 = op.to_u64() - 1u64
+                    let nops: u64 = if idx < opcode_lengths.len() { opcode_lengths[idx].to_u64() } else { 0u64 }
+                    let ni: u64 = 0u64
+                    while ni < nops {
+                        let d: (u64, u64) = dw_uleb(data, pc_pos, unit_end)?
+                        pc_pos = d.1
+                        ni += 1u64
+                    }
+                }
+            } else {
+                let adjusted: u64 = op.to_u64() - opcode_base
+                mut_addr += min_inst * (adjusted / line_range)
+                mut_line += line_base + (adjusted % line_range).to_i64()
+                mut_seq_rows.push(DwRow {
+                    addr: mut_addr,
+                    file: dw_global_file(mut_file, file_base, local_files.len()),
+                    line: mut_line,
+                })
+            }
+        }
+        // Flush an unterminated final sequence at the unit end.
+        dw_flush_sequence(mut table, mut_seq_rows.view_of(), mut_addr)
+        mut_unit_pos = unit_end
+    }
+    dw_sort_rows(mut table.rows)
+    table
+}
+
+fn dw_file_valid(table: ElfLineTable, idx: u64) -> bool {
+    idx < table.files.len()
+}
+
+/// Resolve an address to its DWARF source file and line, if the line table has
+/// a non-empty range covering it.
+pub fn source_line(table: ElfLineTable, addr: u32) -> Option<SourceLoc> {
+    let n: u64 = table.rows.len()
+    if n == 0u64 || table.files.len() == 0u64 {
+        return .None
+    }
+    let a: u64 = addr.to_u64()
+    let mut_lo: u64 = 0u64
+    let mut_hi: u64 = n
+    while mut_lo < mut_hi {
+        let mid: u64 = mut_lo + (mut_hi - mut_lo) / 2u64
+        if table.rows[mid].start <= a {
+            mut_lo = mid + 1u64
+        } else {
+            mut_hi = mid
+        }
+    }
+    if mut_lo == 0u64 {
+        return .None
+    }
+    let idx: u64 = mut_lo - 1u64
+    let row: ElfSourceLine = table.rows[idx]
+    if a < row.start || a >= row.end || !dw_file_valid(table, row.file) {
+        return .None
+    }
+    .Some(SourceLoc {
+        file: table.files[row.file].clone(),
+        line: row.line,
+    })
+}
+
+/// `"file.c:12"` or `""` when no line table covers addr.
+pub fn format_source_line(table: ElfLineTable, addr: u32) -> str {
+    match source_line(table, addr) {
+        .Some(loc) => "${loc.file}:${loc.line}",
+        .None => "",
+    }
 }
 
 fn symbol_kind_name(t: u8) -> str {
@@ -246,6 +768,7 @@ pub fn parse_elf(bytes: [u8]) -> ElfImage fails { ElfError } {
     let phnum: u64 = elf_u16(bytes, 44u64).to_u64()
     let shentsize: u64 = elf_u16(bytes, 46u64).to_u64()
     let shnum: u64 = elf_u16(bytes, 48u64).to_u64()
+    let shstrndx: u64 = elf_u16(bytes, 50u64).to_u64()
     if ehsize < 52u64 {
         fail ElfError.BadHeader { reason: "e_ehsize $ehsize is smaller than the 52-byte ELF32 header" }
     }
@@ -307,6 +830,8 @@ pub fn parse_elf(bytes: [u8]) -> ElfImage fails { ElfError } {
     }
 
     let symbols = Vec.new<ElfSymbol>()
+    let lines: ElfLineTable = empty_line_table()
+    let debug_line_error: str = ""
     if shoff != 0u64 && shnum > 0u64 {
         if shentsize < 40u64 {
             fail ElfError.BadSection { index: 0u64, reason: "e_shentsize $shentsize is smaller than the 40-byte ELF32 section header" }
@@ -315,10 +840,45 @@ pub fn parse_elf(bytes: [u8]) -> ElfImage fails { ElfError } {
         if shoff > len || sh_bytes > len - shoff {
             fail ElfError.BadSection { index: 0u64, reason: "section header table at $shoff ($sh_bytes bytes) runs past the $len-byte file" }
         }
+        // Section names (.debug_line lookup) via e_shstrndx when present.
+        let have_shstr: bool = shstrndx != 0u64 && shstrndx < shnum
+        let shstr_off: u64 = if have_shstr {
+            let shs: u64 = shoff + shstrndx * shentsize
+            elf_u32(bytes, shs + 16u64).to_u64()
+        } else {
+            0u64
+        }
+        let shstr_size: u64 = if have_shstr {
+            let shs: u64 = shoff + shstrndx * shentsize
+            elf_u32(bytes, shs + 20u64).to_u64()
+        } else {
+            0u64
+        }
+        let shstr_ok: bool = have_shstr && shstr_off <= len && shstr_size <= len - shstr_off
+        let dbg_off: u64 = 0u64
+        let dbg_size: u64 = 0u64
+        let has_dbg: bool = false
         let si: u64 = 0u64
         while si < shnum {
             let so: u64 = shoff + si * shentsize
             let stype: u32 = elf_u32(bytes, so + 4u64)
+            let st_name: u64 = elf_u32(bytes, so).to_u64()
+            let sec_name: str = if shstr_ok && st_name < shstr_size {
+                copy_cstr(bytes[shstr_off..shstr_off + shstr_size], st_name)
+            } else {
+                ""
+            }
+            if sec_name == ".debug_line" {
+                let off: u64 = elf_u32(bytes, so + 16u64).to_u64()
+                let size: u64 = elf_u32(bytes, so + 20u64).to_u64()
+                if off > len || size > len - off {
+                    debug_line_error = ".debug_line section range $off..${off + size} runs past the $len-byte file".clone()
+                } else {
+                    dbg_off = off
+                    dbg_size = size
+                    has_dbg = size > 0u64
+                }
+            }
             if stype == ELF_SHT_SYMTAB {
                 let sym_off: u64 = elf_u32(bytes, so + 16u64).to_u64()
                 let sym_size: u64 = elf_u32(bytes, so + 20u64).to_u64()
@@ -368,9 +928,25 @@ pub fn parse_elf(bytes: [u8]) -> ElfImage fails { ElfError } {
             }
             si += 1u64
         }
+        if has_dbg {
+            match try { parse_debug_line(bytes[dbg_off..dbg_off + dbg_size])? } {
+                .Ok(t) => { lines = t }
+                .Err(e) => {
+                    if debug_line_error.is_empty() {
+                        debug_line_error = e.message()
+                    }
+                }
+            }
+        }
     }
     sort_symbols(mut symbols)
-    ElfImage { entry: entry, segments: segments, symbols: symbols }
+    ElfImage {
+        entry: entry,
+        segments: segments,
+        symbols: symbols,
+        lines: lines,
+        debug_line_error: debug_line_error,
+    }
 }
 
 // Find the symbol containing `addr` (largest start <= addr, within its size
@@ -430,6 +1006,7 @@ pub struct ElfLoad {
     pub machine: Machine
     pub entry: u32
     pub symbols: Vec<ElfSymbol>
+    pub lines: ElfLineTable
     pub segments: u64
 }
 
@@ -519,6 +1096,7 @@ pub fn machine_from_elf(bytes: [u8]) -> ElfLoad fails { ElfError } {
         machine: m,
         entry: img.entry,
         symbols: img.symbols,
+        lines: img.lines,
         segments: img.segments.len(),
     }
 }

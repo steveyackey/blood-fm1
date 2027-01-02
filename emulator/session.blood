@@ -74,10 +74,28 @@ pub struct SessionMeta {
     pub last_stopped: str
     pub last_screen_hash: str
     pub symbols: Vec<ElfSymbol>
+    pub lines: ElfLineTable
 }
 
-// Legacy session.json before step 5 had no `symbols` field. Decode it when
-// the main struct fails so existing sessions keep working.
+// session.json written before DWARF line tables were stored has `symbols` but
+// no `lines` field. Decode it when the main struct fails.
+@derive(std.Json)
+struct SessionMetaV5 {
+    session: str
+    emulator: str
+    state_version: u64
+    firmware: FirmwareInfo
+    profile: str
+    options: SessionOptions
+    breakpoints: Vec<Breakpoint>
+    next_breakpoint_id: u64
+    last_stopped: str
+    last_screen_hash: str
+    symbols: Vec<ElfSymbol>
+}
+
+// Legacy session.json before step 5 had no `symbols` or `lines` field. Decode
+// it when the main struct fails so existing sessions keep working.
 @derive(std.Json)
 struct SessionMetaLegacy {
     session: str
@@ -349,22 +367,42 @@ fn decode_session_meta(text: str) -> SessionMeta fails { std.json.Bad } {
     match parsed {
         .Ok(meta) => meta,
         .Err(e) => {
-            let legacy: Result<SessionMetaLegacy, std.json.Bad> = try { std.json.decode<SessionMetaLegacy>(text)? }
-            match legacy {
-                .Ok(old) => SessionMeta {
-                    session: old.session,
-                    emulator: old.emulator,
-                    state_version: old.state_version,
-                    firmware: old.firmware,
-                    profile: old.profile,
-                    options: old.options,
-                    breakpoints: old.breakpoints,
-                    next_breakpoint_id: old.next_breakpoint_id,
-                    last_stopped: old.last_stopped,
-                    last_screen_hash: old.last_screen_hash,
-                    symbols: Vec.new<ElfSymbol>(),
+            let v5: Result<SessionMetaV5, std.json.Bad> = try { std.json.decode<SessionMetaV5>(text)? }
+            match v5 {
+                .Ok(mid) => SessionMeta {
+                    session: mid.session,
+                    emulator: mid.emulator,
+                    state_version: mid.state_version,
+                    firmware: mid.firmware,
+                    profile: mid.profile,
+                    options: mid.options,
+                    breakpoints: mid.breakpoints,
+                    next_breakpoint_id: mid.next_breakpoint_id,
+                    last_stopped: mid.last_stopped,
+                    last_screen_hash: mid.last_screen_hash,
+                    symbols: mid.symbols,
+                    lines: empty_line_table(),
                 },
-                .Err(_) => fail e,
+                .Err(_) => {
+                    let legacy: Result<SessionMetaLegacy, std.json.Bad> = try { std.json.decode<SessionMetaLegacy>(text)? }
+                    match legacy {
+                        .Ok(old) => SessionMeta {
+                            session: old.session,
+                            emulator: old.emulator,
+                            state_version: old.state_version,
+                            firmware: old.firmware,
+                            profile: old.profile,
+                            options: old.options,
+                            breakpoints: old.breakpoints,
+                            next_breakpoint_id: old.next_breakpoint_id,
+                            last_stopped: old.last_stopped,
+                            last_screen_hash: old.last_screen_hash,
+                            symbols: Vec.new<ElfSymbol>(),
+                            lines: empty_line_table(),
+                        },
+                        .Err(_) => fail e,
+                    }
+                }
             }
         }
     }

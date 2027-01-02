@@ -168,11 +168,18 @@ pub struct DisasmItem {
     pub text: str
     pub form: str
     pub pair: bool
+    @std.Json(omit_empty) pub source: str
 }
 
 // One semantic unit (a pair is one item, with both halves in bytes/text).
-// `symbols` formats the address as `0x02000170 <fw_entry+0x0>` when known.
-pub fn disasm_unit_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) -> Option<DisasmItem> {
+// `symbols` formats the address as `0x02000170 <fw_entry+0x0>` when known;
+// `lines` adds `source` as `file:line` when DWARF line info covers the pc.
+pub fn disasm_unit_src<B: cpu.Bus>(
+    mut bus: B,
+    pc: u32,
+    symbols: [ElfSymbol],
+    lines: ElfLineTable,
+) -> Option<DisasmItem> {
     let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
     let win: u64 = parts.2
     let dec: isa.Decoded = try { isa.decode_window(win)? } catch { isa.DecodeError { .. } => {
@@ -211,7 +218,13 @@ pub fn disasm_unit_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) ->
         text: mut_text.clone(),
         form: isa.form_id(dec.form),
         pair: pair,
+        source: format_source_line(lines, pc),
     })
+}
+
+pub fn disasm_unit_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) -> Option<DisasmItem> {
+    let empty = empty_line_table()
+    disasm_unit_src(mut bus, pc, symbols, empty)
 }
 
 pub fn disasm_unit<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<DisasmItem> {
@@ -219,13 +232,19 @@ pub fn disasm_unit<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<DisasmItem> {
     disasm_unit_sym(mut bus, pc, empty.view_of())
 }
 
-fn disasm_sequence_sym<B: cpu.Bus>(mut bus: B, start: u32, count: u64, symbols: [ElfSymbol]) -> (Vec<DisasmItem>, str) {
+fn disasm_sequence_src<B: cpu.Bus>(
+    mut bus: B,
+    start: u32,
+    count: u64,
+    symbols: [ElfSymbol],
+    lines: ElfLineTable,
+) -> (Vec<DisasmItem>, str) {
     let items = Vec.new<DisasmItem>()
     let addr: u32 = start
     let err: str = ""
     let k: u64 = 0u64
     while k < count {
-        match disasm_unit_sym(mut bus, addr, symbols) {
+        match disasm_unit_src(mut bus, addr, symbols, lines) {
             .Some(item) => {
                 let item_len: u8 = item.length.to_u8()
                 items.push(item)
@@ -239,6 +258,11 @@ fn disasm_sequence_sym<B: cpu.Bus>(mut bus: B, start: u32, count: u64, symbols: 
         }
     }
     (items, err)
+}
+
+fn disasm_sequence_sym<B: cpu.Bus>(mut bus: B, start: u32, count: u64, symbols: [ElfSymbol]) -> (Vec<DisasmItem>, str) {
+    let empty = empty_line_table()
+    disasm_sequence_src(mut bus, start, count, symbols, empty)
 }
 
 fn disasm_sequence<B: cpu.Bus>(mut bus: B, start: u32, count: u64) -> (Vec<DisasmItem>, str) {
@@ -265,6 +289,7 @@ pub struct OpenResult {
     pub state_hash: str
     pub firmware_bytes: u64
     pub breakpoints: u64
+    @std.Json(omit_empty) pub source: str
     pub next: Vec<str>
 }
 
@@ -289,6 +314,7 @@ pub struct RunOpResult {
     pub ms: f64
     pub state_hash: str
     pub profile: str
+    @std.Json(omit_empty) pub source: str
     pub steps: u64,
     pub gap: bool,
     pub core1_active: bool,
@@ -323,6 +349,7 @@ pub struct StepOpResult {
     pub gap: bool,
     pub next_disasm: str,
     pub next_form: str,
+    @std.Json(omit_empty) pub next_source: str,
     pub exceptions: Vec<ExceptionInfo>,
     pub exceptions_omitted: u64,
     pub errors: Vec<ErrorInfo>,
@@ -409,6 +436,7 @@ pub struct StateOpResult {
     pub usb_pid: u64,
     pub usb_product: str,
     pub usb_midi_pending: u64,
+    @std.Json(omit_empty) pub source: str,
     pub state_hash: str,
     pub next: Vec<str>,
 }
@@ -444,6 +472,7 @@ pub struct MemoryOpResult {
 pub struct DisassembleOpResult {
     pub session: str,
     pub at: str,
+    @std.Json(omit_empty) pub at_source: str,
     pub count: u64,
     pub items: Vec<DisasmItem>,
     @std.Json(omit_empty) pub note: str,
@@ -569,6 +598,59 @@ pub struct ExplainResult {
     @std.Json(omit_empty) pub culprit_pc: str,
     @std.Json(omit_empty) pub reported_pc: str,
     @std.Json(omit_empty) pub instruction: str,
+    @std.Json(omit_empty) pub source: str,
+}
+
+@derive(std.Json)
+pub struct TraceHotspot {
+    pub pc: str,
+    pub count: u64,
+}
+
+@derive(std.Json)
+struct TraceLine {
+    pub seq: u64,
+    pub cycle: u64,
+    pub kind: str,
+    pub pc: str,
+    pub form: str,
+    @std.Json(omit_empty) pub source: str,
+    @std.Json(omit_empty) pub detail: str,
+}
+
+@derive(std.Json)
+pub struct TraceResult {
+    pub session: str,
+    pub stopped: str,
+    pub summary: str,
+    pub core: u64,
+    pub pc: str,
+    pub cycle: u64,
+    pub ms: f64,
+    pub state_hash: str,
+    pub profile: str,
+    pub steps: u64,
+    @std.Json(omit_empty) pub source: str,
+    pub count: u64,
+    pub events_total: u64,
+    pub events_omitted: u64,
+    pub distinct_pcs: u64,
+    pub hotspots: Vec<TraceHotspot>,
+    pub hotspots_omitted: u64,
+    pub path: str,
+    pub path_bytes: u64,
+    pub path_hash: str,
+    pub max_records: u64,
+    pub truncated: bool,
+    pub file_truncated: bool,
+    pub gap: bool,
+    @std.Json(omit_empty) pub trap_kind: Option<u32>,
+    @std.Json(omit_empty) pub trap_name: str,
+    @std.Json(omit_empty) pub trap_expr_id: Option<u32>,
+    @std.Json(omit_empty) pub trap_fn_id: Option<u32>,
+    @std.Json(omit_empty) pub breakpoint: Option<BreakpointHit>,
+    pub note: str,
+    pub next: Vec<str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1685,6 +1767,192 @@ pub fn parse_explain_args(args: [str]) -> SimpleParse {
     parse_simple_args(args, "explain")
 }
 
+pub struct TraceOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub cond: RunCond
+    pub cond_text: str
+    pub steps: Option<u64>
+    pub ms: Option<u64>
+    pub max: Option<u64>
+    pub out: Option<str>
+}
+
+pub enum TraceParse {
+    Help
+    Usage { message: str }
+    Go { options: TraceOptions }
+}
+
+pub fn parse_trace_args(args: [str]) -> TraceParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let cond: RunCond = .Limit
+    let cond_text: str = "limit"
+    let steps: Option<u64> = .None
+    let ms: Option<u64> = .None
+    let max_rec: Option<u64> = .None
+    let out: Option<str> = .None
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return TraceParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return TraceParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--until" || a.starts_with("--until=") {
+            let v: str = ""
+            if a == "--until" {
+                if i + 1u64 >= n {
+                    return TraceParse.Usage { message: "--until needs a condition; try ms, pc=HEX, fault, write=HEX, breakpoint" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            cond_text = v.clone()
+            if v == "ms" {
+                cond = RunCond.Ms
+            } else if v == "fault" || v == "failure" {
+                cond = RunCond.Fault
+            } else if v == "breakpoint" {
+                cond = RunCond.Breakpoint
+            } else if v.starts_with("pc=") {
+                let rest: str = v[3..v.len()]
+                match parse_hex_u32(rest) {
+                    .Some(x) => { cond = RunCond.Pc { addr: x } }
+                    .None => {
+                        return TraceParse.Usage { message: "invalid --until pc address '$rest': expected a 32-bit hex address such as 0x02000120" }
+                    }
+                }
+            } else if v.starts_with("write=") {
+                let rest: str = v[6..v.len()]
+                match parse_hex_u32(rest) {
+                    .Some(x) => { cond = RunCond.Write { addr: x } }
+                    .None => {
+                        return TraceParse.Usage { message: "invalid --until write address '$rest': expected a 32-bit hex address such as 0x01c00100" }
+                    }
+                }
+            } else {
+                return TraceParse.Usage { message: "unknown --until condition '$v'; try ms, pc=HEX, fault, write=HEX, breakpoint" }
+            }
+        } else if a == "--steps" || a.starts_with("--steps=") || a == "--max-steps" || a.starts_with("--max-steps=") {
+            let is_max: bool = a == "--max-steps" || a.starts_with("--max-steps=")
+            let v: str = ""
+            if a == "--steps" || a == "--max-steps" {
+                if i + 1u64 >= n {
+                    return TraceParse.Usage { message: "--steps needs a non-negative integer" }
+                }
+                i += 1u64
+                v = args[i]
+            } else if is_max {
+                v = a[12..a.len()]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => { steps = .Some(x) }
+                .None => {
+                    return TraceParse.Usage { message: "invalid --steps '$v': expected a non-negative integer" }
+                }
+            }
+        } else if a == "--ms" || a.starts_with("--ms=") || a == "--max-ms" || a.starts_with("--max-ms=") {
+            let is_max: bool = a == "--max-ms" || a.starts_with("--max-ms=")
+            let v: str = ""
+            if a == "--ms" || a == "--max-ms" {
+                if i + 1u64 >= n {
+                    return TraceParse.Usage { message: "--ms needs a non-negative integer" }
+                }
+                i += 1u64
+                v = args[i]
+            } else if is_max {
+                v = a[9..a.len()]
+            } else {
+                v = a[5..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x > MAX_MS {
+                        return TraceParse.Usage { message: "--ms $x is too large (max $MAX_MS)" }
+                    }
+                    ms = .Some(x)
+                }
+                .None => {
+                    return TraceParse.Usage { message: "invalid --ms '$v': expected a non-negative integer" }
+                }
+            }
+        } else if a == "--max" || a.starts_with("--max=") {
+            let v: str = ""
+            if a == "--max" {
+                if i + 1u64 >= n {
+                    return TraceParse.Usage { message: "--max needs a positive integer number of trace records (default $TRACE_DEFAULT_MAX)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x == 0u64 {
+                        return TraceParse.Usage { message: "--max must be at least 1 (default $TRACE_DEFAULT_MAX)" }
+                    }
+                    max_rec = .Some(x)
+                }
+                .None => {
+                    return TraceParse.Usage { message: "invalid --max '$v': expected a positive integer" }
+                }
+            }
+        } else if a == "--out" || a.starts_with("--out=") {
+            let v: str = ""
+            if a == "--out" {
+                if i + 1u64 >= n {
+                    return TraceParse.Usage { message: "--out needs a file path such as .fm1/s1/out/trace.jsonl" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            if v.is_empty() {
+                return TraceParse.Usage { message: "--out needs a non-empty file path" }
+            }
+            out = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return TraceParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return TraceParse.Usage { message: "unexpected argument '$a' (trace takes no FILE; use 'fm1 open FILE' first)" }
+        }
+        i += 1u64
+    }
+    TraceParse.Go {
+        options: TraceOptions {
+            session: session,
+            json: json,
+            cond: cond,
+            cond_text: cond_text,
+            steps: steps,
+            ms: ms,
+            max: max_rec,
+            out: out,
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared result helpers.
 
@@ -1705,12 +1973,17 @@ pub fn pending_exception_info_op(e: cpu.PendingException) -> ExceptionInfo {
     }
 }
 
-fn state_next_disasm_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) -> Vec<DisasmItem> {
+fn state_next_disasm_src<B: cpu.Bus>(
+    mut bus: B,
+    pc: u32,
+    symbols: [ElfSymbol],
+    lines: ElfLineTable,
+) -> Vec<DisasmItem> {
     let items = Vec.new<DisasmItem>()
     let cur: u32 = pc
     let k: u64 = 0u64
     while k < STATE_DISASM_COUNT {
-        match disasm_unit_sym(mut bus, cur, symbols) {
+        match disasm_unit_src(mut bus, cur, symbols, lines) {
             .Some(it) => {
                 let l: u8 = it.length.to_u8()
                 items.push(it)
@@ -1727,23 +2000,105 @@ fn state_next_disasm_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) 
 
 fn state_next_disasm<B: cpu.Bus>(mut bus: B, pc: u32) -> Vec<DisasmItem> {
     let empty = Vec.new<ElfSymbol>()
-    state_next_disasm_sym(mut bus, pc, empty.view_of())
+    let no_lines = empty_line_table()
+    state_next_disasm_src(mut bus, pc, empty.view_of(), no_lines)
 }
 
 pub fn format_disasm_item(it: DisasmItem) -> str {
-    "${it.addr}: ${it.bytes}  ${it.text}"
+    if it.source.is_empty() {
+        "${it.addr}: ${it.bytes}  ${it.text}"
+    } else {
+        "${it.addr}: ${it.bytes}  ${it.text}  ; ${it.source}"
+    }
 }
 
-fn next_disasm_at_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) -> (str, str) {
-    match disasm_unit_sym(mut bus, pc, symbols) {
-        .Some(it) => (format_disasm_item(it), it.form.clone())
+fn next_disasm_at_src<B: cpu.Bus>(
+    mut bus: B,
+    pc: u32,
+    symbols: [ElfSymbol],
+    lines: ElfLineTable,
+) -> (str, str) {
+    match disasm_unit_src(mut bus, pc, symbols, lines) {
+        .Some(it) => (format_disasm_item(it), it.form.clone()),
         .None => ("${format_addr_sym(pc, symbols)}: <undecodable>".clone(), ""),
     }
 }
 
 fn next_disasm_at<B: cpu.Bus>(mut bus: B, pc: u32) -> (str, str) {
     let empty = Vec.new<ElfSymbol>()
-    next_disasm_at_sym(mut bus, pc, empty.view_of())
+    let no_lines = empty_line_table()
+    next_disasm_at_src(mut bus, pc, empty.view_of(), no_lines)
+}
+
+// ---------------------------------------------------------------------------
+// Trace recorder (bounded in-memory ring; written to JSONL by op_trace).
+
+pub const TRACE_DEFAULT_MAX: u64 = 512u64;
+pub const TRACE_MAX_RECORDS: u64 = 4096u64;
+pub const TRACE_MAX_FILE_BYTES: u64 = 1048576u64;
+pub const TRACE_HOTSPOT_CAP: u64 = 8u64;
+
+pub struct TraceRec {
+    pub seq: u64
+    pub cycle: u64
+    pub kind: str
+    pub pc: u32
+    pub form: str
+    pub detail: str
+}
+
+pub struct TraceRecorder {
+    pub enabled: bool
+    pub max_records: u64
+    pub records: Vec<TraceRec>
+    pub head: u64
+    pub total: u64
+    pub omitted: u64
+    pub seq: u64
+}
+
+pub fn new_trace_recorder(enabled: bool, max_records: u64) -> TraceRecorder {
+    let cap: u64 = if max_records == 0u64 { 1u64 } else { max_records }
+    TraceRecorder {
+        enabled: enabled,
+        max_records: cap,
+        records: Vec.new<TraceRec>(),
+        head: 0u64,
+        total: 0u64,
+        omitted: 0u64,
+        seq: 0u64,
+    }
+}
+
+fn trace_record(
+    mut rec: TraceRecorder,
+    kind: str,
+    pc: u32,
+    form: str,
+    detail: str,
+    cycle: u64,
+) {
+    if !rec.enabled {
+        return
+    }
+    let entry: TraceRec = TraceRec {
+        seq: rec.seq,
+        cycle: cycle,
+        kind: kind.clone(),
+        pc: pc,
+        form: form.clone(),
+        detail: detail.clone(),
+    }
+    rec.seq += 1u64
+    rec.total += 1u64
+    if rec.records.len() < rec.max_records {
+        rec.records.push(entry)
+    } else {
+        let idx: u64 = rec.head
+        rec.records[idx] = entry
+        rec.head = (idx + 1u64) % rec.max_records
+        rec.omitted += 1u64
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1846,6 +2201,7 @@ fn run_loop(
     cond: RunCond,
     limit_steps: u64,
     unknown_start: u64,
+    mut trace: TraceRecorder,
 ) -> RunLoopResult {
     let exceptions = Vec.new<ExceptionInfo>()
     let exceptions_omitted: u64 = 0u64
@@ -1923,6 +2279,10 @@ fn run_loop(
         let sr: cpu.StepResult = m.step(mut cache)
         if sr.status == cpu.StepStatus.Ok {
             retired = retired + 1u64
+            if trace.enabled {
+                let f: str = if sr.form == 0xFFFFu16 { "" } else { isa.form_id(sr.form) }
+                trace_record(mut trace, "insn", sr.pc, f, "", m.cycle())
+            }
         }
         let trap_hit: bool = false
         match sr.exception {
@@ -1931,6 +2291,16 @@ fn run_loop(
                     exceptions.push(exception_info(ex, sr.next_pc))
                 } else {
                     exceptions_omitted += 1u64
+                }
+                if trace.enabled {
+                    trace_record(
+                        mut trace,
+                        "exception",
+                        ex.pc,
+                        exception_name(ex.kind),
+                        exception_reason(ex),
+                        m.cycle(),
+                    )
                 }
                 if ex.kind == cpu.EXC_ILLEGAL {
                     match read_trap_mailbox_machine(m) {
@@ -1953,6 +2323,16 @@ fn run_loop(
             stopped = "fault"
             summary = "$trap_msg at $pc_str: fatal Blood runtime trap; stopped immediately."
             errors.push(ErrorInfo { kind: "trap", pc: pc_str, raw: "", form: "", address: "", message: "$trap_msg at $pc_str" })
+            if trace.enabled {
+                trace_record(
+                    mut trace,
+                    "trap",
+                    sr.pc,
+                    trap_name,
+                    "expr=${trap_expr_id} fn=${trap_fn_id}",
+                    m.cycle(),
+                )
+            }
             break
         }
         if sr.status == cpu.StepStatus.Ok {
@@ -2076,6 +2456,9 @@ fn run_loop(
         }
         pi += 1u64
     }
+    if trace.enabled {
+        trace_record(mut trace, "stop", m.cpu.pc, "", stopped, m.cycle())
+    }
     RunLoopResult {
         stopped: stopped,
         summary: summary,
@@ -2130,6 +2513,7 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
         }
     }
     let symbols: Vec<ElfSymbol> = Vec.new<ElfSymbol>()
+    let elf_lines: ElfLineTable = empty_line_table()
     let mut_m: Machine = Machine.new(cpu.Cpu.boot_recorded(0u8, 0u32), chip.Chip.new(), board.Board.new())
     if opts.raw {
         let raw_entry: u32 = if opts.has_entry { opts.entry } else { RAW_DEFAULT_ENTRY }
@@ -2146,6 +2530,7 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
             symbols.push(elf_load.symbols[si].clone())
             si += 1u64
         }
+        elf_lines = elf_load.lines
         if opts.has_entry {
             mut_m.entry = opts.entry
             mut_m.cpu = cpu.Cpu.boot_recorded(0u8, opts.entry)
@@ -2192,10 +2577,11 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
         last_stopped: "running",
         last_screen_hash: "",
         symbols: symbols,
+        lines: elf_lines,
     }
     save_meta(root, name, meta)?
     let _ring: RingMeta = ring_record(root, name, bytes.view_of(), 0u64, insn0, entry, hash.clone(), "initial", "open", REWIND_MAX_ENTRIES)?
-    let line: str = log_line(0u64, "open", "firmware=${opts.firmware} kind=${kind} entry=${hex32(entry)} profile=${opts.profile} symbols=${meta.symbols.len()} rewind=initial")
+    let line: str = log_line(0u64, "open", "firmware=${opts.firmware} kind=${kind} entry=${hex32(entry)} profile=${opts.profile} symbols=${meta.symbols.len()} lines=${meta.lines.rows.len()} rewind=initial")
     append_log(root, name, line)?
 
     let next = Vec.new<str>()
@@ -2217,6 +2603,7 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
         state_hash: hash.clone(),
         firmware_bytes: fw_len,
         breakpoints: 0u64,
+        source: format_source_line(meta.lines, entry),
         next: next,
     }
 }
@@ -2341,7 +2728,8 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
 
     let unknown_start: u64 = m.unknown_count()
     let cache: cpu.DecodeCache = cpu.DecodeCache.new()
-    let lr: RunLoopResult = run_loop(mut m, mut cache, meta.breakpoints, opts.cond, limit_steps, unknown_start)
+    let no_trace: TraceRecorder = new_trace_recorder(false, 1u64)
+    let lr: RunLoopResult = run_loop(mut m, mut cache, meta.breakpoints, opts.cond, limit_steps, unknown_start, mut no_trace)
     let stopped: str = lr.stopped.clone()
     let core_used: u64 = lr.core_used
     let pc_u32: u32 = if core_used == 1u64 && m.core1_faulted { m.core1_fault_pc } else { m.cpu.pc }
@@ -2408,6 +2796,7 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
         ms: ms,
         state_hash: hash,
         profile: meta.profile,
+        source: format_source_line(meta.lines, pc_u32),
         steps: lr.steps,
         gap: gap,
         core1_active: core1_active_v,
@@ -2426,6 +2815,320 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// trace
+
+@overflow(wrap)
+pub fn op_trace(root: str, opts: TraceOptions) -> TraceResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let m: Machine = data.state.machine
+    let profile: u8 = data.state.profile
+    let pre_raw: Vec<u8> = data.state_raw
+    let pre_hash: str = state_bytes_hash(pre_raw.view_of())
+    let pre_cycle: u64 = m.cycle()
+    let pre_insn: u64 = m.cpu.insn_count
+    let pre_pc: u32 = m.cpu.pc
+    let _pre_ring: RingMeta = ring_record_current(
+        root,
+        name,
+        pre_raw.view_of(),
+        pre_cycle,
+        pre_insn,
+        pre_pc,
+        pre_hash,
+        "command",
+        "pre-trace",
+    )?
+
+    let has_s: bool = opts.steps.is_some()
+    let has_m: bool = opts.ms.is_some()
+    let steps_v: u64 = match opts.steps { .Some(v) => v, .None => 0u64 }
+    let ms_v: u64 = match opts.ms { .Some(v) => v, .None => 0u64 }
+    let ms_steps: u64 = ms_v * CYCLES_PER_MS
+    let limit_steps: u64 = if has_s && has_m {
+        if steps_v < ms_steps { steps_v } else { ms_steps }
+    } else if has_s {
+        steps_v
+    } else if has_m {
+        ms_steps
+    } else {
+        OP_DEFAULT_STEPS
+    }
+
+    let requested_max: u64 = match opts.max { .Some(v) => v, .None => TRACE_DEFAULT_MAX }
+    let max_records: u64 = if requested_max > TRACE_MAX_RECORDS {
+        TRACE_MAX_RECORDS
+    } else {
+        requested_max
+    }
+    let mut_note: str = ""
+    if requested_max > TRACE_MAX_RECORDS {
+        mut_note = "--max $requested_max capped to $TRACE_MAX_RECORDS records"
+    }
+
+    let watches = Vec.new<Watch>()
+    let bi: u64 = 0u64
+    while bi < meta.breakpoints.len() {
+        let b: Breakpoint = meta.breakpoints[bi].clone()
+        if b.kind != "exec" {
+            let a: u32 = parse_hex_u32(b.addr) ?? 0u32
+            watches.push(Watch {
+                id: b.id,
+                kind: b.kind.clone(),
+                is_write: b.kind == "write",
+                addr: a,
+            })
+        }
+        bi += 1u64
+    }
+    if opts.cond is RunCond.Write {
+        let a: u32 = match opts.cond { RunCond.Write { addr } => addr, _ => 0u32 }
+        watches.push(Watch {
+            id: 0u64,
+            kind: "condition",
+            is_write: true,
+            addr: a,
+        })
+    }
+    m.bus.watches = watches
+    m.bus.hit = empty_watch_hit()
+
+    let unknown_start: u64 = m.unknown_count()
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let rec: TraceRecorder = new_trace_recorder(true, max_records)
+    let lr: RunLoopResult = run_loop(
+        mut m,
+        mut cache,
+        meta.breakpoints,
+        opts.cond,
+        limit_steps,
+        unknown_start,
+        mut rec,
+    )
+    let stopped: str = lr.stopped.clone()
+    let core_used: u64 = lr.core_used
+    let pc_u32: u32 = if core_used == 1u64 && m.core1_faulted { m.core1_fault_pc } else { m.cpu.pc }
+    let pc_str: str = format_addr_sym(pc_u32, meta.symbols.view_of())
+    let cycle: u64 = m.cycle()
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let post_insn: u64 = m.cpu.insn_count
+    m.bus.watches = Vec.new<Watch>()
+    m.bus.hit = empty_watch_hit()
+
+    let bp_opt: Option<BreakpointHit> = .None
+    if lr.bp_id != 0u64 {
+        let i: u64 = 0u64
+        while i < meta.breakpoints.len() {
+            if meta.breakpoints[i].id == lr.bp_id {
+                let b: Breakpoint = meta.breakpoints[i].clone()
+                let nh: u64 = b.hits + 1u64
+                meta.breakpoints[i].hits = nh
+                bp_opt = .Some(BreakpointHit {
+                    id: lr.bp_id,
+                    kind: lr.bp_kind.clone(),
+                    addr: lr.bp_addr.clone(),
+                    hits: nh,
+                    reason: lr.bp_reason.clone(),
+                    pc: pc_str.clone(),
+                })
+                break
+            }
+            i += 1u64
+        }
+    }
+
+    // Summarize the retained ring (bounded by max_records).
+    let records_len: u64 = rec.records.len()
+    let start_idx: u64 = if records_len < rec.max_records { 0u64 } else { rec.head }
+    let counts = Map.new<u32, u64>()
+    let order = Vec.new<u32>()
+    let ri: u64 = 0u64
+    while ri < records_len {
+        let ridx: u64 = if records_len == 0u64 { 0u64 } else { (start_idx + ri) % records_len }
+        let kind_s: str = rec.records[ridx].kind.clone()
+        if kind_s == "insn" {
+            let pc_u: u32 = rec.records[ridx].pc
+            match counts.lookup(pc_u) {
+                .Some(c) => { counts.insert(pc_u, c + 1u64) }
+                .None => {
+                    counts.insert(pc_u, 1u64)
+                    order.push(pc_u)
+                }
+            }
+        }
+        ri += 1u64
+    }
+    let distinct_pcs: u64 = order.len()
+    let all_hot = Vec.new<TraceHotspot>()
+    let hi: u64 = 0u64
+    while hi < order.len() {
+        let c: u64 = counts.lookup(order[hi]) ?? 0u64
+        all_hot.push(TraceHotspot {
+            pc: format_addr_sym(order[hi], meta.symbols.view_of()),
+            count: c,
+        })
+        hi += 1u64
+    }
+    // Stable insertion sort by count desc, then pc text asc.
+    let sort_i: u64 = 1u64
+    while sort_i < all_hot.len() {
+        let cur: TraceHotspot = all_hot[sort_i].clone()
+        let j: i64 = sort_i.to_i64() - 1i64
+        while j >= 0i64 {
+            let ju: u64 = j.to_u64()
+            let prev: TraceHotspot = all_hot[ju].clone()
+            let move_it: bool = if cur.count != prev.count {
+                cur.count > prev.count
+            } else {
+                cur.pc < prev.pc
+            }
+            if !move_it {
+                break
+            }
+            all_hot[ju + 1u64] = prev
+            j -= 1i64
+        }
+        all_hot[(j + 1i64).to_u64()] = cur
+        sort_i += 1u64
+    }
+    let hotspots = Vec.new<TraceHotspot>()
+    let hcap: u64 = if all_hot.len() > TRACE_HOTSPOT_CAP { TRACE_HOTSPOT_CAP } else { all_hot.len() }
+    let hk: u64 = 0u64
+    while hk < hcap {
+        hotspots.push(all_hot[hk].clone())
+        hk += 1u64
+    }
+    let hotspots_omitted: u64 = if all_hot.len() > hcap { all_hot.len() - hcap } else { 0u64 }
+
+    // Write the retained ring as JSONL, capped at TRACE_MAX_FILE_BYTES.
+    let out_buf = std.bytes.Bytes.new()
+    let mut_file_truncated: bool = false
+    let mut_written: u64 = 0u64
+    let wi: u64 = 0u64
+    while wi < records_len {
+        let widx: u64 = if records_len == 0u64 { 0u64 } else { (start_idx + wi) % records_len }
+        let tl: TraceLine = TraceLine {
+            seq: rec.records[widx].seq,
+            cycle: rec.records[widx].cycle,
+            kind: rec.records[widx].kind.clone(),
+            pc: format_addr_sym(rec.records[widx].pc, meta.symbols.view_of()),
+            form: rec.records[widx].form.clone(),
+            source: format_source_line(meta.lines, rec.records[widx].pc),
+            detail: rec.records[widx].detail.clone(),
+        }
+        let text: str = std.json.encode<TraceLine>(tl)
+        if out_buf.len() + text.len() + 1u64 > TRACE_MAX_FILE_BYTES {
+            mut_file_truncated = true
+            break
+        }
+        out_buf.push_str(text)
+        out_buf.push_byte(10u8)
+        mut_written += 1u64
+        wi += 1u64
+    }
+    let file_vec: Vec<u8> = std.bytes.Bytes.into_vec(move out_buf)
+    let out_path: str = match opts.out {
+        .Some(p) => p.clone(),
+        .None => {
+            let odir: str = out_dir(root, name)?
+            sjoin(odir, "trace.jsonl")
+        }
+    }
+    fs_write_atomic(out_path, file_vec.view_of(), "trace output")?
+    let path_bytes: u64 = file_vec.len()
+    let path_hash: str = sha256_hex(file_vec.view_of())
+
+    if rec.omitted > 0u64 {
+        if !mut_note.is_empty() {
+            mut_note.push("; ")
+        }
+        mut_note.push("ring retained last ${records_len} of ${rec.total} events")
+    }
+    if mut_file_truncated {
+        if !mut_note.is_empty() {
+            mut_note.push("; ")
+        }
+        mut_note.push("trace file capped at $TRACE_MAX_FILE_BYTES bytes (${mut_written} of ${records_len} records)")
+    }
+    if mut_note.is_empty() {
+        mut_note = "trace runs the session like fm1 run and logs it; file is JSONL"
+    }
+
+    let new_state: MachineState = MachineState {
+        machine: m,
+        profile: profile,
+        halt_code: halt_code_for_stopped(stopped),
+        halt_pc: pc_u32,
+    }
+    let bytes: Vec<u8> = encode_machine_state(new_state)
+    let hash: str = state_bytes_hash(bytes.view_of())
+    save_state(root, name, bytes.view_of())?
+    meta.last_stopped = stopped.clone()
+    save_meta(root, name, meta)?
+    let _ring: RingMeta = ring_record_current(
+        root,
+        name,
+        bytes.view_of(),
+        cycle,
+        post_insn,
+        pc_u32,
+        hash.clone(),
+        "command",
+        "trace",
+    )?
+    let detail: str = "until=${opts.cond_text} steps=${lr.steps} stopped=${stopped} count=${records_len} path=$out_path rewind_seq=${_ring.next_seq - 1u64}"
+    let line: str = log_line(cycle, "trace", detail)
+    append_log(root, name, line)?
+
+    let next = Vec.new<str>()
+    next.push("state")
+    next.push("disassemble --at $pc_str")
+    if stopped == "fault" {
+        next.push("explain")
+    } else {
+        next.push("run --steps <larger limit>")
+    }
+    let gap: bool = stopped == "unimplemented"
+    TraceResult {
+        session: name.clone(),
+        stopped: stopped,
+        summary: lr.summary,
+        core: core_used,
+        pc: pc_str,
+        cycle: cycle,
+        ms: ms,
+        state_hash: hash,
+        profile: meta.profile,
+        steps: lr.steps,
+        source: format_source_line(meta.lines, pc_u32),
+        count: records_len,
+        events_total: rec.total,
+        events_omitted: rec.omitted,
+        distinct_pcs: distinct_pcs,
+        hotspots: hotspots,
+        hotspots_omitted: hotspots_omitted,
+        path: out_path,
+        path_bytes: path_bytes,
+        path_hash: path_hash,
+        max_records: rec.max_records,
+        truncated: rec.omitted > 0u64 || mut_file_truncated,
+        file_truncated: mut_file_truncated,
+        gap: gap,
+        trap_kind: if lr.trap_kind != 0u32 { .Some(lr.trap_kind) } else { .None },
+        trap_name: lr.trap_name.clone(),
+        trap_expr_id: if lr.trap_kind != 0u32 { .Some(lr.trap_expr_id) } else { .None },
+        trap_fn_id: if lr.trap_kind != 0u32 { .Some(lr.trap_fn_id) } else { .None },
+        breakpoint: bp_opt,
+        note: mut_note,
+        next: next,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // step
@@ -2675,7 +3378,7 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     let ms: f64 = cycle.to_f64() / 240000.0
     let unknown_count: u64 = m.unknown_count()
     let unknown_first_str: str = m.unknown_first()
-    let nd: (str, str) = next_disasm_at_sym(mut m.bus, pc_u32, meta.symbols.view_of())
+    let nd: (str, str) = next_disasm_at_src(mut m.bus, pc_u32, meta.symbols.view_of(), meta.lines)
     let local_summary: str = if stopped == "complete" {
         "Stepped $steps unit(s) to $pc_str."
     } else {
@@ -2716,6 +3419,7 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
         gap: gap,
         next_disasm: nd.0,
         next_form: nd.1,
+        next_source: format_source_line(meta.lines, pc_u32),
         exceptions: exceptions,
         exceptions_omitted: exceptions_omitted,
         errors: errors,
@@ -2784,7 +3488,7 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
     let hash: str = state_bytes_hash(raw.view_of())
     let pc_str: str = format_addr_sym(core.pc, meta.symbols.view_of())
     let cycle: u64 = m.cycle()
-    let next_disasm: Vec<DisasmItem> = state_next_disasm_sym(mut m.bus, core.pc, meta.symbols.view_of())
+    let next_disasm: Vec<DisasmItem> = state_next_disasm_src(mut m.bus, core.pc, meta.symbols.view_of(), meta.lines)
     let pinfo: (Vec<PendingExceptionInfo>, u64) = pending_info_list(core.exceptions.view_of())
     let pending: Vec<PendingExceptionInfo> = pinfo.0
     let pending_omitted: u64 = pinfo.1
@@ -2921,6 +3625,7 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
         usb_pid: usb_pid,
         usb_product: usb_product,
         usb_midi_pending: usb_midi_pending,
+        source: format_source_line(meta.lines, core.pc),
     }
 }
 
@@ -3196,7 +3901,7 @@ pub fn op_disassemble(root: str, opts: DisassembleOptions) -> DisassembleOpResul
             message: "cannot disassemble at ${hex32(at)}: address is outside RAM ${hex32(c.ram_base)}..${hex32(ram_end)} and XIP ${hex32(c.xip_base)}..${hex32(xip_end)}",
         }
     }
-    let seq: (Vec<DisasmItem>, str) = disasm_sequence_sym(mut m.bus, at, opts.count, meta.symbols.view_of())
+    let seq: (Vec<DisasmItem>, str) = disasm_sequence_src(mut m.bus, at, opts.count, meta.symbols.view_of(), meta.lines)
     let note: str = if opts.count_given > DISASM_MAX_COUNT {
         "count ${opts.count_given} capped to ${DISASM_MAX_COUNT}".clone()
     } else {
@@ -3216,6 +3921,7 @@ pub fn op_disassemble(root: str, opts: DisassembleOptions) -> DisassembleOpResul
     DisassembleOpResult {
         session: name.clone(),
         at: format_addr_sym(at, meta.symbols.view_of()),
+        at_source: format_source_line(meta.lines, at),
         count: opts.count,
         items: seq.0,
         note: note,
@@ -4156,6 +4862,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
     let culprit_s: str = ""
     let reported_s: str = ""
     let instruction_s: str = ""
+    let source_pc: u32 = m.cpu.pc
     let next = Vec.new<str>()
 
     // Find pending / raised exception evidence.
@@ -4189,6 +4896,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
     if is_unknown_stop && !m.core1_faulted {
         let u: chip.UnknownAccess = m.bus.chip.unknown[unk_n - 1u64]
         let upc_fmt: str = format_addr_sym(u.pc, symbols)
+        source_pc = u.pc
         let d: (str, str) = disasm_at_sym(mut m, u.pc, symbols)
         addr_s = hex32(u.addr)
         disasm_s = d.0.clone()
@@ -4221,6 +4929,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         }
     } else if m.core1_faulted {
         let fault_pc: u32 = m.core1_fault_pc
+        source_pc = fault_pc
         let fault_pc_fmt: str = format_addr_sym(fault_pc, symbols)
         let kind_name: str = core1_fault_kind_name(m.core1_fault_kind)
         let d: (str, str) = disasm_at_sym(mut m, fault_pc, symbols)
@@ -4250,6 +4959,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         let width_b: u64 = if kind == cpu.EXC_MISALIGNED_16 { 2u64 } else { 4u64 }
         let bits: u64 = width_b * 8u64
         let real_pc: u32 = if pend_kind != 0u8 { e.pc } else { last_raised_culprit }
+        source_pc = real_pc
         let rep_pc: u32 = if (last_raised_cause & 1u32) != 0u32 { last_raised_reported } else { m.cpu.pc }
         let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
         cause = if kind == cpu.EXC_MISALIGNED_16 { "misaligned_16" } else { "misaligned_32" }
@@ -4284,6 +4994,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         }
         let kind: u8 = if pend_kind != 0u8 { e.kind } else { cpu.EXC_DIV_ZERO }
         let real_pc: u32 = e.pc
+        source_pc = real_pc
         let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
         culprit_s = format_addr_sym(real_pc, symbols)
         disasm_s = d.0.clone()
@@ -4336,6 +5047,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         match mut_prev {
             .Some(pe) => {
                 let prev_pc: u32 = pe.pc.to_u32()
+                source_pc = prev_pc
                 let pd: (str, str) = disasm_at_sym(mut m, prev_pc, symbols)
                 evidence.push("recent history: last retained snapshot cycle=${pe.cycle} instruction=${pe.insn_count} pc=${format_addr_sym(prev_pc, symbols)} (${pe.kind})".clone())
                 evidence.push("recent history instruction: ${pd.0} [${pd.1}]".clone())
@@ -4353,6 +5065,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         next.push("snapshot --save before_wdt")
     } else if stopped == "unknown_instruction" || stopped == "truncated" {
         let stop_pc: u32 = data.state.halt_pc
+        source_pc = stop_pc
         let stop_pc_fmt: str = format_addr_sym(stop_pc, symbols)
         let parts: (u32, u32, u64) = cpu.fetch_window(mut m.bus, stop_pc)
         let lo: u32 = parts.0
@@ -4380,6 +5093,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         next.push("memory --addr ${hex32(stop_pc)} --len 8".clone())
     } else if stopped == "unimplemented" {
         let stop_pc: u32 = data.state.halt_pc
+        source_pc = stop_pc
         let stop_pc_fmt: str = format_addr_sym(stop_pc, symbols)
         let d: (str, str) = disasm_at_sym(mut m, stop_pc, symbols)
         cause = "emulator_gap"
@@ -4402,6 +5116,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         } else {
             data.state.halt_pc
         }
+        source_pc = real_pc
         let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
         cause = "blood_trap"
         culprit_s = format_addr_sym(real_pc, symbols)
@@ -4429,6 +5144,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         if real_pc == 0u32 && m.cpu.exceptions.len() == 0u64 && stopped == "fault" {
             real_pc = data.state.halt_pc
         }
+        source_pc = real_pc
         let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
         let parts: (u32, u32, u64) = cpu.fetch_window(mut m.bus, real_pc)
         let raw_s: str = hex32(parts.0)
@@ -4493,6 +5209,11 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         next.push("run --steps 1000")
     }
 
+    let source_s: str = format_source_line(meta.lines, source_pc)
+    if !source_s.is_empty() {
+        evidence.push("source: $source_s".clone())
+    }
+
     save_state(root, name, raw.view_of())?
     save_meta(root, name, meta)?
     let line: str = log_line(cycle, "explain", "stopped=$stopped cause=$cause")
@@ -4518,23 +5239,24 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         culprit_pc: culprit_s.clone(),
         reported_pc: reported_s.clone(),
         instruction: instruction_s.clone(),
+        source: source_s.clone(),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Help text.
 
-pub const OPEN_USAGE: str = "usage: fm1 open <FIRMWARE> [options]\n  FIRMWARE             .fwsc package, ELF32 .elf (by magic), or raw flat binary (--raw)\n  --session NAME       session to create or overwrite (alias: --name)\n  --raw                treat FIRMWARE as a flat binary loaded at --entry\n  --entry HEX          boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240 timing profile (step 2b supports compat-240)\n  --json               print one JSON object\n  --help, -h           show this help\nCreates .fm1/<NAME>/{session.json,state.bin,log} and logs the open.\n"
+pub const OPEN_USAGE: str = "usage: fm1 open <FIRMWARE> [options]\n  FIRMWARE             .fwsc package, ELF32 .elf (by magic), or raw flat binary (--raw)\n  --session NAME       session to create or overwrite (alias: --name)\n  --raw                treat FIRMWARE as a flat binary loaded at --entry\n  --entry HEX          boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240 timing profile (step 2b supports compat-240)\n  --json               print one JSON object\n  --help, -h           show this help\nCreates .fm1/<NAME>/{session.json,state.bin,log} and logs the open.\nELF sessions store .symtab symbols and DWARF .debug_line (v2-4) source lines in session.json metadata.\n"
 
-pub const RUN_OP_USAGE: str = "usage: fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --until COND         stop condition: ms, pc=HEX, fault, write=HEX, breakpoint\n                       fault stops on CPU Fault/UnknownInstruction/Gap and on an unknown memory access\n  --steps N, --max-steps N     guest instruction limit for this call (default 1000000)\n  --ms N, --max-ms N   guest millisecond limit at 240 MHz (N * 240000 steps)\n  --json               print one JSON result\n  --help, -h           show this help\nBreakpoints always apply. A Gap stops with stopped=unimplemented, gap=true, exit 3.\nExit codes: 0 goal/limit reached, 1 firmware failed, 2 bad usage, 3 emulator gap.\n"
+pub const RUN_OP_USAGE: str = "usage: fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --until COND         stop condition: ms, pc=HEX, fault, write=HEX, breakpoint\n                       fault stops on CPU Fault/UnknownInstruction/Gap and on an unknown memory access\n  --steps N, --max-steps N     guest instruction limit for this call (default 1000000)\n  --ms N, --max-ms N   guest millisecond limit at 240 MHz (N * 240000 steps)\n  --json               print one JSON result\n  --help, -h           show this help\nBreakpoints always apply. A Gap stops with stopped=unimplemented, gap=true, exit 3.\nResult includes source=file:line when ELF DWARF .debug_line covers the stop PC.\nExit codes: 0 goal/limit reached, 1 firmware failed, 2 bad usage, 3 emulator gap.\n"
 
 pub const STEP_USAGE: str = "usage: fm1 step [--session S] [--count N] [--over] [--out] [--json]\n  --count N            instruction units to execute (default 1; pairs/if/rep are one unit)\n  --over               execute calls/if/rep/branches until their next pc returns (bounded)\n  --out                run until pc reaches the current return address rets (bounded)\n  --json               print one JSON result\n  --help, -h           show this help\n--back               rewind instead of stepping forward; use --back --count N\n"
 
-pub const STATE_USAGE: str = "usage: fm1 state [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nRead-only: registers, stacks, flags, exceptions, breakpoints, firmware and next disassembly.\n"
+pub const STATE_USAGE: str = "usage: fm1 state [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nRead-only: registers, stacks, flags, exceptions, breakpoints, firmware and next disassembly.\nIncludes source=file:line and source in next_disasm items when ELF DWARF .debug_line covers them.\n"
 
 pub const MEMORY_USAGE: str = "usage: fm1 memory [--session S] [options]\n  --addr HEX           read address (default current pc)\n  --len N              bytes to read (default 16; inline cap 256, larger writes to out/)\n  --write HEX          write address (RAM only at step 2b)\n  --bytes HEX          bytes to write, e.g. deadbeef or 'de ad be ef'\n  --value N --width 1|2|4   write a little-endian integer value\n  --search HEX         search RAM + XIP for a byte pattern\n  --json               print one JSON result\n  --help, -h           show this help\nReads and searches never change state_hash; writes log the edit with the cycle.\n"
 
-pub const DISASSEMBLE_USAGE: str = "usage: fm1 disassemble [--session S] [--at HEX] [--count N] [--json]  (alias: disasm)\n  --at HEX             start address (default current pc)\n  --count N            units to decode (default 8, max 96)\n  --json               print one JSON result\n  --help, -h           show this help\nDecodes with the pi32v2 table; a pair is one unit with both halves and the .p/# marker.\nPC strings include <symbol+offset> when ELF symbols are known (session meta).\n"
+pub const DISASSEMBLE_USAGE: str = "usage: fm1 disassemble [--session S] [--at HEX] [--count N] [--json]  (alias: disasm)\n  --at HEX             start address (default current pc)\n  --count N            units to decode (default 8, max 96)\n  --json               print one JSON result\n  --help, -h           show this help\nDecodes with the pi32v2 table; a pair is one unit with both halves and the .p/# marker.\nPC strings include <symbol+offset> when ELF symbols are known (session meta).\nItems include source file:line when the ELF has DWARF .debug_line (versions 2-4).\n"
 
 pub const BREAKPOINT_USAGE: str = "usage: fm1 breakpoint [--session S] [--add SPEC ...] [--remove ID|ADDR ...] [--list] [--clear] [--json]\n  --add SPEC           exec:HEX, write:HEX or read:HEX (e.g. exec:0x02000120)\n  --remove ID|ADDR     remove by numeric id or hex address\n  --list               list breakpoints (default action)\n  --clear              remove every breakpoint\n  --json               print one JSON object\n  --help, -h           show this help\nExec breakpoints stop before executing at that pc; read/write breakpoints stop after the access.\n"
 
@@ -4561,6 +5283,9 @@ pub fn human_run(r: RunOpResult) -> str {
         s.push("core1: active=${r.core1_active} insn_count=${r.core1_insn_count} faulted=${r.core1_faulted}\n")
     }
     s.push("state_hash: ${r.state_hash}\n")
+    if !r.source.is_empty() {
+        s.push("source: ${r.source}\n")
+    }
     if r.breakpoint is .Some(bp) {
         s.push("breakpoint: id ${bp.id} ${bp.kind} at ${bp.addr} (${bp.hits} hits) - ${bp.reason}\n")
     }
@@ -4602,6 +5327,9 @@ pub fn human_step(r: StepOpResult) -> str {
     s.push("summary: ${r.summary}\n")
     s.push("session: ${r.session}, profile: ${r.profile}, cycle: ${r.cycle}\n")
     s.push("next: ${r.next_disasm}\n")
+    if !r.next_source.is_empty() {
+        s.push("next source: ${r.next_source}\n")
+    }
     s.push("state_hash: ${r.state_hash}\n")
     s.push("exceptions: ${r.exceptions.len()}, errors: ${r.errors.len()}, unknown_accesses: ${r.unknown_accesses.count}\n")
     let j: u64 = 0u64
@@ -4615,6 +5343,9 @@ pub fn human_step(r: StepOpResult) -> str {
 
 pub fn human_state(r: StateOpResult) -> str {
     let s: str = "session ${r.session} core ${r.core} mode ${r.mode} pc ${r.pc}\n"
+    if !r.source.is_empty() {
+        s.push("source: ${r.source}\n")
+    }
     s.push("flags: ${r.flags} n=${r.n} z=${r.z} c=${r.c} v=${r.v}  ie=${r.ie} user=${r.user} icfg=${r.icfg}\n")
     s.push("sp=${r.sp} ssp=${r.ssp} usp=${r.usp} rets=${r.rets}\n")
     s.push("r0=${r.r0} r1=${r.r1} r2=${r.r2} r3=${r.r3}\n")
@@ -4957,7 +5688,9 @@ pub const INPUT_USAGE: str = "usage: fm1 input [--session S] SPEC... [--json]\n 
 
 pub const AUDIO_USAGE: str = "usage: fm1 audio [--session S] [--ms N] [--wav PATH] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --ms N               optional guest time window label echoed in the result\n  --wav PATH           write the captured ring as a 44.1 kHz 16-bit stereo WAV\n  --json               print one JSON object\n  --help, -h           show this help\nReports peak, dropouts, halves, captured words and overflow of the ALNK0 audio sink.\nThe session ring is bounded (65536 words ~ 0.74 s); --wav writes what it still holds and reports overflow.\n"
 
-pub const EXPLAIN_USAGE: str = "usage: fm1 explain [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nExplains why the machine last stopped in plain words with evidence and next steps:\nunknown/unmapped access, flash-window write, misaligned access (culprit vs reported pc), divide-by-zero/FPU trap, illegal/unknown/gap, watchdog reset, audio dropout.\n"
+pub const EXPLAIN_USAGE: str = "usage: fm1 explain [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nExplains why the machine last stopped in plain words with evidence and next steps:\nunknown/unmapped access, flash-window write, misaligned access (culprit vs reported pc), divide-by-zero/FPU trap, illegal/unknown/gap, watchdog reset, audio dropout, Blood traps.\nWhen the ELF has DWARF .debug_line (versions 2-4), source is reported as file:line.\n"
+
+pub const TRACE_USAGE: str = "usage: fm1 trace [--session S] [--steps N] [--ms N] [--until COND] [--max N] [--out FILE] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --steps N, --max-steps N     guest instruction limit for this call (default 1000000)\n  --ms N, --max-ms N   guest millisecond limit at 240 MHz (N * 240000 steps)\n  --until COND         ms, pc=HEX, fault, write=HEX, breakpoint; breakpoints always apply\n  --max N              max trace records kept in the ring/file (default 512, cap 4096)\n  --out FILE           JSONL trace path (default .fm1/<S>/out/trace.jsonl)\n  --json               print one JSON result (summary only; detail stays in the file)\n  --help, -h           show this help\nRuns the session with the same stop/breakpoint semantics as 'fm1 run', records\ninsn/exception/trap/stop events with PC, form and source line, and advances the\nsession state, rewind ring and log like run. File is capped at 1 MiB.\n"
 
 pub fn human_screen(r: ScreenResult) -> str {
     let s: str = "screen ${r.session} ${r.width}x${r.height}: hash ${r.hash} changed=${r.changed} lit=${r.lit} frames=${r.frames} revision=${r.revision}\n"
@@ -4991,8 +5724,38 @@ pub fn human_audio(r: AudioResult) -> str {
     s
 }
 
+pub fn human_trace(r: TraceResult) -> str {
+    let s: str = "trace ${r.session}: ${r.stopped} at ${r.pc} (cycle ${r.cycle})\n"
+    s.push("summary: ${r.summary}\n")
+    s.push("records: ${r.count} (total ${r.events_total}, omitted ${r.events_omitted}), distinct_pcs: ${r.distinct_pcs}\n")
+    if !r.hotspots.is_empty() {
+        s.push("hotspots:")
+        let i: u64 = 0u64
+        while i < r.hotspots.len() {
+            s.push(" ${r.hotspots[i].pc}x${r.hotspots[i].count}")
+            i += 1u64
+        }
+        if r.hotspots_omitted > 0u64 {
+            s.push(" (+${r.hotspots_omitted} more)")
+        }
+        s.push("\n")
+    }
+    if !r.source.is_empty() {
+        s.push("source: ${r.source}\n")
+    }
+    s.push("path: ${r.path} (${r.path_bytes} bytes, sha256 ${r.path_hash})\n")
+    if !r.note.is_empty() {
+        s.push("note: ${r.note}\n")
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
 pub fn human_explain(r: ExplainResult) -> str {
     let s: str = "explain ${r.session}: ${r.stopped} (${r.cause}) at ${r.pc}\n"
+    if !r.source.is_empty() {
+        s.push("source: ${r.source}\n")
+    }
     s.push("${r.explanation}\n")
     let i: u64 = 0u64
     while i < r.evidence.len() {
@@ -5151,6 +5914,33 @@ pub fn explain_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 let _ = say(human_explain(res))
             }
             0u8
+        }
+    }
+}
+
+pub fn trace_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_trace_args(args) {
+        TraceParse.Help => {
+            let _ = say(TRACE_USAGE)
+            0u8
+        }
+        TraceParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 trace: $message")
+            std.sys.Stdio.eprintln(TRACE_USAGE)
+            2u8
+        }
+        TraceParse.Go { options } => {
+            let json: bool = options.json
+            let res: TraceResult = try { op_trace(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 trace: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<TraceResult>(res)
+            } else {
+                let _ = say(human_trace(res))
+            }
+            exit_code_for_stopped(res.stopped)
         }
     }
 }
