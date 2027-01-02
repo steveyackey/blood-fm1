@@ -1,0 +1,82 @@
+namespace lofi.probe_store
+
+// Small emulator test firmware for `fw.store` (not part of lofi.main).
+// It exposes a command word in RAM at 0x01C60000 and writes results to
+// 0x01C60020. Tests drive it through a session's `memory --write` between
+// `run` commands:
+//   CTRL+0 = 1: save a one-preset bank (variant in CTRL+4: 0 => macro0 0.25,
+//               1 => macro0 0.75; saved sequence increments)
+//   CTRL+0 = 2: load bank and publish found/seq/copy/valid flags/bank fields
+//   CTRL+0 = 3: clear CTRL and soft-reset (reboot; RAM survives)
+// The firmware performs no audio/screen work, so a run just polls CTRL.
+
+const CTRL: u32 = 0x01C60000u32
+const CTRL_VARIANT: u32 = 0x01C60004u32
+const DIAG: u32 = 0x01C60020u32
+
+fn publish_word(off: u32, v: u32) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(DIAG + off, v)
+}
+
+fn do_save() needs { fw.mmio.Mmio } {
+    let variant: u32 = fw.mmio.peek32(CTRL_VARIANT)
+    let bank: fw.store.Bank = fw.store.Bank.empty()
+    let p: fw.store.Preset = fw.store.Preset.empty()
+    let name: [u8; 5] = [80u8, 82u8, 79u8, 66u8, 69u8] // "PROBE"
+    fw.store.put_name(mut p.name, name)
+    p.used = true
+    p.dry = variant != 0u32
+    let base: f32 = if variant == 0u32 { 0.25f32 } else { 0.75f32 }
+    let i: u64 = 0u64
+    while i < 7u64 {
+        p.macros[i] = fw.store.quantize_macro(base + i.to_f32() * 0.01f32)
+        i += 1u64
+    }
+    bank.presets[0] = p
+    let res: fw.store.SaveStatus = fw.store.save_bank(bank)
+    publish_word(0u32, 1u32)
+    publish_word(4u32, if res.is_ok() { 1u32 } else { 0u32 })
+    publish_word(8u32, res.seq())
+    match res {
+        .Saved { copy, .. } => { publish_word(12u32, copy.to_u32()) }
+        .UnsupportedChip { .. } => { publish_word(12u32, 100u32) }
+        .BadBank => { publish_word(12u32, 101u32) }
+        .WriteFailed => { publish_word(12u32, 102u32) }
+        .VerifyFailed => { publish_word(12u32, 103u32) }
+    }
+}
+
+fn do_load() needs { fw.mmio.Mmio } {
+    let loaded: fw.store.Loaded = fw.store.load_bank()
+    publish_word(0u32, 2u32)
+    publish_word(16u32, if loaded.found { 1u32 } else { 0u32 })
+    publish_word(20u32, loaded.seq)
+    publish_word(24u32, loaded.copy.to_u32())
+    publish_word(28u32, if loaded.valid_a { 1u32 } else { 0u32 })
+    publish_word(32u32, if loaded.valid_b { 1u32 } else { 0u32 })
+    publish_word(36u32, loaded.bank.count())
+    publish_word(40u32, loaded.bank.presets[0].macros[0].to_u32())
+    publish_word(44u32, if loaded.bank.presets[0].dry { 1u32 } else { 0u32 })
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        while true {
+            let cmd: u32 = fw.mmio.peek32(CTRL)
+            if cmd != 0u32 {
+                fw.mmio.poke32(CTRL, 0u32)
+                if cmd == 1u32 {
+                    do_save()
+                } else if cmd == 2u32 {
+                    do_load()
+                } else if cmd == 3u32 {
+                    publish_word(0u32, 3u32)
+                    fw.safe.soft_reset()
+                }
+            }
+            fw.mmio.barrier()
+        }
+    }
+    0u8
+}

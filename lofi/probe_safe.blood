@@ -1,0 +1,78 @@
+namespace lofi.probe_safe
+
+// Emulator test firmware for `fw.safe` boot counting and the safe screen.
+// Each Normal boot deliberately fails to reach mark_success and requests a
+// soft reset, so two `fm1 run` commands observe failed starts and the third
+// lands in Safe mode (rendering the real safe screen with audio/storage off,
+// watchdog armed and fed). Diagnostics at 0x01C60080:
+//   0 action (0 normal, 1 safe, 2 download)
+//   4 boot_count, 8 reset_cause, 12 crash_kind, 16 crash_detail
+//   20 prev_valid, 24 prev_failed, 28 failed_count
+
+const DIAG: u32 = 0x01C60080u32
+
+fn publish(off: u32, v: u32) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(DIAG + off, v)
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        let p: fw.panel.Panel = fw.panel.Panel.new()
+        p.scan(0u32)
+        let plan: fw.safe.Plan = fw.safe.begin(p.keys)
+        fw.safe.arm_watchdog()
+        fw.safe.feed_watchdog()
+
+        publish(0u32, 0u32)
+        if plan.action is .Safe {
+            publish(0u32, 1u32)
+        } else if plan.action is .Download {
+            publish(0u32, 2u32)
+        }
+        publish(4u32, plan.state.boot_count)
+        publish(8u32, plan.state.last_reset_cause)
+        publish(12u32, plan.state.crash_kind)
+        publish(16u32, plan.state.crash_detail)
+        publish(20u32, if plan.prev_valid { 1u32 } else { 0u32 })
+        publish(24u32, if plan.prev_failed { 1u32 } else { 0u32 })
+        publish(28u32, plan.failed_count)
+
+        if plan.action is .Safe || plan.action is .Download {
+            let download: bool = plan.action is .Download
+            fw.screen.init_fast()
+            fw.screen.backlight(true)
+            let chunk: u32 = 0u32
+            while chunk < lofi.ui.CHUNK_COUNT {
+                let top: u32 = chunk * lofi.ui.CHUNK_ROWS
+                lofi.ui.render_safe_chunk(
+                    fw.screen.STRIP_BASE,
+                    top,
+                    plan.state.boot_count,
+                    plan.state.last_reset_cause,
+                    plan.state.crash_kind,
+                    plan.state.crash_detail,
+                    plan.state.crash_pc,
+                    plan.state.trap_kind,
+                    plan.state.trap_expr,
+                    plan.state.trap_fn,
+                    download,
+                )
+                fw.screen.send_pixels(fw.screen.STRIP_BASE, lofi.ui.CHUNK_BYTES)
+                chunk += 1u32
+            }
+            let last_feed: u32 = fw.mmio.peek32(0x01EEE218u32)
+            while true {
+                last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(0x01EEE218u32))
+                fw.mmio.barrier()
+            }
+        }
+        // Normal boot: fail before mark_success and reset (simulated crash).
+        fw.safe.soft_reset()
+        while true {
+            fw.mmio.barrier()
+        }
+    }
+    0u8
+}

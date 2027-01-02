@@ -247,16 +247,97 @@ fn draw_scope(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
     draw_number(addr, top, 174u32, 205u32, c.pot, 4u32, 1u32, TEXT)
 }
 
+fn draw_hex32(addr: u32, top: u32, x: u32, y: u32, value: u32, color: u32) needs { fw.mmio.Mmio } {
+    draw_text(addr, top, x, y, "0X", 1u32, color)
+    let cx: u32 = x + 12u32
+    let shift: u32 = 28u32
+    while true {
+        let nib: u32 = (value >> shift) & 15u32
+        let gi: u8 = if nib < 10u32 {
+            (26u32 + nib).to_u8()
+        } else {
+            (nib - 10u32).to_u8()
+        }
+        draw_glyph(addr, top, cx, y, gi, 1u32, color)
+        cx += 6u32
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+}
+
+/// Safe/download screen chunk renderer. Uses only the fixed strip buffer and
+/// no Core: called by `lofi.main` when audio and storage are off.
+pub fn render_safe_chunk(
+    addr: u32,
+    top: u32,
+    boot_count: u32,
+    reset_cause: u32,
+    crash_kind: u32,
+    crash_detail: u32,
+    crash_pc: u32,
+    trap_kind: u32,
+    trap_dummy: u32,
+    trap_fn: u32,
+    download: bool,
+) needs { fw.mmio.Mmio } {
+    let _ = trap_dummy
+    fill_chunk(addr, BG)
+    fill_rect(addr, top, 0u32, 0u32, 240u32, 36u32, KEY_BG)
+    if download {
+        draw_text(addr, top, 8u32, 8u32, "DOWNLOAD MODE", 2u32, WARN)
+        draw_text(addr, top, 8u32, 52u32, "AUDIO OFF", 1u32, TEXT)
+        draw_text(addr, top, 8u32, 70u32, "STORAGE OFF", 1u32, TEXT)
+        draw_text(addr, top, 8u32, 100u32, "HOLD REC AND PLAY", 1u32, ACCENT)
+        draw_text(addr, top, 8u32, 118u32, "AT POWER ON", 1u32, ACCENT)
+        draw_text(addr, top, 8u32, 150u32, "BOOT", 1u32, DIM)
+        draw_number(addr, top, 56u32, 150u32, boot_count, 2u32, 1u32, TEXT)
+        draw_text(addr, top, 8u32, 190u32, "PLAY: RESET", 1u32, GOOD)
+        draw_text(addr, top, 8u32, 214u32, "REC AND PLAY", 1u32, DIM)
+    } else {
+        draw_text(addr, top, 8u32, 8u32, "SAFE MODE", 2u32, WARN)
+        draw_text(addr, top, 8u32, 52u32, "AUDIO OFF", 1u32, TEXT)
+        draw_text(addr, top, 8u32, 70u32, "STORAGE OFF", 1u32, TEXT)
+        draw_text(addr, top, 8u32, 98u32, "BOOT", 1u32, DIM)
+        draw_number(addr, top, 56u32, 98u32, boot_count, 2u32, 1u32, TEXT)
+        draw_text(addr, top, 8u32, 116u32, "RESET", 1u32, DIM)
+        draw_number(addr, top, 56u32, 116u32, reset_cause, 2u32, 1u32, TEXT)
+        draw_text(addr, top, 8u32, 132u32, "CRASH", 1u32, DIM)
+        draw_number(addr, top, 56u32, 132u32, crash_kind, 1u32, 1u32, TEXT)
+        draw_text(addr, top, 8u32, 146u32, "DETAIL", 1u32, DIM)
+        draw_number(addr, top, 56u32, 146u32, crash_detail, 3u32, 1u32, TEXT)
+        if trap_kind != 0u32 || trap_fn != 0u32 {
+            draw_text(addr, top, 8u32, 160u32, "TRAP", 1u32, DIM)
+            draw_number(addr, top, 56u32, 160u32, trap_kind, 2u32, 1u32, TEXT)
+            draw_hex32(addr, top, 96u32, 160u32, trap_fn, TEXT)
+        }
+        if crash_pc != 0u32 {
+            draw_text(addr, top, 8u32, 176u32, "PC", 1u32, DIM)
+            draw_hex32(addr, top, 32u32, 176u32, crash_pc, TEXT)
+        }
+        draw_text(addr, top, 8u32, 196u32, "PLAY: RETRY", 1u32, GOOD)
+        draw_text(addr, top, 8u32, 218u32, "HOLD REC AND PLAY", 1u32, ACCENT)
+    }
+}
+
 /// Render chunk `top` (multiple of 8, 0..232) into RAM at `addr`.
 pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
     fill_chunk(addr, BG)
     fill_rect(addr, top, 0u32, 0u32, 240u32, 30u32, KEY_BG)
-    draw_text(addr, top, 8u32, 7u32, lofi.preset.name_of(c.preset_index), 2u32, ACCENT)
-    // Top-right page/preset indicator "P1/4".
-    draw_glyph(addr, top, 206u32, 11u32, lofi.font.glyph_index(80u8), 1u32, DIM)
-    draw_number(addr, top, 212u32, 11u32, c.preset_index + 1u32, 1u32, 1u32, TEXT)
-    draw_glyph(addr, top, 218u32, 11u32, lofi.font.glyph_index(47u8), 1u32, DIM)
-    draw_glyph(addr, top, 224u32, 11u32, lofi.font.glyph_index(52u8), 1u32, DIM)
+    draw_text(addr, top, 8u32, 7u32, lofi.preset.display_name(c.preset_index), 2u32, ACCENT)
+    // Top-right page/preset indicator P<index>/<count>. Keep the original
+    // layout for the four built-ins so existing screen hashes stay stable.
+    let total: u32 = c.preset_count()
+    if total <= 9u32 && c.preset_index < 9u32 {
+        draw_glyph(addr, top, 206u32, 11u32, lofi.font.glyph_index(80u8), 1u32, DIM)
+        draw_number(addr, top, 212u32, 11u32, c.preset_index + 1u32, 1u32, 1u32, TEXT)
+        draw_glyph(addr, top, 218u32, 11u32, lofi.font.glyph_index(47u8), 1u32, DIM)
+        draw_glyph(addr, top, 224u32, 11u32, lofi.font.glyph_index(52u8), 1u32, DIM)
+    } else {
+        draw_glyph(addr, top, 188u32, 11u32, lofi.font.glyph_index(80u8), 1u32, DIM)
+        draw_number(addr, top, 194u32, 11u32, c.preset_index + 1u32, 2u32, 1u32, TEXT)
+        draw_glyph(addr, top, 206u32, 11u32, lofi.font.glyph_index(47u8), 1u32, DIM)
+        draw_number(addr, top, 212u32, 11u32, total, 2u32, 1u32, TEXT)
+    }
     let i: u32 = 0u32
     while i < 7u32 {
         draw_row(addr, top, i, c)
@@ -265,6 +346,6 @@ pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio
     draw_scope(addr, top, c)
     fill_rect(addr, top, 0u32, 218u32, 240u32, 22u32, KEY_BG)
     let st: str = c.status_text()
-    let color: u32 = if c.status == lofi.core.STATUS_SAVE_STUB { WARN } else { TEXT }
+    let color: u32 = if c.status == lofi.core.STATUS_SAVE_WAIT || c.status == lofi.core.STATUS_SAVE_FAIL || c.status == lofi.core.STATUS_SAVE_FULL { WARN } else { TEXT }
     draw_text(addr, top, 8u32, 224u32, st, 1u32, color)
 }

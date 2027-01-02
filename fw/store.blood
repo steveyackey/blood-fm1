@@ -1,0 +1,698 @@
+namespace fw.store
+
+// User presets in flash, kept inside the unused 16 KiB gap between the app
+// area (`0x4000..0x93000`) and the stock resource area (`0x97000..0xE0000`):
+//
+//     REGION_START = 0x093000
+//     REGION_END   = 0x097000   (4 x 4 KiB sectors)
+//     COPY_A       = 0x093000   (first sector)
+//     COPY_B       = 0x094000   (second sector)
+//
+// The remaining two sectors (`0x095000..0x097000`) stay erased for future
+// expansion. This region never touches:
+//   * `0x000000..0x004000` boot area,
+//   * `0x004000..0x093000` app code area (app/bin),
+//   * `0x097000..0x0E0000` type-101 stock resource/data area,
+//   * `0x0EA000..0x0FC000` stock USR patch bank/presets,
+//   * `0x0FF000` unit key/calibration (and everything above `0x097000`).
+// `write_allowed` rejects any range outside the two preset sectors.
+//
+// Each copy is one 4 KiB sector:
+//   0..32         header (magic "LFPB", version 1, seq, payload length, CRC-16s)
+//   32..256       erased (0xFF); payload starts page-aligned so the header can
+//                 be programmed last as its own page operation
+//   256..772      payload: magic "LPB1" + 16 x 32-byte preset records
+//   772..4096     erased
+//
+// Save procedure: encode the whole bank into a stack buffer, erase the
+// *inactive* copy sector, program the payload pages, read them back and check
+// the payload CRC, then program the 32-byte header last (with sequence =
+// active sequence + 1) and verify the header. A power cut during the erase,
+// payload program or header program leaves the other copy untouched and the
+// new copy invalid, so the next boot falls back to the old copy. Both copies
+// are validated on read; the valid copy with the highest sequence wins.
+
+pub const REGION_START: u32 = 0x00093000u32
+pub const REGION_END: u32 = 0x00097000u32
+pub const COPY_A: u32 = 0x00093000u32
+pub const COPY_B: u32 = 0x00094000u32
+pub const SECTOR_SIZE: u32 = 0x1000u32
+
+pub const HEADER_SIZE: u64 = 32u64
+pub const HEADER_CRC_SPAN: u64 = 20u64
+pub const COPY_PAYLOAD_OFFSET: u64 = 0x100u64
+pub const HEADER_VERSION: u16 = 1u16
+pub const HEADER_MAGIC: [u8; 4] = [0x4Cu8, 0x46u8, 0x50u8, 0x42u8] // "LFPB"
+
+pub const PRESET_CAP: u64 = 16u64
+pub const NAME_LEN: u64 = 16u64
+pub const PRESET_RECORD_SIZE: u64 = 32u64
+pub const PAYLOAD_MAGIC: [u8; 4] = [0x4Cu8, 0x50u8, 0x42u8, 0x31u8] // "LPB1"
+pub const PAYLOAD_HEADER_SIZE: u64 = 4u64
+pub const PAYLOAD_SIZE: u64 = PAYLOAD_HEADER_SIZE + PRESET_CAP * PRESET_RECORD_SIZE // 516
+pub const RECORD_SIZE: u64 = COPY_PAYLOAD_OFFSET + PAYLOAD_SIZE // 772
+pub const PRESET_FLAG_USED: u8 = 0x01u8
+pub const PRESET_FLAG_DRY: u8 = 0x02u8
+
+@derive(Copy)
+pub struct Preset {
+    pub name: [u8; 16]
+    /// Seven macro values, 0..65535 mapped linearly to 0.0..1.0 (u16 fixed
+    /// point; avoids any f32 bitcasting or double-precision helpers).
+    pub macros: [u16; 7]
+    pub used: bool
+    pub dry: bool
+}
+
+pub fn Preset.empty() -> Preset {
+    Preset {
+        name: [0u8; 16]
+        macros: [0u16; 7]
+        used: false
+        dry: false
+    }
+}
+
+pub struct Bank {
+    pub presets: [Preset; 16]
+}
+
+pub fn Bank.empty() -> Bank {
+    Bank { presets: [Preset.empty(); 16] }
+}
+
+pub fn Bank.count(b: Bank) -> u32 {
+    let n: u32 = 0u32
+    let i: u64 = 0u64
+    while i < PRESET_CAP {
+        if b.presets[i].used {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// First unused slot, or 16 when the bank is full.
+pub fn Bank.first_free(b: Bank) -> u32 {
+    let i: u64 = 0u64
+    while i < PRESET_CAP {
+        if !b.presets[i].used {
+            return i.to_u32()
+        }
+        i += 1u64
+    }
+    PRESET_CAP.to_u32()
+}
+
+/// Copy `name` into a 16-byte field, zero-padded. Extra bytes are truncated.
+pub fn put_name(mut dst: [u8], name: [u8]) {
+    let i: u64 = 0u64
+    while i < NAME_LEN {
+        if i < dst.len() {
+            if i < name.len() {
+                dst[i] = name[i]
+            } else {
+                dst[i] = 0u8
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn quantize_macro(v: f32) -> u16 {
+    let x: f32 = if v != v {
+        0.0f32
+    } else if v < 0.0f32 {
+        0.0f32
+    } else if v > 1.0f32 {
+        1.0f32
+    } else {
+        v
+    }
+    let scaled: f32 = x * 65535.0f32 + 0.5f32
+    let q: u32 = scaled.to_u32()
+    (if q > 65535u32 { 65535u32 } else { q }).to_u16()
+}
+
+pub fn dequantize_macro(q: u16) -> f32 {
+    q.to_f32() / 65535.0f32
+}
+
+@overflow(wrap)
+fn put_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+@overflow(wrap)
+fn put_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn get_u16_le(src: [u8], off: u64) -> u16 {
+    (src[off].to_u16()) | (src[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+fn get_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// True only when `[off, off+len)` lies inside the preset region and touches
+/// no forbidden flash area.
+pub fn write_allowed(off: u32, len: u64) -> bool {
+    if len == 0u64 {
+        return false
+    }
+    let end64: u64 = off.to_u64() + len
+    if off < REGION_START || end64 > REGION_END.to_u64() {
+        return false
+    }
+    // Explicit belt-and-braces guards for the forbidden regions.
+    if off < 0x00093000u32 {
+        return false
+    }
+    if end64 > 0x00097000u64 {
+        return false
+    }
+    if end64 > 0x000FF000u64 && off.to_u64() < 0x00100000u64 {
+        return false
+    }
+    true
+}
+
+pub fn copy_addr(copy_id: u8) -> u32 {
+    if copy_id == 1u8 {
+        COPY_A
+    } else if copy_id == 2u8 {
+        COPY_B
+    } else {
+        0u32
+    }
+}
+
+@derive(Copy)
+pub struct Header {
+    pub seq: u32
+    pub payload_len: u32
+    pub payload_crc: u16
+    pub flags: u16
+}
+
+pub fn encode_header(seq: u32, payload_len: u32, payload_crc: u16, mut out: [u8]) -> u64 {
+    if out.len() < HEADER_SIZE {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < HEADER_SIZE {
+        out[i] = 0u8
+        i += 1u64
+    }
+    put_bytes(mut out, 0u64, HEADER_MAGIC)
+    put_u16_le(mut out, 4u64, HEADER_VERSION)
+    put_u16_le(mut out, 6u64, HEADER_SIZE.to_u16())
+    put_u32_le(mut out, 8u64, seq)
+    put_u32_le(mut out, 12u64, payload_len)
+    put_u16_le(mut out, 16u64, payload_crc)
+    put_u16_le(mut out, 18u64, 0u16)
+    let hcrc: u16 = fw.crc.crc16(out[0..HEADER_CRC_SPAN])
+    put_u16_le(mut out, 20u64, hcrc)
+    HEADER_SIZE
+}
+
+pub fn decode_header(bytes: [u8]) -> Option<Header> {
+    if bytes.len() < HEADER_SIZE {
+        return .None
+    }
+    if !bytes_eq(bytes[0..4u64], HEADER_MAGIC) {
+        return .None
+    }
+    let ver: u16 = get_u16_le(bytes, 4u64)
+    let hsize: u16 = get_u16_le(bytes, 6u64)
+    if ver != HEADER_VERSION || hsize.to_u64() != HEADER_SIZE {
+        return .None
+    }
+    let stored_crc: u16 = get_u16_le(bytes, 20u64)
+    let calc_crc: u16 = fw.crc.crc16(bytes[0..HEADER_CRC_SPAN])
+    if stored_crc != calc_crc {
+        return .None
+    }
+    let len: u32 = get_u32_le(bytes, 12u64)
+    if len.to_u64() == 0u64 || len.to_u64() > PAYLOAD_SIZE {
+        return .None
+    }
+    .Some(Header {
+        seq: get_u32_le(bytes, 8u64)
+        payload_len: len
+        payload_crc: get_u16_le(bytes, 16u64)
+        flags: get_u16_le(bytes, 18u64)
+    })
+}
+
+fn put_bytes(mut dst: [u8], off: u64, src: [u8]) {
+    let i: u64 = 0u64
+    while i < src.len() && off + i < dst.len() {
+        dst[off + i] = src[i]
+        i += 1u64
+    }
+}
+
+pub fn encode_payload(bank: Bank, mut out: [u8]) -> u64 {
+    if out.len() < PAYLOAD_SIZE {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < PAYLOAD_SIZE {
+        out[i] = 0u8
+        i += 1u64
+    }
+    put_bytes(mut out, 0u64, PAYLOAD_MAGIC)
+    let p: u64 = 0u64
+    while p < PRESET_CAP {
+        let base: u64 = PAYLOAD_HEADER_SIZE + p * PRESET_RECORD_SIZE
+        let rec: Preset = bank.presets[p]
+        let ni: u64 = 0u64
+        while ni < NAME_LEN {
+            out[base + ni] = rec.name[ni]
+            ni += 1u64
+        }
+        let mi: u64 = 0u64
+        while mi < 7u64 {
+            put_u16_le(mut out, base + 16u64 + mi * 2u64, rec.macros[mi])
+            mi += 1u64
+        }
+        let flags: u8 = (if rec.used { PRESET_FLAG_USED } else { 0u8 })
+            | (if rec.dry { PRESET_FLAG_DRY } else { 0u8 })
+        out[base + 30u64] = flags
+        out[base + 31u64] = 0u8
+        p += 1u64
+    }
+    PAYLOAD_SIZE
+}
+
+pub fn decode_payload(bytes: [u8], mut bank: Bank) -> bool {
+    if bytes.len() != PAYLOAD_SIZE {
+        return false
+    }
+    if !bytes_eq(bytes[0..4u64], PAYLOAD_MAGIC) {
+        return false
+    }
+    let p: u64 = 0u64
+    while p < PRESET_CAP {
+        let base: u64 = PAYLOAD_HEADER_SIZE + p * PRESET_RECORD_SIZE
+        let flags: u8 = bytes[base + 30u64]
+        if (flags & 0xFCu8) != 0u8 || bytes[base + 31u64] != 0u8 {
+            return false
+        }
+        let rec: Preset = Preset.empty()
+        let ni: u64 = 0u64
+        while ni < NAME_LEN {
+            rec.name[ni] = bytes[base + ni]
+            ni += 1u64
+        }
+        let mi: u64 = 0u64
+        while mi < 7u64 {
+            rec.macros[mi] = get_u16_le(bytes, base + 16u64 + mi * 2u64)
+            mi += 1u64
+        }
+        rec.used = (flags & PRESET_FLAG_USED) != 0u8
+        rec.dry = (flags & PRESET_FLAG_DRY) != 0u8
+        bank.presets[p] = rec
+        p += 1u64
+    }
+    true
+}
+
+/// Encode a full carry-on copy image (header + erased gap + payload) into a
+/// host-test buffer of at least RECORD_SIZE bytes. For flash, the header and
+/// payload are programmed separately with the header last.
+pub fn encode_copy(seq: u32, bank: Bank, mut out: [u8]) -> u64 {
+    if out.len() < RECORD_SIZE {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < RECORD_SIZE {
+        out[i] = 0xFFu8
+        i += 1u64
+    }
+    let payload: [u8; 516] = [0u8; 516]
+    let _ = encode_payload(bank, mut payload)
+    let pcrc: u16 = fw.crc.crc16(payload)
+    let hdr: [u8; 32] = [0u8; 32]
+    let _ = encode_header(seq, PAYLOAD_SIZE.to_u32(), pcrc, mut hdr)
+    put_bytes(mut out, 0u64, hdr)
+    put_bytes(mut out, COPY_PAYLOAD_OFFSET, payload)
+    RECORD_SIZE
+}
+
+/// Validate a complete copy image and return its decoded bank and sequence.
+pub fn decode_copy(bytes: [u8], mut bank: Bank) -> Option<Header> {
+    if bytes.len() < RECORD_SIZE {
+        return .None
+    }
+    let hdr_opt: Option<Header> = decode_header(bytes[0..HEADER_SIZE])
+    if hdr_opt is .None {
+        return .None
+    }
+    let hdr: Header = hdr_opt ?? Header { seq: 0u32, payload_len: 0u32, payload_crc: 0u16, flags: 0u16 }
+    if hdr.payload_len.to_u64() != PAYLOAD_SIZE || hdr.flags != 0u16 {
+        return .None
+    }
+    let payload: [u8] = bytes[COPY_PAYLOAD_OFFSET..COPY_PAYLOAD_OFFSET + PAYLOAD_SIZE]
+    if fw.crc.crc16(payload) != hdr.payload_crc {
+        return .None
+    }
+    if !decode_payload(payload, mut bank) {
+        return .None
+    }
+    .Some(hdr)
+}
+
+/// Choose which copy to load: valid copy with the highest sequence; ties go
+/// to A. Returns 0 none, 1 A, 2 B. `None` means that copy failed validation.
+pub fn select_copy(seq_a: Option<u32>, seq_b: Option<u32>) -> u8 {
+    match (seq_a, seq_b) {
+        (.Some(sa), .Some(sb)) => if sb > sa { 2u8 } else { 1u8 },
+        (.Some(_), .None) => 1u8,
+        (.None, .Some(_)) => 2u8,
+        (.None, .None) => 0u8,
+    }
+}
+
+pub fn next_sequence(active_seq: u32) -> u32 {
+    if active_seq == 0xFFFFFFFFu32 {
+        1u32
+    } else {
+        active_seq + 1u32
+    }
+}
+
+pub struct Loaded {
+    pub found: bool
+    pub bank: Bank
+    pub seq: u32
+    pub copy: u8
+    pub valid_a: bool
+    pub valid_b: bool
+}
+
+@derive(Copy)
+pub enum SaveStatus {
+    Saved { seq: u32, copy: u8 }
+    UnsupportedChip { jedec: u32 }
+    BadBank
+    WriteFailed
+    VerifyFailed
+}
+
+pub fn SaveStatus.is_ok(s: SaveStatus) -> bool {
+    match s {
+        SaveStatus.Saved { .. } => true,
+        SaveStatus.UnsupportedChip { .. } => false,
+        SaveStatus.BadBank => false,
+        SaveStatus.WriteFailed => false,
+        SaveStatus.VerifyFailed => false,
+    }
+}
+
+pub fn SaveStatus.seq(s: SaveStatus) -> u32 {
+    match s {
+        SaveStatus.Saved { seq, .. } => seq,
+        SaveStatus.UnsupportedChip { .. } => 0u32,
+        SaveStatus.BadBank => 0u32,
+        SaveStatus.WriteFailed => 0u32,
+        SaveStatus.VerifyFailed => 0u32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device I/O through SPI0 (all functions below need Mmio).
+
+fn read_header_at(addr: u32) -> Option<Header> needs { fw.mmio.Mmio } {
+    let hb: [u8; 32] = [0u8; 32]
+    fw.flash.read_bytes(addr, mut hb)
+    let hdr_opt: Option<Header> = decode_header(hb)
+    if hdr_opt is .None {
+        return .None
+    }
+    let hdr: Header = hdr_opt ?? Header { seq: 0u32, payload_len: 0u32, payload_crc: 0u16, flags: 0u16 }
+    if hdr.payload_len.to_u64() != PAYLOAD_SIZE || hdr.flags != 0u16 {
+        return .None
+    }
+    .Some(hdr)
+}
+
+fn read_payload_at(addr: u32, hdr: Header, mut bank: Bank) -> bool needs { fw.mmio.Mmio } {
+    let pb: [u8; 516] = [0u8; 516]
+    fw.flash.read_bytes(addr + COPY_PAYLOAD_OFFSET.to_u32(), mut pb)
+    if fw.crc.crc16(pb) != hdr.payload_crc {
+        return false
+    }
+    decode_payload(pb, mut bank)
+}
+
+pub fn load_bank() -> Loaded needs { fw.mmio.Mmio } {
+    let bank_a: Bank = Bank.empty()
+    let bank_b: Bank = Bank.empty()
+    let mut_seq_a: u32 = 0u32
+    let mut_seq_b: u32 = 0u32
+    let mut_valid_a: bool = false
+    let mut_valid_b: bool = false
+
+    let ha_opt: Option<Header> = read_header_at(COPY_A)
+    if ha_opt is .Some {
+        let ha: Header = ha_opt ?? Header { seq: 0u32, payload_len: 0u32, payload_crc: 0u16, flags: 0u16 }
+        if read_payload_at(COPY_A, ha, mut bank_a) {
+            mut_valid_a = true
+            mut_seq_a = ha.seq
+        }
+    }
+    let hb_opt: Option<Header> = read_header_at(COPY_B)
+    if hb_opt is .Some {
+        let hb: Header = hb_opt ?? Header { seq: 0u32, payload_len: 0u32, payload_crc: 0u16, flags: 0u16 }
+        if read_payload_at(COPY_B, hb, mut bank_b) {
+            mut_valid_b = true
+            mut_seq_b = hb.seq
+        }
+    }
+    let sa_opt: Option<u32> = if mut_valid_a { .Some(mut_seq_a) } else { .None }
+    let sb_opt: Option<u32> = if mut_valid_b { .Some(mut_seq_b) } else { .None }
+    let pick: u8 = select_copy(sa_opt, sb_opt)
+    if pick == 1u8 {
+        Loaded {
+            found: true
+            bank: bank_a
+            seq: mut_seq_a
+            copy: 1u8
+            valid_a: mut_valid_a
+            valid_b: mut_valid_b
+        }
+    } else if pick == 2u8 {
+        Loaded {
+            found: true
+            bank: bank_b
+            seq: mut_seq_b
+            copy: 2u8
+            valid_a: mut_valid_a
+            valid_b: mut_valid_b
+        }
+    } else {
+        Loaded {
+            found: false
+            bank: Bank.empty()
+            seq: 0u32
+            copy: 0u8
+            valid_a: mut_valid_a
+            valid_b: mut_valid_b
+        }
+    }
+}
+
+pub fn save_bank(bank: Bank) -> SaveStatus needs { fw.mmio.Mmio } {
+    if Bank.count(bank) == 0u32 {
+        return SaveStatus.BadBank
+    }
+    let jedec: u32 = fw.flash.read_jedec()
+    if !fw.flash.is_supported_jedec(jedec) {
+        return SaveStatus.UnsupportedChip { jedec: jedec }
+    }
+    let current: Loaded = load_bank()
+    let target_copy: u8 = if current.found && current.copy == 1u8 { 2u8 } else { 1u8 }
+    let target: u32 = copy_addr(target_copy)
+    let seq: u32 = if current.found { next_sequence(current.seq) } else { 1u32 }
+    if !write_allowed(target, RECORD_SIZE) {
+        return SaveStatus.WriteFailed
+    }
+
+    let payload: [u8; 516] = [0u8; 516]
+    let _ = encode_payload(bank, mut payload)
+    let pcrc: u16 = fw.crc.crc16(payload)
+    let hdr: [u8; 32] = [0u8; 32]
+    let _ = encode_header(seq, PAYLOAD_SIZE.to_u32(), pcrc, mut hdr)
+
+    fw.flash.erase_sector(target)
+    fw.flash.write_bytes(target + COPY_PAYLOAD_OFFSET.to_u32(), payload)
+
+    let check_payload: [u8; 516] = [0u8; 516]
+    fw.flash.read_bytes(target + COPY_PAYLOAD_OFFSET.to_u32(), mut check_payload)
+    if fw.crc.crc16(check_payload) != pcrc || !bytes_eq(check_payload, payload) {
+        return SaveStatus.VerifyFailed
+    }
+
+    // Header last: before this page program commits, the new copy has no
+    // valid header and the old copy stays the active one.
+    fw.flash.write_bytes(target, hdr)
+    let check_hdr: [u8; 32] = [0u8; 32]
+    fw.flash.read_bytes(target, mut check_hdr)
+    let hdr_opt: Option<Header> = decode_header(check_hdr)
+    if hdr_opt is .None {
+        return SaveStatus.VerifyFailed
+    }
+    let got: Header = hdr_opt ?? Header { seq: 0u32, payload_len: 0u32, payload_crc: 0u16, flags: 0u16 }
+    if got.seq != seq || got.payload_len.to_u64() != PAYLOAD_SIZE || got.payload_crc != pcrc {
+        return SaveStatus.VerifyFailed
+    }
+    SaveStatus.Saved { seq: seq, copy: target_copy }
+}
+
+test "store region safety forbids stock and app areas" {
+    assert write_allowed(REGION_START, RECORD_SIZE)
+    assert write_allowed(COPY_B, SECTOR_SIZE.to_u64())
+    assert write_allowed(0x00095000u32, SECTOR_SIZE.to_u64())
+    assert !write_allowed(0u32, 1u64)
+    assert !write_allowed(0x00003FFFu32, 1u64)
+    assert !write_allowed(0x00004000u32, 1u64)
+    assert !write_allowed(0x00092FFFu32, 1u64)
+    assert !write_allowed(0x00092FFFu32, 2u64)
+    assert !write_allowed(0x00093000u32, 0x4001u64)
+    assert !write_allowed(0x00097000u32, 1u64)
+    assert !write_allowed(0x000EA000u32, 1u64)
+    assert !write_allowed(0x000FF000u32, 1u64)
+    assert !write_allowed(0x000FFFFFu32, 1u64)
+    assert !write_allowed(0x00093000u32, 0u64)
+    assert copy_addr(1u8) == COPY_A
+    assert copy_addr(2u8) == COPY_B
+    assert copy_addr(0u8) == 0u32
+}
+
+test "store preset payload round trip and validation" {
+    let mut_bank: Bank = Bank.empty()
+    let p: Preset = Preset.empty()
+    let nm: [u8; 8] = [85u8, 83u8, 69u8, 82u8, 32u8, 48u8, 49u8, 0u8] // "USER 01"
+    put_name(mut p.name, nm)
+    p.used = true
+    p.dry = true
+    let vals: [f32; 7] = [0.0f32, 0.5f32, 1.0f32, 0.25f32, 0.48f32, 0.72f32, 0.12345f32]
+    for i in 0..7u64 {
+        p.macros[i] = quantize_macro(vals[i])
+    }
+    mut_bank.presets[2] = p
+    assert Bank.count(mut_bank) == 1u32
+    assert Bank.first_free(mut_bank) == 0u32
+    assert p.name[0] == 85u8 && p.name[6] == 49u8
+    assert dequantize_macro(quantize_macro(0.48f32)) > 0.4799f32
+    assert dequantize_macro(quantize_macro(0.48f32)) < 0.4801f32
+    assert quantize_macro(-1.0f32) == 0u16
+    assert quantize_macro(2.0f32) == 65535u16
+    let nanv: f32 = 0.0f32 / 0.0f32
+    assert quantize_macro(nanv) == 0u16
+
+    let buf: [u8; 516] = [0u8; 516]
+    let n: u64 = encode_payload(mut_bank, mut buf)
+    assert n == PAYLOAD_SIZE
+    assert buf[0] == 0x4Cu8 && buf[3] == 0x31u8
+    let out_bank: Bank = Bank.empty()
+    assert decode_payload(buf, mut out_bank)
+    assert Bank.count(out_bank) == 1u32
+    assert out_bank.presets[2].used
+    assert out_bank.presets[2].dry
+    assert out_bank.presets[2].name[0] == 85u8
+    assert out_bank.presets[2].macros[1] == quantize_macro(0.5f32)
+    assert !out_bank.presets[0].used
+
+    let bad: [u8; 516] = buf
+    bad[0] = 0u8
+    let b2: Bank = Bank.empty()
+    assert !decode_payload(bad, mut b2)
+    let trunc: [u8; 515] = [0u8; 515]
+    assert !decode_payload(trunc, mut b2)
+    let badflags: [u8; 516] = buf
+    badflags[PAYLOAD_HEADER_SIZE + 30u64] = 0x04u8
+    assert !decode_payload(badflags, mut b2)
+}
+
+test "store header copy encoding crc and fallback selection" {
+    let mut_bank: Bank = Bank.empty()
+    let p: Preset = Preset.empty()
+    p.used = true
+    p.macros[0] = 1234u16
+    mut_bank.presets[0] = p
+
+    let copy: [u8; 772] = [0u8; 772]
+    let n: u64 = encode_copy(7u32, mut_bank, mut copy)
+    assert n == RECORD_SIZE
+    assert copy[0] == 0x4Cu8 && copy[1] == 0x46u8
+    assert copy[COPY_PAYLOAD_OFFSET] == 0x4Cu8
+    let hdr_opt: Option<Header> = decode_header(copy[0..HEADER_SIZE])
+    let hdr: Header = hdr_opt ?? Header { seq: 0u32, payload_len: 0u32, payload_crc: 0u16, flags: 0u16 }
+    assert hdr.seq == 7u32
+    assert hdr.payload_len.to_u64() == PAYLOAD_SIZE
+    let out_bank: Bank = Bank.empty()
+    let hdr2_opt: Option<Header> = decode_copy(copy, mut out_bank)
+    let hdr2: Header = hdr2_opt ?? Header { seq: 0u32, payload_len: 0u32, payload_crc: 0u16, flags: 0u16 }
+    assert hdr2.seq == 7u32
+    assert out_bank.presets[0].used && out_bank.presets[0].macros[0] == 1234u16
+
+    // Corrupt header / payload CRC fail validation.
+    let bad_hdr: [u8; 772] = copy
+    bad_hdr[8] = 8u8
+    let b1: Bank = Bank.empty()
+    assert decode_copy(bad_hdr, mut b1) is .None
+    let bad_payload: [u8; 772] = copy
+    bad_payload[COPY_PAYLOAD_OFFSET + 10u64] = 0xAAu8
+    assert decode_copy(bad_payload, mut b1) is .None
+    let bad_half_header: [u8; 772] = copy
+    let i: u64 = 16u64
+    while i < 32u64 {
+        bad_half_header[i] = 0xFFu8
+        i += 1u64
+    }
+    assert decode_header(bad_half_header[0..HEADER_SIZE]) is .None
+
+    // Selection: highest sequence wins; ties go A; corrupt copy falls back.
+    assert select_copy(.Some(5u32), .Some(4u32)) == 1u8
+    assert select_copy(.Some(4u32), .Some(5u32)) == 2u8
+    assert select_copy(.Some(5u32), .Some(5u32)) == 1u8
+    assert select_copy(.Some(1u32), .None) == 1u8
+    assert select_copy(.None, .Some(2u32)) == 2u8
+    assert select_copy(.None, .None) == 0u8
+    assert next_sequence(5u32) == 6u32
+    assert next_sequence(0xFFFFFFFFu32) == 1u32
+
+    // Header CRC field is computed over bytes 0..20.
+    let h: [u8; 32] = [0u8; 32]
+    let _ = encode_header(1u32, 516u32, 0x1234u16, mut h)
+    assert fw.crc.crc16(h[0..20u64]) == (h[20].to_u16() | (h[21].to_u16() << 8u16))
+    assert h[22] == 0u8 && h[31] == 0u8
+}

@@ -1,0 +1,581 @@
+namespace fw.safe
+
+// Safety layer: P33 watchdog, retained boot counter, crash log and download
+// hook. This module must not depend on `fw.store` (it runs before any flash
+// write is allowed and must stay linkable in RAM builds where store is out).
+//
+// Retained state lives at 0x01C1F000 (48 bytes), in the low-RAM gap between
+// the bootloader (m-bootloader SPEC: stage 0/1 at 0x01C02000..0x01C0A800),
+// the download-mode flash-loader slots (0x01C20000/0x01C28000) and our own
+// linker RAM (0x01C40000..0x01C7C000), so neither our app stack (including
+// the ~172 KB transient during Core.new, which dips into the fixed DMA
+// window) nor our data/heap can overwrite it. The linker script keeps
+// data/bss/heap below 0x01C50000 and stacks above 0x01C7A000; crt0 copies
+// .data / clears .bss only. It survives a soft reset or watchdog reset on
+// the chip model and (assumed, needs hardware validation) on a real FM-1
+// with m-bootloader. A power cycle may contain garbage; the magic, version,
+// size and CRC-16 reject it and start a fresh boot count.
+//
+// Boot rule:
+//   * every non-download start increments boot_count and clears `confirmed`;
+//   * a start that reaches firmware-ready calls mark_success(), which sets
+//     boot_count = 0 and confirmed = 1;
+//   * if the previous valid state still has boot_count >= 2 (two starts in a
+//     row failed before mark_success), this start enters Safe mode: no audio,
+//     no storage, safe screen only;
+//   * holding REC + PLAY at power-on enters Download mode: no audio, no
+//     storage, download screen, then `request_download_mode()` writes the
+//     ROM marker "usb_update_mode\0" at 0x01C7FD80 and requests a soft reset
+//     as specified in m-bootloader SPEC section 4.2. The ROM turns that reset
+//     into USB download mode; the emulator has no ROM so the reset simply
+//     restarts our firmware (validation on hardware still required).
+//   * crash capture: on boot the Blood trap mailbox at 0x01C6FFF0 (kind,
+//     expr id, fn id) and P33 RST_SRC are read into the retained state. PC is
+//     recorded through the optional `save_crash(pc, ...)` hook; the CPU PC
+//     register is not readable from firmware, so a raw watchdog reset leaves
+//     crash_pc = 0.
+
+pub const STATE_ADDR: u32 = 0x01C1F000u32
+pub const STATE_SIZE: u64 = 48u64
+pub const STATE_VERSION: u16 = 1u16
+pub const STATE_MAGIC: [u8; 4] = [0x53u8, 0x41u8, 0x46u8, 0x45u8] // "SAFE"
+pub const MAX_FAILED_STARTS: u32 = 2u32
+
+pub const FLAG_CONFIRMED: u32 = 0x00000001u32
+
+pub const CRASH_NONE: u32 = 0u32
+pub const CRASH_TRAP: u32 = 1u32
+pub const CRASH_RESET: u32 = 2u32
+pub const CRASH_DOWNLOAD: u32 = 3u32
+
+pub const P33_CON: u32 = 0x00013E08u32
+pub const P33_DAT: u32 = 0x00013E0Cu32
+pub const P33_RST_SRC: u16 = 0x12u16
+pub const P33_WDT_CON: u16 = 0x80u16
+pub const P33_PR_PWR: u16 = 0xA0u16
+pub const P33_RST_WDT: u8 = 0x04u8
+pub const P33_RST_SOFT: u8 = 0x40u8
+
+/// Watchdog period selector: 0..9 = 1..512 ms, 10 = 1 s, 11 = 2 s, ... 15 = 32 s.
+pub const WDT_PERIOD_2S: u8 = 11u8
+/// Feed at most this often (~100 ms at 240 MHz, ~66 ms at 360 MHz).
+pub const FEED_INTERVAL_CYCLES: u32 = 48_000_000u32
+
+pub const KEY_PLAY: u8 = 12u8
+pub const KEY_REC: u8 = 13u8
+pub const DOWNLOAD_MASK: u64 = (1u64 << 13u64) | (1u64 << 12u64)
+
+pub const TRAP_MAILBOX: u32 = 0x01C6FFF0u32
+
+/// Retained boot status area R = 0x01C7FD80 (m-bootloader SPEC 6.1/4.2).
+pub const DOWNLOAD_MARKER_ADDR: u32 = 0x01C7FD80u32
+pub const DOWNLOAD_MARKER_LEN: u32 = 16u32
+pub const DOWNLOAD_MARKER: [u8; 16] = [
+    117u8, 115u8, 98u8, 95u8, 117u8, 112u8, 100u8, 97u8,
+    116u8, 101u8, 95u8, 109u8, 111u8, 100u8, 101u8, 0u8,
+] // "usb_update_mode\0"
+
+@derive(Copy)
+pub struct State {
+    pub boot_count: u32
+    pub confirmed: bool
+    pub last_reset_cause: u32
+    pub crash_kind: u32
+    pub crash_detail: u32
+    pub crash_pc: u32
+    pub trap_kind: u32
+    pub trap_expr: u32
+    pub trap_fn: u32
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    Normal
+    Safe
+    Download
+}
+
+@derive(Copy)
+pub struct Plan {
+    pub action: Action
+    pub state: State
+    pub prev_valid: bool
+    pub prev_failed: bool
+    pub failed_count: u32
+}
+
+pub fn State.empty() -> State {
+    State {
+        boot_count: 0u32
+        confirmed: false
+        last_reset_cause: 0u32
+        crash_kind: CRASH_NONE
+        crash_detail: 0u32
+        crash_pc: 0u32
+        trap_kind: 0u32
+        trap_expr: 0u32
+        trap_fn: 0u32
+    }
+}
+
+pub fn is_download_combo(keys: u64) -> bool {
+    (keys & DOWNLOAD_MASK) == DOWNLOAD_MASK
+}
+
+@overflow(wrap)
+fn put_u16_le(mut dst: [u8], off: u64, v: u16) {
+    dst[off] = (v & 0xFFu16).to_u8()
+    dst[off + 1u64] = (v >> 8u16).to_u8()
+}
+
+@overflow(wrap)
+fn put_u32_le(mut dst: [u8], off: u64, v: u32) {
+    dst[off] = (v & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+fn get_u16_le(src: [u8], off: u64) -> u16 {
+    (src[off].to_u16()) | (src[off + 1u64].to_u16() << 8u16)
+}
+
+@overflow(wrap)
+fn get_u32_le(src: [u8], off: u64) -> u32 {
+    src[off].to_u32()
+        | (src[off + 1u64].to_u32() << 8u32)
+        | (src[off + 2u64].to_u32() << 16u32)
+        | (src[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn encode_state(s: State, mut out: [u8]) -> u64 {
+    if out.len() < STATE_SIZE {
+        return 0u64
+    }
+    let i: u64 = 0u64
+    while i < STATE_SIZE {
+        out[i] = 0u8
+        i += 1u64
+    }
+    out[0] = STATE_MAGIC[0]
+    out[1] = STATE_MAGIC[1]
+    out[2] = STATE_MAGIC[2]
+    out[3] = STATE_MAGIC[3]
+    put_u16_le(mut out, 4u64, STATE_VERSION)
+    put_u16_le(mut out, 6u64, STATE_SIZE.to_u16())
+    put_u32_le(mut out, 8u64, s.boot_count)
+    put_u32_le(mut out, 12u64, if s.confirmed { FLAG_CONFIRMED } else { 0u32 })
+    put_u32_le(mut out, 16u64, s.last_reset_cause)
+    put_u32_le(mut out, 20u64, s.crash_kind)
+    put_u32_le(mut out, 24u64, s.crash_detail)
+    put_u32_le(mut out, 28u64, s.crash_pc)
+    put_u32_le(mut out, 32u64, s.trap_kind)
+    put_u32_le(mut out, 36u64, s.trap_expr)
+    put_u32_le(mut out, 40u64, s.trap_fn)
+    let crc: u16 = fw.crc.crc16(out[0..44u64])
+    put_u16_le(mut out, 44u64, crc)
+    STATE_SIZE
+}
+
+pub fn decode_state(bytes: [u8]) -> Option<State> {
+    if bytes.len() < STATE_SIZE {
+        return .None
+    }
+    if bytes[0] != STATE_MAGIC[0] || bytes[1] != STATE_MAGIC[1]
+        || bytes[2] != STATE_MAGIC[2] || bytes[3] != STATE_MAGIC[3] {
+        return .None
+    }
+    if get_u16_le(bytes, 4u64) != STATE_VERSION || get_u16_le(bytes, 6u64).to_u64() != STATE_SIZE {
+        return .None
+    }
+    let stored: u16 = get_u16_le(bytes, 44u64)
+    let calc: u16 = fw.crc.crc16(bytes[0..44u64])
+    if stored != calc {
+        return .None
+    }
+    .Some(State {
+        boot_count: get_u32_le(bytes, 8u64)
+        confirmed: (get_u32_le(bytes, 12u64) & FLAG_CONFIRMED) != 0u32
+        last_reset_cause: get_u32_le(bytes, 16u64)
+        crash_kind: get_u32_le(bytes, 20u64)
+        crash_detail: get_u32_le(bytes, 24u64)
+        crash_pc: get_u32_le(bytes, 28u64)
+        trap_kind: get_u32_le(bytes, 32u64)
+        trap_expr: get_u32_le(bytes, 36u64)
+        trap_fn: get_u32_le(bytes, 40u64)
+    })
+}
+
+fn sat_add_one(v: u32) -> u32 {
+    if v >= 0xFFFFFFFEu32 { 0xFFFFFFFFu32 } else { v + 1u32 }
+}
+
+/// Pure boot decision. `prev` is the retained state (None when blank/corrupt),
+/// `reset_cause` the P33 RST_SRC byte, `keys` the panel button mask held at
+/// power-on and trap_* the Blood trap mailbox contents (0 when empty).
+pub fn plan_boot(
+    prev: Option<State>,
+    reset_cause: u8,
+    keys: u64,
+    trap_kind: u32,
+    trap_expr: u32,
+    trap_fn: u32,
+) -> Plan {
+    let has_prev: bool = prev is .Some
+    let prev_state: State = match prev {
+        .Some(p) => p,
+        .None => State.empty()
+    }
+    if is_download_combo(keys) {
+        let st: State = State.empty()
+        st.boot_count = if has_prev { prev_state.boot_count } else { 0u32 }
+        st.confirmed = false
+        st.last_reset_cause = reset_cause.to_u32()
+        st.crash_kind = CRASH_DOWNLOAD
+        st.crash_detail = reset_cause.to_u32()
+        return Plan {
+            action: Action.Download
+            state: st
+            prev_valid: has_prev
+            prev_failed: false
+            failed_count: 0u32
+        }
+    }
+
+    let prev_count: u32 = if has_prev { prev_state.boot_count } else { 0u32 }
+    let prev_failed: bool = has_prev && prev_count > 0u32
+    let is_safe: bool = has_prev && prev_count >= MAX_FAILED_STARTS
+    let st: State = if has_prev { prev_state } else { State.empty() }
+    st.boot_count = if has_prev { sat_add_one(prev_count) } else { 1u32 }
+    st.confirmed = false
+    st.last_reset_cause = reset_cause.to_u32()
+
+    let has_trap: bool = trap_kind != 0u32 || trap_expr != 0u32 || trap_fn != 0u32
+    if has_trap {
+        st.crash_kind = CRASH_TRAP
+        st.crash_detail = trap_kind
+        st.crash_pc = 0u32
+        st.trap_kind = trap_kind
+        st.trap_expr = trap_expr
+        st.trap_fn = trap_fn
+    } else if reset_cause == P33_RST_WDT || prev_failed {
+        st.crash_kind = CRASH_RESET
+        st.crash_detail = reset_cause.to_u32()
+        st.crash_pc = 0u32
+        st.trap_kind = 0u32
+        st.trap_expr = 0u32
+        st.trap_fn = 0u32
+    } else {
+        st.crash_kind = CRASH_NONE
+        st.crash_detail = 0u32
+        st.crash_pc = 0u32
+        st.trap_kind = 0u32
+        st.trap_expr = 0u32
+        st.trap_fn = 0u32
+    }
+    let failed_count: u32 = if prev_count > MAX_FAILED_STARTS { MAX_FAILED_STARTS } else { prev_count }
+    Plan {
+        action: if is_safe { Action.Safe } else { Action.Normal }
+        state: st
+        prev_valid: has_prev
+        prev_failed: prev_failed
+        failed_count: failed_count
+    }
+}
+
+pub fn mark_success_state(s: State) -> State {
+    let out: State = s
+    out.boot_count = 0u32
+    out.confirmed = true
+    out.crash_kind = CRASH_NONE
+    out.crash_detail = 0u32
+    out.crash_pc = 0u32
+    out.trap_kind = 0u32
+    out.trap_expr = 0u32
+    out.trap_fn = 0u32
+    out
+}
+
+pub fn with_crash_state(s: State, pc: u32, status: u32, trap_kind: u32, trap_expr: u32, trap_fn: u32) -> State {
+    let out: State = s
+    out.crash_kind = CRASH_TRAP
+    out.crash_detail = status
+    out.crash_pc = pc
+    out.trap_kind = trap_kind
+    out.trap_expr = trap_expr
+    out.trap_fn = trap_fn
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Device hardware hooks (P33 byte-serial port + retained RAM).
+
+fn p33_xfer(b: u8) -> u8 needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(P33_DAT, b.to_u32())
+    let con: u32 = fw.mmio.peek32(P33_CON)
+    fw.mmio.poke32(P33_CON, con | 0x10u32)
+    (fw.mmio.peek32(P33_DAT) & 0xFFu32).to_u8()
+}
+
+fn p33_op(op: u8, addr: u16, data: u8) needs { fw.mmio.Mmio } {
+    let con: u32 = fw.mmio.peek32(P33_CON)
+    fw.mmio.poke32(P33_CON, (con & 0xFFFFFEFFu32) | 1u32)
+    let b0: u32 = ((op.to_u32() << 5u32) | ((addr.to_u32() >> 8u32) & 3u32)) & 0xFFu32
+    let _ = p33_xfer(b0.to_u8())
+    let _ = p33_xfer((addr & 0xFFu16).to_u8())
+    let _ = p33_xfer(data)
+    let con2: u32 = fw.mmio.peek32(P33_CON)
+    fw.mmio.poke32(P33_CON, con2 & 0xFFFFFEFEu32)
+}
+
+fn p33_read(addr: u16) -> u8 needs { fw.mmio.Mmio } {
+    let con: u32 = fw.mmio.peek32(P33_CON)
+    fw.mmio.poke32(P33_CON, (con & 0xFFFFFEFFu32) | 1u32)
+    let b0: u32 = 0x80u32 | ((addr.to_u32() >> 8u32) & 3u32)
+    let _ = p33_xfer(b0.to_u8())
+    let _ = p33_xfer((addr & 0xFFu16).to_u8())
+    let v: u8 = p33_xfer(0x5Eu8)
+    let con2: u32 = fw.mmio.peek32(P33_CON)
+    fw.mmio.poke32(P33_CON, con2 & 0xFFFFFEFEu32)
+    v
+}
+
+pub fn read_reset_cause() -> u8 needs { fw.mmio.Mmio } {
+    p33_read(P33_RST_SRC)
+}
+
+pub fn arm_watchdog() needs { fw.mmio.Mmio } {
+    p33_op(0u8, P33_WDT_CON, 0x10u8 | (WDT_PERIOD_2S & 0x0Fu8))
+}
+
+pub fn feed_watchdog() needs { fw.mmio.Mmio } {
+    p33_op(1u8, P33_WDT_CON, 0x40u8)
+}
+
+pub fn stop_watchdog() needs { fw.mmio.Mmio } {
+    p33_op(0u8, P33_WDT_CON, 0u8)
+}
+
+/// Request a soft chip reset through P33 PR_PWR bit 4. RAM, flash and the
+/// retained safe state survive; the CPU restarts at the firmware entry.
+pub fn soft_reset() needs { fw.mmio.Mmio } {
+    p33_op(1u8, P33_PR_PWR, 0x10u8)
+}
+
+/// Ask the boot ROM for USB download mode: write the marker m-bootloader
+/// SPEC section 4.2 documents at 0x01C7FD80, then soft-reset. With the
+/// bootloader/ROM installed the reset re-enumerates the unit as the USB
+/// download device; without a ROM (emulator) it restarts this firmware.
+pub fn request_download_mode() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < DOWNLOAD_MARKER_LEN {
+        fw.mmio.poke8(DOWNLOAD_MARKER_ADDR + i, DOWNLOAD_MARKER[i.to_u64()])
+        i += 1u32
+    }
+    soft_reset()
+}
+
+pub fn load_state() -> Option<State> needs { fw.mmio.Mmio } {
+    let bytes: [u8; 48] = [0u8; 48]
+    let i: u32 = 0u32
+    while i < 48u32 {
+        bytes[i.to_u64()] = fw.mmio.peek8(STATE_ADDR + i)
+        i += 1u32
+    }
+    decode_state(bytes)
+}
+
+pub fn save_state(s: State) needs { fw.mmio.Mmio } {
+    let bytes: [u8; 48] = [0u8; 48]
+    let _ = encode_state(s, mut bytes)
+    let i: u32 = 0u32
+    while i < 48u32 {
+        fw.mmio.poke8(STATE_ADDR + i, bytes[i.to_u64()])
+        i += 1u32
+    }
+}
+
+pub fn clear_state() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 48u32 {
+        fw.mmio.poke8(STATE_ADDR + i, 0u8)
+        i += 1u32
+    }
+}
+
+fn read_trap_mailbox() -> (u32, u32, u32) needs { fw.mmio.Mmio } {
+    (
+        fw.mmio.peek32(TRAP_MAILBOX),
+        fw.mmio.peek32(TRAP_MAILBOX + 4u32),
+        fw.mmio.peek32(TRAP_MAILBOX + 8u32),
+    )
+}
+
+fn clear_trap_mailbox() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 4u32 {
+        fw.mmio.poke32(TRAP_MAILBOX + i * 4u32, 0u32)
+        i += 1u32
+    }
+}
+
+/// Read retained state + P33 reset cause + trap mailbox, decide, persist the
+/// new state and return the plan. Call this once, very early in firmware
+/// startup (before audio, screen or store).
+pub fn begin(keys: u64) -> Plan needs { fw.mmio.Mmio } {
+    let prev: Option<State> = load_state()
+    let cause: u8 = read_reset_cause()
+    let t = read_trap_mailbox()
+    clear_trap_mailbox()
+    let plan: Plan = plan_boot(prev, cause, keys, t.0, t.1, t.2)
+    save_state(plan.state)
+    plan
+}
+
+/// Mark the current start as successful: boot_count = 0, confirmed = true,
+/// crash fields cleared.
+pub fn mark_success() needs { fw.mmio.Mmio } {
+    let prev: Option<State> = load_state()
+    let base: State = match prev {
+        .Some(p) => p,
+        .None => State.empty()
+    }
+    save_state(mark_success_state(base))
+}
+
+/// Record a crash log entry (for example before a firmware-detected reset).
+pub fn save_crash(pc: u32, status: u32, trap_kind: u32, trap_expr: u32, trap_fn: u32) needs { fw.mmio.Mmio } {
+    let prev: Option<State> = load_state()
+    let base: State = match prev {
+        .Some(p) => p,
+        .None => State.empty()
+    }
+    let next: State = with_crash_state(base, pc, status, trap_kind, trap_expr, trap_fn)
+    save_state(next)
+}
+
+/// Feed the watchdog when at least FEED_INTERVAL_CYCLES have elapsed since
+/// `last_cycle`; returns the new timestamp. Wrap-safe.
+pub fn maybe_feed(last_cycle: u32, now_cycle: u32) -> u32 needs { fw.mmio.Mmio } {
+    let dt: u32 = now_cycle.wrapping_sub(last_cycle)
+    if dt >= FEED_INTERVAL_CYCLES {
+        feed_watchdog()
+        now_cycle
+    } else {
+        last_cycle
+    }
+}
+
+test "safe state encode decode and corruption" {
+    let s: State = State.empty()
+    s.boot_count = 3u32
+    s.confirmed = false
+    s.last_reset_cause = 4u32
+    s.crash_kind = CRASH_TRAP
+    s.crash_detail = 12u32
+    s.crash_pc = 0x02000120u32
+    s.trap_kind = 2u32
+    s.trap_expr = 77u32
+    s.trap_fn = 0x02001000u32
+    let buf: [u8; 48] = [0u8; 48]
+    let n: u64 = encode_state(s, mut buf)
+    assert n == STATE_SIZE
+    let out_opt: Option<State> = decode_state(buf)
+    assert out_opt is .Some
+    let out: State = out_opt ?? State.empty()
+    assert out.boot_count == 3u32
+    assert !out.confirmed
+    assert out.last_reset_cause == 4u32
+    assert out.crash_kind == CRASH_TRAP
+    assert out.crash_detail == 12u32
+    assert out.crash_pc == 0x02000120u32
+    assert out.trap_kind == 2u32
+    assert out.trap_expr == 77u32
+    assert out.trap_fn == 0x02001000u32
+    assert (buf[44].to_u16() | (buf[45].to_u16() << 8u16)) == fw.crc.crc16(buf[0..44u64])
+
+    let bad_crc: [u8; 48] = buf
+    bad_crc[10] = bad_crc[10] ^ 0xFFu8
+    assert decode_state(bad_crc) is .None
+    let bad_magic: [u8; 48] = buf
+    bad_magic[0] = 0u8
+    assert decode_state(bad_magic) is .None
+    let bad_ver: [u8; 48] = buf
+    bad_ver[4] = 2u8
+    assert decode_state(bad_ver) is .None
+    let short: [u8; 47] = [0u8; 47]
+    assert decode_state(short) is .None
+    // Blank retained RAM is invalid, not a valid zero state.
+    let blank: [u8; 48] = [0xFFu8; 48]
+    assert decode_state(blank) is .None
+}
+
+test "safe two failed starts then safe mode" {
+    assert is_download_combo((1u64 << 12u64) | (1u64 << 13u64))
+    assert !is_download_combo(1u64 << 12u64)
+    assert !is_download_combo(1u64 << 13u64)
+    assert !is_download_combo(0u64)
+    assert DOWNLOAD_MARKER.len() == 16u64
+    assert DOWNLOAD_MARKER[0] == 117u8 && DOWNLOAD_MARKER[14] == 101u8 && DOWNLOAD_MARKER[15] == 0u8
+    assert DOWNLOAD_MARKER_ADDR == 0x01C7FD80u32
+
+    // Fresh RAM: first boot is Normal with count 1.
+    let p1: Plan = plan_boot(.None, 0u8, 0u64, 0u32, 0u32, 0u32)
+    assert p1.action is Action.Normal
+    assert !p1.prev_valid && !p1.prev_failed
+    assert p1.state.boot_count == 1u32
+    assert p1.state.crash_kind == CRASH_NONE
+
+    // First failed start did not call mark_success: second boot is Normal count 2.
+    let p2: Plan = plan_boot(.Some(p1.state), P33_RST_WDT, 0u64, 0u32, 0u32, 0u32)
+    assert p2.action is Action.Normal
+    assert p2.prev_valid && p2.prev_failed
+    assert p2.state.boot_count == 2u32
+    assert p2.state.crash_kind == CRASH_RESET
+    assert p2.state.crash_detail == P33_RST_WDT.to_u32()
+
+    // Second failed start: third boot opens Safe mode count 3.
+    let p3: Plan = plan_boot(.Some(p2.state), P33_RST_WDT, 0u64, 0u32, 0u32, 0u32)
+    assert p3.action is Action.Safe
+    assert p3.state.boot_count == 3u32
+    assert p3.state.crash_kind == CRASH_RESET
+    assert p3.failed_count == 2u32
+
+    // Trap mailbox capture takes priority over reset cause and is kept.
+    let p4: Plan = plan_boot(.Some(p2.state), P33_RST_WDT, 0u64, 7u32, 123u32, 0x02000200u32)
+    assert p4.action is Action.Safe
+    assert p4.state.crash_kind == CRASH_TRAP
+    assert p4.state.crash_detail == 7u32
+    assert p4.state.trap_kind == 7u32
+    assert p4.state.trap_expr == 123u32
+    assert p4.state.trap_fn == 0x02000200u32
+
+    // Download combo overrides safe mode and keeps the retained count.
+    let pdl: Plan = plan_boot(.Some(p3.state), 0u8, DOWNLOAD_MASK, 0u32, 0u32, 0u32)
+    assert pdl.action is Action.Download
+    assert pdl.state.boot_count == 3u32
+    assert pdl.state.crash_kind == CRASH_DOWNLOAD
+
+    // A successful start clears the count; next boot is Normal count 1.
+    let ok: State = mark_success_state(p3.state)
+    assert ok.boot_count == 0u32 && ok.confirmed
+    assert ok.crash_kind == CRASH_NONE && ok.trap_kind == 0u32
+    let p5: Plan = plan_boot(.Some(ok), 0u8, 0u64, 0u32, 0u32, 0u32)
+    assert p5.action is Action.Normal
+    assert p5.state.boot_count == 1u32
+    assert p5.state.crash_kind == CRASH_NONE
+
+    // Explicit crash hook records PC/status/trap fields.
+    let c: State = with_crash_state(ok, 0x020001AAu32, 0x55u32, 3u32, 9u32, 0x02000300u32)
+    assert c.crash_kind == CRASH_TRAP
+    assert c.crash_detail == 0x55u32
+    assert c.crash_pc == 0x020001AAu32
+    assert c.trap_kind == 3u32 && c.trap_expr == 9u32 && c.trap_fn == 0x02000300u32
+
+    // Boot count saturates instead of trapping if retained RAM is stuck.
+    let high: State = State.empty()
+    high.boot_count = 0xFFFFFFFFu32
+    let ph: Plan = plan_boot(.Some(high), 0u8, 0u64, 0u32, 0u32, 0u32)
+    assert ph.action is Action.Safe
+    assert ph.state.boot_count == 0xFFFFFFFFu32
+}

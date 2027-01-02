@@ -26,8 +26,11 @@ pub const STATUS_PANIC: u32 = 1u32
 pub const STATUS_PRESET: u32 = 2u32
 pub const STATUS_DRY: u32 = 3u32
 pub const STATUS_WET: u32 = 4u32
-pub const STATUS_SAVE_STUB: u32 = 5u32
+pub const STATUS_SAVE_WAIT: u32 = 5u32
 pub const STATUS_HOME: u32 = 6u32
+pub const STATUS_SAVE_OK: u32 = 7u32
+pub const STATUS_SAVE_FULL: u32 = 8u32
+pub const STATUS_SAVE_FAIL: u32 = 9u32
 
 // Panel button control numbers (same numbering as fw.panel/board).
 pub const BTN_FX: u8 = 2u8
@@ -50,6 +53,9 @@ pub struct Core {
     pub peak: f32
     pub scope: [f32; 128]
     pub last_note: u8
+    pub user: [lofi.preset.UserPreset; 16]
+    pub preset_browse: bool
+    pub save_requested: bool
 }
 
 @inline(never)
@@ -65,6 +71,9 @@ pub fn Core.new() -> Core {
         peak: 0.0f32
         scope: [0.0f32; 128]
         last_note: 0u8
+        user: [lofi.preset.UserPreset.empty(); 16]
+        preset_browse: false
+        save_requested: false
     }
 }
 
@@ -123,6 +132,11 @@ pub fn Core.init(mut c: Core, cfg: sound.Config) {
     for i in 0..128u64 {
         c.scope[i] = 0.0f32
     }
+    for i in 0..16u64 {
+        c.user[i] = lofi.preset.UserPreset.empty()
+    }
+    c.preset_browse = false
+    c.save_requested = false
 }
 
 const PAD_DETUNE_LO: f32 = 0.99539f32
@@ -225,7 +239,10 @@ pub fn Core.turn_macro(mut c: Core, index: u8, clicks: i32) {
 
 /// Encoders 0..6 map directly to macros 0..6 (Tone..Bed).
 pub fn Core.encoder(mut c: Core, id: u8, clicks: i32) {
-    if id < 7u8 {
+    if id == 1u8 && c.preset_browse {
+        c.step_preset(clicks)
+        c.status = STATUS_PRESET
+    } else if id < 7u8 {
         c.turn_macro(id, clicks)
     }
 }
@@ -236,25 +253,164 @@ pub fn Core.set_dry(mut c: Core, dry: bool) {
 }
 
 pub fn Core.apply_preset(mut c: Core, index: u32) {
-    let idx: u32 = if index < lofi.preset.COUNT { index } else { 0u32 }
-    c.preset_index = idx
-    let m: [f32; 7] = lofi.preset.macros_of(idx)
+    let mut_idx: u32 = 0u32
+    let m: [f32; 7] = lofi.preset.macros_of(0u32)
+    let d: bool = false
+    if index < lofi.preset.COUNT {
+        mut_idx = index
+        m = lofi.preset.macros_of(index)
+        d = lofi.preset.dry_of(index)
+    } else if index < lofi.preset.TOTAL_CAP {
+        let slot: u64 = (index - lofi.preset.COUNT).to_u64()
+        if c.user[slot].used {
+            mut_idx = index
+            m = c.user[slot].macros
+            d = c.user[slot].dry
+        } else {
+            mut_idx = 0u32
+            m = lofi.preset.macros_of(0u32)
+            d = lofi.preset.dry_of(0u32)
+        }
+    } else {
+        mut_idx = 0u32
+        m = lofi.preset.macros_of(0u32)
+        d = lofi.preset.dry_of(0u32)
+    }
+    c.preset_index = mut_idx
     for i in 0..7u64 {
         c.set_macro(i.to_u8(), m[i])
     }
-    c.set_dry(lofi.preset.dry_of(idx))
+    c.set_dry(d)
+}
+
+pub fn Core.preset_available(c: Core, index: u32) -> bool {
+    if index < lofi.preset.COUNT {
+        true
+    } else if index < lofi.preset.TOTAL_CAP {
+        c.user[(index - lofi.preset.COUNT).to_u64()].used
+    } else {
+        false
+    }
+}
+
+pub fn Core.preset_count(c: Core) -> u32 {
+    let n: u32 = lofi.preset.COUNT
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if c.user[i].used {
+            n += 1u32
+        }
+        i += 1u64
+    }
+    n
+}
+
+pub fn Core.step_preset(mut c: Core, delta: i32) {
+    if delta == 0i32 {
+        return
+    }
+    let dir: i32 = if delta > 0i32 { 1i32 } else { -1i32 }
+    let steps: i32 = if delta > 0i32 { delta } else { 0i32 - delta }
+    let mut_idx: u32 = c.preset_index
+    let k: i32 = 0i32
+    while k < steps {
+        let guard: u32 = 0u32
+        while guard < lofi.preset.TOTAL_CAP {
+            if dir > 0i32 {
+                mut_idx = if mut_idx + 1u32 >= lofi.preset.TOTAL_CAP { 0u32 } else { mut_idx + 1u32 }
+            } else {
+                mut_idx = if mut_idx == 0u32 { lofi.preset.TOTAL_CAP - 1u32 } else { mut_idx - 1u32 }
+            }
+            if c.preset_available(mut_idx) {
+                break
+            }
+            guard += 1u32
+        }
+        k += 1i32
+    }
+    c.apply_preset(mut_idx)
 }
 
 pub fn Core.next_preset(mut c: Core) {
-    let next: u32 = if c.preset_index + 1u32 >= lofi.preset.COUNT {
-        0u32
-    } else {
-        c.preset_index + 1u32
+    c.step_preset(1i32)
+}
+
+pub fn Core.set_user(mut c: Core, slot: u32, dry: bool, macros: [f32; 7]) {
+    if slot >= lofi.preset.USER_CAP {
+        return
     }
-    c.apply_preset(next)
+    let idx: u64 = slot.to_u64()
+    c.user[idx].used = true
+    c.user[idx].dry = dry
+    for i in 0..7u64 {
+        c.user[idx].macros[i] = macros[i]
+    }
+}
+
+pub fn Core.clear_users(mut c: Core) {
+    for i in 0..16u64 {
+        c.user[i] = lofi.preset.UserPreset.empty()
+    }
+}
+
+pub fn Core.user_used(c: Core, slot: u32) -> bool {
+    if slot < lofi.preset.USER_CAP {
+        c.user[slot.to_u64()].used
+    } else {
+        false
+    }
+}
+
+/// Slot to overwrite on SAVE: reuse the selected user preset, else the first
+/// free slot, else 0xFFFFFFFF when all 16 slots are full.
+pub fn Core.save_target(c: Core) -> u32 {
+    if c.preset_index >= lofi.preset.COUNT && c.preset_index < lofi.preset.TOTAL_CAP {
+        let slot: u32 = c.preset_index - lofi.preset.COUNT
+        if c.user_used(slot) {
+            return slot
+        }
+    }
+    let i: u32 = 0u32
+    while i < lofi.preset.USER_CAP {
+        if !c.user_used(i) {
+            return i
+        }
+        i += 1u32
+    }
+    0xFFFFFFFFu32
+}
+
+/// Safe to erase/program flash: no held notes and no active voices. Tape
+/// hiss is always present when wet, so silence is defined by the voice pool,
+/// not by peak level; `lofi.main` also stops ALNK0 around the flash operation.
+pub fn Core.save_ready(c: Core) -> bool {
+    c.held_count() == 0u64 && c.voice_count() == 0u64
+}
+
+pub fn Core.take_save_request(mut c: Core) -> bool {
+    let r: bool = c.save_requested
+    c.save_requested = false
+    r
+}
+
+pub fn Core.commit_saved(mut c: Core, slot: u32, dry: bool) {
+    c.preset_index = lofi.preset.COUNT + slot
+    c.set_dry(dry)
+    let m: [f32; 7] = [
+        c.macro_value(0u8),
+        c.macro_value(1u8),
+        c.macro_value(2u8),
+        c.macro_value(3u8),
+        c.macro_value(4u8),
+        c.macro_value(5u8),
+        c.macro_value(6u8),
+    ]
+    c.set_user(slot, dry, m)
+    c.status = STATUS_SAVE_OK
 }
 
 pub fn Core.note_on(mut c: Core, note: u8) -> u64 {
+    c.preset_browse = false
     c.last_note = note
     let now: u64 = c.engine.sample_time
     let res: (u64, bool) = c.engine.pool.allocate(note, now)
@@ -296,15 +452,19 @@ pub fn Core.button(mut c: Core, control: u8) {
         c.set_dry(next)
         c.status = if next { STATUS_DRY } else { STATUS_WET }
     } else if control == BTN_EDIT {
+        c.preset_browse = true
         c.next_preset()
         c.status = STATUS_PRESET
     } else if control == BTN_PLAY {
         c.panic()
+        c.preset_browse = false
         c.status = STATUS_PANIC
     } else if control == BTN_SAVE {
-        // Step 5 adds flash storage; Step 3 only reports the stub.
-        c.status = STATUS_SAVE_STUB
+        c.preset_browse = false
+        c.save_requested = true
+        c.status = STATUS_SAVE_WAIT
     } else if control == BTN_HOME {
+        c.preset_browse = false
         c.status = STATUS_HOME
     }
 }
@@ -330,8 +490,14 @@ pub fn Core.status_text(c: Core) -> str {
         "FX: DRY ON"
     } else if c.status == STATUS_WET {
         "FX: WET ON"
-    } else if c.status == STATUS_SAVE_STUB {
-        "SAVE: STEP 5"
+    } else if c.status == STATUS_SAVE_WAIT {
+        "SAVE: WAIT"
+    } else if c.status == STATUS_SAVE_OK {
+        "SAVE: OK"
+    } else if c.status == STATUS_SAVE_FULL {
+        "SAVE: FULL"
+    } else if c.status == STATUS_SAVE_FAIL {
+        "SAVE: FAIL"
     } else if c.status == STATUS_HOME {
         "HOME"
     } else {

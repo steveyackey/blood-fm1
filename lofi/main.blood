@@ -1,24 +1,40 @@
 namespace lofi.main
 
-// Step 3 firmware entry: playable pad on the FM-1 panel.
+// Step 5 firmware entry: playable pad on the FM-1 panel plus safe boot,
+// watchdog, flash preset storage and safe/download screens.
 //
-// - 27 note keys (F3..G5, MIDI 53..79) play `sound` pad voices at fixed
+// - 27 note keys (F3..G5, MIDI 53..79) play sound pad voices at fixed
 //   velocity; panel control numbers 14..40 map to notes.
 // - Encoders 0..6 map to the seven macros: Tone, Movement, Attack, Release,
-//   Tape, Space, Bed (1/16 per detent).
-// - Buttons: PLAY releases all notes, EDIT cycles the four built-in presets,
-//   FX toggles dry bypass, SAVE is a stub until Step 5, HOME clears the
-//   status line. Other buttons are ignored.
-// - The master pot is sampled and shown on screen but does not change the
-//   audio in Step 3.
-// - Controls are applied at 128-frame audio block boundaries, so the host
-//   renderer can reproduce the device PCM for the same block script.
-// - ALNK0 runs two 128-frame halves from fw.audio; UI frames are drawn in
-//   240x8-pixel chunks with audio polled between every chunk.
-// - Diagnostic words live at 0x01C55400 (free gap after the screen strip
-//   buffer and before the MIDI ring): block count, worst refill/engine cycles,
-//   audio enable cycle, peak voices, pot, last note, status, preset, current
-//   voices/held, and seven macro percentages (0..100).
+//   Tape, Space, Bed (1/16 per detent). After EDIT opens the preset browser,
+//   encoder 1 (PRESETS) browses presets instead of editing Movement; a note
+//   key, PLAY, HOME or SAVE leaves the browser.
+// - Buttons: PLAY releases all notes, EDIT cycles presets, FX toggles dry
+//   bypass, SAVE requests a flash save, HOME clears the status line. Other
+//   buttons are ignored. SAVE waits until the engine is silent (no held
+//   voices, no active voices, low level) before erasing/programming flash,
+//   so the ~18 ms erase happens during silence; the status shows SAVE: WAIT
+//   meanwhile.
+// - Presets: four built-ins plus up to 16 user presets stored in `fw.store`
+//   at flash 0x93000 (copies A/B at 0x93000/0x94000, outside app/stock
+//   areas). Boot loads them; SAVE overwrites the selected user preset or
+//   fills the next free slot; a full bank reports SAVE: FULL. Flash writes
+//   only happen when requested and only if the JEDEC id is a supported part.
+// - Safety (`fw.safe`, before any flash write): retained boot counter in RAM
+//   at 0x01C1F000; after two starts that failed to reach mark_success the
+//   next start shows the SAFE MODE screen with audio and storage off. Hold
+//   REC + PLAY at power-on for DOWNLOAD MODE (audio/storage off; after the
+//   download screen it writes the ROM "usb_update_mode" marker at
+//   0x01C7FD80 and soft-resets, m-bootloader SPEC 4.2; PLAY in that screen
+//   also soft-resets if needed).
+//   PLAY on the safe screen clears the retained counter and soft-resets to
+//   retry. Watchdog (P33, 2 s) is armed early and fed from the main loop.
+// - Controls are applied at 128-frame audio block boundaries for
+//   deterministic host/device parity; ALNK0 runs two 128-frame halves from
+//   fw.audio and UI frames are drawn in 240x8-pixel chunks with audio polled
+//   between chunks.
+// - Diagnostics at 0x01C55400: original 19 words plus store status/seq and
+//   preset count (22 words total).
 
 const DIAG_BASE: u32 = 0x01C55400u32
 const DIAG_BLOCKS: u32 = 0x01C55400u32
@@ -34,6 +50,16 @@ const DIAG_PRESET: u32 = 0x01C55424u32
 const DIAG_VOICES: u32 = 0x01C55428u32
 const DIAG_HELD: u32 = 0x01C5542Cu32
 const DIAG_MACROS: u32 = 0x01C55430u32
+const DIAG_STORE_STATUS: u32 = 0x01C5544Cu32
+const DIAG_STORE_SEQ: u32 = 0x01C55450u32
+const DIAG_PRESET_COUNT: u32 = 0x01C55454u32
+const DIAG_WORDS: u32 = 22u32
+
+// Store status codes in DIAG_STORE_STATUS.
+const STORE_STATUS_NONE: u32 = 0u32
+const STORE_STATUS_LOADED: u32 = 1u32
+const STORE_STATUS_SAVED: u32 = 2u32
+const STORE_STATUS_FAILED: u32 = 3u32
 
 const CORE_DBG_CON: u32 = 0x01EEE344u32
 const CORE_CYCLES_LO: u32 = 0x01EEE218u32
@@ -43,7 +69,7 @@ const POT_SCAN_MASK: u32 = 63u32
 
 fn clear_diag() needs { fw.mmio.Mmio } {
     let i: u32 = 0u32
-    while i < 19u32 {
+    while i < DIAG_WORDS {
         fw.mmio.poke32(DIAG_BASE + i * 4u32, 0u32)
         i += 1u32
     }
@@ -56,6 +82,8 @@ fn write_diag(
     last_refill: u32,
     enable_cycle: u32,
     peak_voices: u32,
+    store_status: u32,
+    store_seq: u32,
 ) needs { fw.mmio.Mmio } {
     fw.mmio.poke32(DIAG_BLOCKS, core.blocks.to_u32())
     fw.mmio.poke32(DIAG_WORST_REFILL, worst_refill)
@@ -76,6 +104,9 @@ fn write_diag(
         fw.mmio.poke32(DIAG_MACROS + i * 4u32, pct)
         i += 1u32
     }
+    fw.mmio.poke32(DIAG_STORE_STATUS, store_status)
+    fw.mmio.poke32(DIAG_STORE_SEQ, store_seq)
+    fw.mmio.poke32(DIAG_PRESET_COUNT, core.preset_count())
 }
 
 @overflow(wrap)
@@ -137,16 +168,171 @@ fn apply_controls(mut core: lofi.core.Core, mut p: fw.panel.Panel, applied: u64)
     p.keys
 }
 
+fn load_stored_bank(mut core: lofi.core.Core) -> (bool, u32) needs { fw.mmio.Mmio } {
+    let loaded: fw.store.Loaded = fw.store.load_bank()
+    if !loaded.found {
+        return (false, 0u32)
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let sp: fw.store.Preset = loaded.bank.presets[i]
+        if sp.used {
+            let m: [f32; 7] = [0.0f32; 7]
+            let j: u64 = 0u64
+            while j < 7u64 {
+                m[j] = fw.store.dequantize_macro(sp.macros[j])
+                j += 1u64
+            }
+            core.set_user(i.to_u32(), sp.dry, m)
+        }
+        i += 1u64
+    }
+    (true, loaded.seq)
+}
+
+fn handle_save_request(mut core: lofi.core.Core) -> (u32, u32) needs { fw.mmio.Mmio } {
+    let slot: u32 = core.save_target()
+    if slot >= lofi.preset.USER_CAP {
+        core.save_requested = false
+        core.status = lofi.core.STATUS_SAVE_FULL
+        return (STORE_STATUS_FAILED, 0u32)
+    }
+    let bank: fw.store.Bank = fw.store.Bank.empty()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        if core.user_used(i.to_u32()) {
+            let entry: lofi.preset.UserPreset = core.user[i]
+            let sp: fw.store.Preset = fw.store.Preset.empty()
+            lofi.preset.fill_user_name(mut sp.name, i.to_u32())
+            let j: u64 = 0u64
+            while j < 7u64 {
+                sp.macros[j] = fw.store.quantize_macro(entry.macros[j])
+                j += 1u64
+            }
+            sp.used = true
+            sp.dry = entry.dry
+            bank.presets[i] = sp
+        }
+        i += 1u64
+    }
+    let target: fw.store.Preset = fw.store.Preset.empty()
+    lofi.preset.fill_user_name(mut target.name, slot)
+    let k: u64 = 0u64
+    while k < 7u64 {
+        target.macros[k] = fw.store.quantize_macro(core.macro_value(k.to_u8()))
+        k += 1u64
+    }
+    target.used = true
+    target.dry = core.dry
+    bank.presets[slot.to_u64()] = target
+
+    let res: fw.store.SaveStatus = fw.store.save_bank(bank)
+    core.save_requested = false
+    if res.is_ok() {
+        core.commit_saved(slot, core.dry)
+        (STORE_STATUS_SAVED, res.seq())
+    } else {
+        core.status = lofi.core.STATUS_SAVE_FAIL
+        (STORE_STATUS_FAILED, 0u32)
+    }
+}
+
+/// Safe / Download screen loop: screen + panel only, no audio, no store.
+/// Keeps the watchdog fed and offers PLAY = retry/reset.
+fn run_safe_screen(state: fw.safe.State, download: bool) needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < DIAG_WORDS {
+        fw.mmio.poke32(DIAG_BASE + i * 4u32, 0u32)
+        i += 1u32
+    }
+    if download {
+        fw.mmio.poke32(DIAG_STATUS, 0x101u32)
+    } else {
+        fw.mmio.poke32(DIAG_STATUS, 0x100u32)
+    }
+    fw.mmio.poke32(DIAG_PRESET, state.boot_count)
+
+    fw.screen.init_fast()
+    fw.screen.backlight(true)
+    let p: fw.panel.Panel = fw.panel.Panel.new()
+    p.scan(0u32)
+    let prev_keys: u64 = p.keys
+    let last_feed: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    let chunk: u32 = 0u32
+    let drawing: bool = true
+    while true {
+        p.scan(0u32)
+        if drawing {
+            let top: u32 = chunk * lofi.ui.CHUNK_ROWS
+            lofi.ui.render_safe_chunk(
+                fw.screen.STRIP_BASE,
+                top,
+                state.boot_count,
+                state.last_reset_cause,
+                state.crash_kind,
+                state.crash_detail,
+                state.crash_pc,
+                state.trap_kind,
+                state.trap_expr,
+                state.trap_fn,
+                download,
+            )
+            fw.screen.send_pixels(fw.screen.STRIP_BASE, lofi.ui.CHUNK_BYTES)
+            chunk += 1u32
+            if chunk >= lofi.ui.CHUNK_COUNT {
+                drawing = false
+                if download {
+                    fw.safe.request_download_mode()
+                }
+            }
+        }
+        last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(CORE_CYCLES_LO))
+        let play_down: bool = (p.keys & (1u64 << 12u64)) != 0u64
+        let was_play: bool = (prev_keys & (1u64 << 12u64)) != 0u64
+        if play_down && !was_play {
+            if !download {
+                fw.safe.clear_state()
+            }
+            fw.safe.soft_reset()
+        }
+        prev_keys = p.keys
+    }
+}
+
 @export("fw_entry")
 @overflow(wrap)
 pub fn entry() -> u8 {
     provide { fw.mmio.Mmio } {
         let dbg: u32 = fw.mmio.peek32(CORE_DBG_CON)
         fw.mmio.poke32(CORE_DBG_CON, dbg | 7u32)
+
+        // Early boot keys and safety decision happen before screen, audio or
+        // any flash store access. Panel scanning only needs the GPIO lines.
+        let boot_panel: fw.panel.Panel = fw.panel.Panel.new()
+        boot_panel.scan(0u32)
+        let plan: fw.safe.Plan = fw.safe.begin(boot_panel.keys)
+        fw.safe.arm_watchdog()
+        fw.safe.feed_watchdog()
+        if plan.action is .Safe {
+            run_safe_screen(plan.state, false)
+            return 0u8
+        }
+        if plan.action is .Download {
+            run_safe_screen(plan.state, true)
+            return 0u8
+        }
+
         clear_diag()
 
         let core: lofi.core.Core = lofi.core.Core.new()
         core.init(lofi.core.firmware_config())
+        let loaded: (bool, u32) = load_stored_bank(mut core)
+        let mut_store_status: u32 = STORE_STATUS_NONE
+        let mut_store_seq: u32 = 0u32
+        if loaded.0 {
+            mut_store_status = STORE_STATUS_LOADED
+            mut_store_seq = loaded.1
+        }
         let pot0: u16 = fw.panel.read_pot()
         core.set_pot(pot0.to_u32())
 
@@ -177,11 +363,13 @@ pub fn entry() -> u8 {
         audio.setup()
         let enable_cycle: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
         audio.enable()
-        write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices)
+        write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
 
         let drawing: bool = false
         let chunk: u32 = 0u32
         let next_frame_block: u64 = 0u64
+        let marked_success: bool = false
+        let last_feed: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
 
         while true {
             p.scan(0u32)
@@ -189,6 +377,7 @@ pub fn entry() -> u8 {
                 let pot: u16 = fw.panel.read_pot()
                 core.set_pot(pot.to_u32())
             }
+            last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(CORE_CYCLES_LO))
             if audio.next_half() is .Some(addr) {
                 let tref0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
                 let applied_now: u64 = apply_controls(mut core, mut p, applied)
@@ -201,7 +390,7 @@ pub fn entry() -> u8 {
                 if full_refill > worst_refill { worst_refill = full_refill }
                 let vc: u32 = core.voice_count().to_u32()
                 if vc > peak_voices { peak_voices = vc }
-                write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices)
+                write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
             } else if drawing {
                 let top: u32 = chunk * lofi.ui.CHUNK_ROWS
                 lofi.ui.render_chunk(fw.screen.STRIP_BASE, top, core)
@@ -210,7 +399,25 @@ pub fn entry() -> u8 {
                 if chunk >= lofi.ui.CHUNK_COUNT {
                     drawing = false
                     next_frame_block = core.blocks + UI_REFRESH_BLOCKS
+                    if !marked_success {
+                        fw.safe.mark_success()
+                        marked_success = true
+                    }
                 }
+            } else if core.save_requested && core.save_ready() {
+                // Mute ALNK0 around the flash erase/program (~18 ms on
+                // hardware) so the audio FIFO never repeats a live half.
+                fw.audio.stop()
+                let saved: (u32, u32) = handle_save_request(mut core)
+                mut_store_status = saved.0
+                if saved.0 == STORE_STATUS_SAVED {
+                    mut_store_seq = saved.1
+                }
+                audio.fill_silence()
+                audio.setup()
+                audio.enable()
+                last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(CORE_CYCLES_LO))
+                write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
             } else if core.blocks >= next_frame_block {
                 fw.screen.begin_frame()
                 chunk = 0u32
@@ -224,5 +431,8 @@ pub fn entry() -> u8 {
 test "main constants stay inside the free RAM gap" {
     assert DIAG_BASE == 0x01C55400u32
     assert DIAG_MACROS + 6u32 * 4u32 < 0x01C56000u32
+    assert DIAG_PRESET_COUNT + 4u32 <= 0x01C56000u32
     assert DIAG_BASE > fw.screen.STRIP_END
+    assert fw.safe.STATE_ADDR >= 0x01C0A800u32
+    assert fw.safe.STATE_ADDR + 48u32 <= 0x01C20000u32
 }

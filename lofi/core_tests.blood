@@ -81,7 +81,11 @@ test "buttons dry panic save home and pot" {
     assert !c.dry && !c.engine.dry
     assert c.status_text() == "FX: WET ON"
     c.button(lofi.core.BTN_SAVE)
-    assert c.status_text() == "SAVE: STEP 5"
+    assert c.status == lofi.core.STATUS_SAVE_WAIT
+    assert c.status_text() == "SAVE: WAIT"
+    assert c.save_requested
+    assert c.take_save_request()
+    assert !c.take_save_request()
     c.button(lofi.core.BTN_HOME)
     assert c.status_text() == "HOME"
     c.set_pot(4096u32)
@@ -240,4 +244,81 @@ test "preset macro names in panel order" {
     assert lofi.preset.macro_name(4u8) == "TAPE"
     assert lofi.preset.macro_name(5u8) == "SPACE"
     assert lofi.preset.macro_name(6u8) == "BED"
+}
+
+test "user preset slots browsing and save target" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    assert c.preset_count() == 4u32
+    assert lofi.preset.display_name(0u32) == "WARM PAD"
+    assert lofi.preset.display_name(7u32) == "USER 04"
+    let full: [u8; 16] = [0u8; 16]
+    lofi.preset.fill_user_name(mut full, 3u32)
+    assert full[0] == 85u8 && full[4] == 32u8 && full[5] == 48u8 && full[6] == 52u8
+    lofi.preset.fill_user_name(mut full, 11u32)
+    assert full[5] == 49u8 && full[6] == 50u8
+
+    let custom: [f32; 7] = [0.10f32, 0.20f32, 0.30f32, 0.40f32, 0.50f32, 0.60f32, 0.70f32]
+    c.set_user(0u32, true, custom)
+    assert c.user_used(0u32)
+    assert c.preset_count() == 5u32
+    // Built-in selected -> next free user slot.
+    c.apply_preset(0u32)
+    assert c.save_target() == 1u32
+    // Load user preset 4.
+    c.apply_preset(4u32)
+    assert c.preset_index == 4u32
+    assert c.dry
+    assert near(c.macro_value(0u8), 0.10f32, 0.0001f32)
+    assert near(c.macro_value(6u8), 0.70f32, 0.0001f32)
+    assert c.save_target() == 0u32
+    // Cycling skips unused slots: 4 -> 0 -> ... -> 4.
+    c.next_preset()
+    assert c.preset_index == 0u32
+    c.step_preset(-1i32)
+    assert c.preset_index == 4u32
+    c.next_preset()
+    assert c.preset_index == 0u32
+
+    // EDIT enters preset browse; encoder 1 steps presets instead of macro 1.
+    c.button(lofi.core.BTN_EDIT)
+    assert c.preset_index == 1u32
+    assert c.preset_browse
+    assert c.status == lofi.core.STATUS_PRESET
+    c.encoder(1u8, -1i32)
+    assert c.preset_index == 0u32
+    assert near(c.macro_value(1u8), 0.60f32, 0.0001f32)
+    let _ = c.note_on(60u8)
+    assert !c.preset_browse
+    let before: f32 = c.macro_value(1u8)
+    c.encoder(1u8, 1i32)
+    assert near(c.macro_value(1u8), before + 0.0625f32, 0.0001f32)
+    let _ = c.note_off(60u8)
+
+    // Full bank reports no target; selected user preset is overwritten.
+    let i: u32 = 1u32
+    while i < lofi.preset.USER_CAP {
+        c.set_user(i, false, custom)
+        i += 1u32
+    }
+    assert c.preset_count() == 20u32
+    c.apply_preset(1u32)
+    assert c.save_target() == 0xFFFFFFFFu32
+    c.apply_preset(5u32)
+    assert c.save_target() == 1u32
+
+    // Save readiness requires silence and no held/active voices.
+    let idle = lofi.core.Core.new()
+    idle.init(lofi.core.firmware_config())
+    assert idle.save_ready()
+    let _ = idle.note_on(60u8)
+    assert !idle.save_ready()
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    let _ = idle.render_block(mut l, mut r)
+    idle.commit_saved(0u32, true)
+    assert idle.preset_index == 4u32
+    assert idle.status == lofi.core.STATUS_SAVE_OK
+    assert idle.status_text() == "SAVE: OK"
+    assert idle.user_used(0u32)
 }

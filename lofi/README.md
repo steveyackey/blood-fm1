@@ -1,25 +1,29 @@
-# `lofi`: Step 3 playable FM-1 pad firmware
+# `lofi`: Step 5 FM-1 pad firmware with presets and safe boot
 
-Step 3 of the custom firmware plan ([`docs/firmware/README.md`](../docs/firmware/README.md)).
+Step 5 of the custom firmware plan
+([`docs/firmware/README.md`](../docs/firmware/README.md)).
 This workspace member joins `sound` and `fw` into a playable pad: 27 note
-keys, seven encoders for the seven macros, four+ panel buttons, and one main
-screen page. All audio and control logic is single-precision `f32`, allocates
-nothing after startup, and runs the same code on the host and the FM-1.
+keys, seven encoders, panel buttons, one main screen page, flash-stored user
+presets, safe boot/watchdog and safe/download screens. All audio and control
+logic is single-precision `f32`, allocates nothing after startup, and runs
+the same code on the host and the FM-1.
 
 ## Modules
 
 | File | Holds |
 | --- | --- |
-| `preset.blood` | Four built-in presets (`WARM PAD`, `TAPE PAD`, `DRY INIT`, `DEEP SPACE`), macro names |
-| `core.blood` | Pure `Core`: `sound.Engine` state, init/reset, macros, presets, notes, buttons, timestamped event queue, 128-frame block render, scope/peak/block counters, diagnostics values |
+| `preset.blood` | Four built-in presets (`WARM PAD`, `TAPE PAD`, `DRY INIT`, `DEEP SPACE`), 16 user slots (`USER 01`..`USER 16`), macro names, fixed ASCII name helper |
+| `core.blood` | Pure `Core`: `sound.Engine` state, init/reset, macros, built-in + user presets, note/button/preset-browse save request, timestamped event queue, 128-frame block render, scope/peak/block counters, diagnostics values |
 | `fx.blood` | Local f32-only chorus/tape processing and tape configure over `sound` effect structs with u32 delay indices |
 | `math.blood` | Deterministic single-precision `exp2`, `note_hz` (65-entry table + interpolation) |
 | `pcm.blood` | Sign-extended 24-bit ALNK word conversion and 16-bit WAV sample conversion shared with `lofi_render` |
 | `font.blood` | 5×7 bitmap font (A–Z, 0–9, space, `- . : /`) |
-| `ui.blood` | One-page 240×240 ST7789 UI drawn in 240×8-pixel chunks |
-| `main.blood` | `lofi.main.entry` (`@export("fw_entry")`): panel scan, ALNK0 halves, UI scheduler, diagnostics |
+| `ui.blood` | 240×240 ST7789 UI in 240×8-pixel chunks, plus safe/download screen chunks |
+| `main.blood` | `lofi.main.entry` (`@export("fw_entry")`): safe boot plan/watchdog, store load/save, panel scan, ALNK0 halves, UI scheduler, diagnostics |
+| `probe_store.blood`, `probe_safe.blood` | Small emulator test firmware entries (`lofi.probe_store.entry`, `lofi.probe_safe.entry`) used only by `emulator_step5_check.sh` |
 | `core_tests.blood`, `font_tests.blood`, `pcm_tests.blood` | Host tests for the pure modules |
 | `parity_check.sh` | Builds and runs the device parity script, renders the host WAV, compares bytes |
+| `emulator_step5_check.sh` | Builds lofi + probes and verifies flash-cut old/new survival, reboot load, lofi SAVE, two-failed-start safe mode, safe/download screens |
 
 `lofi_render/` is a separate host-only workspace member that renders a block
 script with the same `lofi.core.Core` and writes a WAV byte-compatible with
@@ -29,14 +33,15 @@ script with the same `lofi.core.Core` and writes a WAV byte-compatible with
 
 | Input | Action |
 | --- | --- |
-| Note keys (controls 14..40, F3..G5, MIDI 53..79) | Note on/off through `sound.Engine` fixed velocity (`0.85`), 12-voice pool |
+| Note keys (controls 14..40, F3..G5, MIDI 53..79) | Note on/off through `sound.Engine` fixed velocity (`0.85`), 12-voice pool; also leaves preset-browse mode |
 | Encoders 0..6 | Macros 0..6 directly: Tone, Movement, Attack, Release, Tape, Space, Bed. One detent = `0.0625` (1/16), clamped 0..1 |
+| Encoder 1 after EDIT | Preset browser (`PRESETS` encoder on the panel): turns step through built-ins + used user presets; wrap around |
 | PLAY (control 12) | Panic: release all held notes (`status = PLAY: ALL OFF`) |
-| EDIT (control 6) | Cycle the four built-in presets (temporary Step 3 preset browser; Step 5 adds store) |
+| EDIT (control 6) | Enter preset browse and advance to the next available preset (built-ins + user presets) |
 | FX (control 2) | Toggle dry bypass, reflected on screen (`DRY`/`WET`) |
-| SAVE (control 9) | Stub: sets status `SAVE: STEP 5`; no flash access yet |
-| HOME (control 8) | Clear status to `HOME` |
-| Master pot (ADC channel 4) | Read periodically and shown on screen as `POT nnn`; does not change audio in Step 3 |
+| SAVE (control 9) | Request a flash save: `SAVE: WAIT` until no held/active voices, then save to the selected user slot or next free slot (`SAVE: OK`), `SAVE: FULL` if 16 slots are used, `SAVE: FAIL` on flash/JEDEC/verify error |
+| HOME (control 8) | Clear status to `HOME` and leave preset browse |
+| Master pot (ADC channel 4) | Read periodically and shown on screen as `POT nnn`; does not change audio |
 | Other buttons | Ignored |
 
 Controls are sampled by `fw.panel.Panel.scan` and applied **only at 128-frame
@@ -45,19 +50,69 @@ last applied mask, `take_encoder_clicks` drains whole quadrature detents, and
 buttons trigger on the down edge. This makes a scripted input timeline map to
 engine block indices deterministically.
 
+### Presets and saving
+
+- Presets 0..3 are built-ins; slots 0..15 are user presets loaded at boot from
+  `fw.store` (`0x93000`/`0x94000` alternating copies, 16 KiB gap outside app
+  and stock areas). Names are `USER 01`..`USER 16`, with seven macros
+  quantised to u16 fixed point in flash.
+- SAVE overwrites the selected user preset if one is active, otherwise fills
+  the first free slot and selects it. Saving does not happen automatically at
+  boot and never touches stock areas. Flash JEDEC id must be one of
+  `0x856014`/`0xB36014`.
+- SAVE only runs when the voice pool is idle (`held_count == 0`,
+  `voice_count == 0`), because a 4 KiB erase takes ~18 ms on hardware with
+  interrupts off. While waiting the status is `SAVE: WAIT`; when ready the
+  firmware stops ALNK0, performs the erase/program/verify, refills both DMA
+  halves with silence, and re-enables ALNK0. This makes the interruption a
+  short muted gap rather than repeating a live half-buffer. `Core.save_ready`
+  is tested on the host.
+
 ### Main page
 
-- Top bar: preset name (scale 2) and `P<index>/4`.
+- Top bar: preset name (scale 2) and `P<index>/<count>` (`count` = 4 +
+  used user presets). The original single-digit `P1/4` layout is kept for
+  small counts so the built-in screen hash is unchanged; two-digit layout
+  appears once user presets exist.
 - Seven rows: macro name, bar 0..1, percent value.
 - Scope (128 samples of the last rendered block, ±14 px), `VOX nn`, `WET`/`DRY`,
   level bar, and `POT nnn`.
-- Footer: status text (`READY`, `PLAY: ALL OFF`, `EDIT: PRESET`, `FX: DRY ON`,
-  `FX: WET ON`, `SAVE: STEP 5`, `HOME`).
+- Footer status: `READY`, `PLAY: ALL OFF`, `EDIT: PRESET`, `FX: DRY ON`,
+  `FX: WET ON`, `SAVE: WAIT`, `SAVE: OK`, `SAVE: FULL`, `SAVE: FAIL`, `HOME`.
 
 The full frame is streamed as 30 chunks of 240×8 pixels (3,840 B each) from
 `fw.screen.STRIP_BASE`; audio pending is checked after every chunk. A new
 frame starts every 16 rendered blocks (~46 ms) and at boot. Screens are not
 redrawn synchronously, so audio refills are never delayed by a whole frame.
+
+### Safe mode and download mode
+
+`lofi.main` decides safety before any screen/audio/store work:
+
+- `fw.safe.begin(keys)` reads retained state at `0x01C1F000` (low RAM gap
+  outside app stack/DMA), P33 reset cause and the trap mailbox; arms the 2 s
+  P33 watchdog and feeds it from the main loop (`maybe_feed`, about every
+  100 ms at 240 MHz).
+- On a normal boot the firmware calls `fw.safe.mark_success()` after the
+  first complete UI frame finishes drawing. If two starts in a row never
+  reach that point, the third start enters **SAFE MODE**: screen only
+  (`SAFE MODE`, `AUDIO OFF`, `STORAGE OFF`, boot count, reset cause, crash
+  kind/detail, trap id/pc when known, `PLAY: RETRY`, `HOLD REC AND PLAY`).
+  No audio DMA, no `Core`, no store load/save. PLAY clears the retained count
+  and soft-resets to retry. Diagnostics status word is `0x100`.
+- Holding REC + PLAY at power-on enters **DOWNLOAD MODE**: screen only
+  (`DOWNLOAD MODE`, `AUDIO OFF`, `STORAGE OFF`), diagnostics status `0x101`;
+  after drawing it writes `usb_update_mode\0` at `0x01C7FD80` (m-bootloader
+  SPEC section 4.2) and requests a P33 soft reset. On hardware the boot
+  ROM/bootloader should re-enumerate as the USB download device; the
+  emulator has no ROM, so it restarts our firmware. PLAY also soft-resets
+  from that screen.
+- Crash log fields are captured from the Blood trap mailbox (`kind`, expr/fn
+  ids) and the P33 reset cause; PC is recorded only through
+  `fw.safe.save_crash(...)` (the CPU PC register is not readable from
+  firmware), so a raw watchdog reset leaves `crash_pc=0`. Retained RAM is
+  assumed to survive soft/watchdog reset as in the chip model; real hardware
+  and stock bootloader RAM use still need validation.
 
 ## Firmware build and run
 
@@ -76,13 +131,24 @@ nix develop -c /tmp/fm1-lofi fw build lofi.main.entry --out build/lofi/fw --fwsc
 /tmp/fm1-lofi audio --session lofi_ui --wav build/lofi/audio.wav --json
 ```
 
+For hermetic emulator Step 5 checks (`FM1=/tmp/fm1-lofi`):
+
+```sh
+nix develop -c env FM1=/tmp/fm1-lofi sh lofi/emulator_step5_check.sh
+```
+
+`FM1_FLASH_CUT=N` (set on `fm1 open`/`fm1 run`, including session runs) arms
+`Chip.set_flash_cut` for the Nth erase/page-program relative to the chip's
+current flash op count. The check script verifies cuts 1..5 keep the old
+preset and cut 6 commits the new one, with a soft reset before reload.
+
 For a hermetic firmware build: `nix build path:.#firmware-lofi` (installs
 `lofi.elf`, `lofi.bin`, `lofi.fwsc`).
 
 ## Diagnostics map (RAM)
 
 The firmware enables the core cycle counter (`0x1EEE344 |= 7`) and publishes
-19 little-endian `u32` words at `0x01C55400` (free gap after the screen strip
+22 little-endian `u32` words at `0x01C55400` (free gap after the screen strip
 buffer, before the MIDI ring):
 
 | Offset | Meaning |
@@ -95,13 +161,19 @@ buffer, before the MIDI ring):
 | `0x14` | peak active voices |
 | `0x18` | pot value (0..1023) |
 | `0x1C` | last note on |
-| `0x20` | status code |
-| `0x24` | preset index |
+| `0x20` | status code (normal `lofi.core.STATUS_*`; `0x100` safe mode, `0x101` download mode) |
+| `0x24` | preset index (safe/download: retained boot count) |
 | `0x28` | active voices at last block |
 | `0x2C` | held voices at last block |
 | `0x30..0x48` | seven macro percentages (0..100) |
+| `0x4C` | store status (`0` none, `1` loaded bank, `2` saved, `3` failed/full) |
+| `0x50` | last loaded/saved active sequence number |
+| `0x54` | preset count (built-ins + used user slots) |
 
-Read with `fm1 memory --session S --addr 0x01C55400 --len 76 --json`.
+Read with `fm1 memory --session S --addr 0x01C55400 --len 88 --json`.
+
+Retained safe state is at `0x01C1F000` (48 bytes, magic `SAFE`), separate
+from the diagnostics and DMA window.
 
 ## Host renderer and device/host parity
 
@@ -125,7 +197,8 @@ Both paths use `lofi.core.Core` with `sound.SAMPLE_RATE = 44117.6 Hz`,
 `repeatable = true`, seed `20270102`, 128-frame blocks, the same macro/note
 commands at block starts, and the same `lofi.pcm` 24→16-bit conversion. The
 device WAV is written by `fm1 audio --wav` from the captured ALNK0 words; the
-host WAV header and conversion match it byte for byte.
+host WAV header and conversion match it byte for byte. Flash store code is
+only on the boot/save/UI paths, not in `Core.render_block`.
 
 Repeat it with:
 
@@ -141,7 +214,7 @@ renders the host WAV with the captured block count, and `cmp`s them.
 
 Observed: 105 blocks, `13f1c498e7956ec0134aa170f41c4597d1d0a2c82fa515c2ef65b97854d1b0b4`
 for both `build/lofi/lofi_device_parity.wav` and
-`build/lofi/lofi_host_parity.wav` (53,804 bytes, identical).
+`build/lofi/lofi_host_parity.wav` (identical), also after Step 5.
 
 ## Budgets and measurements
 
@@ -151,25 +224,25 @@ Measured in the emulator (`compat-240`: one CPU instruction = one cycle; the
 
 | Item | Measured | Budget |
 | --- | ---: | ---: |
-| Worst engine render per 128-frame block | 296,291 cycles (31.9% at 320 MHz) | — |
-| Worst full refill (controls + render + PCM write) | 307,904 cycles (33.16% at 320 MHz) | 35% = 324,950 |
+| Worst engine render per 128-frame block | 282,890 cycles (30.47% at 320 MHz) | — |
+| Worst full refill (controls + render + PCM write) | 292,914 cycles (31.55% at 320 MHz) | 35% = 324,950 |
 | Peak active voices | 12 | 12-slot pool |
 | Audio dropouts / halves | 0 / 170 | 0 |
 | Peak audio level (12 voices) | 0.6242 | ≤ 1 |
-| App `.bin` | 21,684 B | 400 KB |
-| `.elf` text / data / bss | 21,668 / 0 / 548 B | — |
-| `.fwsc` package | 42,004 B | (contains app + package overhead) |
-| Runtime stack/RAM estimate | ~112 KB (Core 85,872 B + entry frame 87,368 B + fixed DMA/screen 21,504 B + call frames, rounded ~112 KB); startup transient `Core.new` adds ~85 KB → peak ~196 KB | 400 KB including stacks/delay lines |
-| Double-precision / soft-float helpers | none (`nm` shows no `__adddf3`, `__muldf3`, `__addsf3`, `__fixuns*`, `__floatundi*`, or `std.f32` helpers) | none |
-| Allocation after startup | none (no allocator/heap symbols linked; no `Vec`/`Box` in device path) | none |
+| App `.bin` | 38,892 B | 400 KB |
+| `.elf` text / data / bss | 38,876 / 0 / 2,264 B | — |
+| `.fwsc` package | 58,388 B | (contains app + package overhead) |
+| Stack: entry frame / `Core.new` transient | 88,744 B / 85,676 B (peak ~174 KB stack plus ~24 KB fixed DMA/screen; safe state is below at `0x01C1F000`) | 400 KB including stacks/delay lines |
+| Double-precision / soft-float helpers in linked program | none (`pi32v2-nm` finds no `__adddf3`, `__muldf3`, `__addsf3`, `__fixuns*`, `__floatundi*`, or `std.f32` helpers) | none |
+| Allocation after startup | none (no `malloc`/`__blood_wasm_alloc` call; runtime `free`/string helper remains linked from string ABI, but no allocation path is called) | none |
 
 `lofi.main.entry` has `@inline(never)` on `Core.new()`: without it, clang
-inlines `Core.new` and keeps both the 85,872 B `Core` and the 85,328 B
-`Engine` temporary in the main frame (~173 KB), whose stack overlapped the
-fixed screen strip/diagnostic window at `0x01C50800..0x01C55400` and corrupted
-reverb tails. With the attribute the loop frame is 87,368 B and stays above
-`0x01C66A00`; the temporary during `Core.new` is only used before audio/screen
-initialization.
+inlines `Core.new` and keeps both `Core` and the `Engine` temporary in the
+main frame. With the attribute the loop entry frame is 88,744 B and stays
+above the fixed screen/audio/diag window; the temporary during `Core.new` is
+only used before audio/screen initialization, and retained safe state was
+moved to low RAM (`0x01C1F000`) precisely because that transient overlaps
+`0x01C516AC..0x01C66558` in the fixed DMA/scratch window.
 
 ### Single-precision workaround for `sound`
 
@@ -188,39 +261,41 @@ single-precision `Engine` init/render path). Local workaround in `lofi`:
 `Chorus`, `Tape`, `Reverb`, `VoicePool`, RNG, `PadVoice.release` and
 `sound.soft_limit`, but implements engine init/set-macro/render in
 `lofi.core`; `lofi.fx` uses u32 delay indices for chorus/tape; `lofi.math`
-uses a table-based f32 `exp2` instead of `std.f32.exp2`. The local render
+uses a table-based f32 `exp2` instead of `std.f32.exp2`; `fw.store` stores
+macros as u16 fixed point rather than bitcasting f32. The local render
 matches `sound.Engine.render` closely (dry and wet host tests compare it to
 `sound.Engine`); the final linked ELF has no soft-float helper symbols.
 
 ## Verification
 
-Commands and results from the final build (`/tmp/fm1-lofi`):
+Commands and results from the final build (`/tmp/fm1-lofi`, `/tmp/fm1-step5`):
 
 - **Parity**: `sh lofi/parity_check.sh` → 105 blocks, byte-identical WAVs,
   SHA-256 `13f1c498e7956ec0134aa170f41c4597d1d0a2c82fa515c2ef65b97854d1b0b4`.
 - **Worst block**: 12-key chord at 0 ms, 500 ms run → peak voices 12,
-  worst refill 307,904 cycles (33.16%), worst engine 296,291 (31.91%),
-  dropouts 0, peak 0.6242; screen `hash=0x3ae57769141206c7` (lit, 8 frames).
-- **Keys/notes**: dry C4 (`0:FX`, `0:C4`, 180 ms) peak 0.066, dropouts 0,
-  DFT peak at 261.63 Hz; dry F3 peak 0.0506, dropouts 0, strong 174.61 Hz
-  fundamental and 349.23 Hz harmonic. `lofi_parity` C4/F3/E4 script has peak
-  0.0797, dropouts 0.
-- **UI/controls**: encoder `e0:4` + `e5:2` changed macros `(60,60,45,60,45,48,0)`
-  to `(85,60,45,60,45,61,0)`; `pot:700` showed POT 700; EDIT switched to
-  preset 1 `TAPE PAD` with macros `(48,72,55,72,78,35,25)`; SAVE set status
-  `SAVE: STEP 5`; FX set status `FX: DRY ON`; screen hash changed on each
-  (`0xa7636238807e4fdb` initial → `0xa0b2fe5ad1f9d833` → `0x42fb6e4fc7c144c3`
-  → `0x037d2933955b8244` → `0x6c13a8710fc4b5cd` → `0xde01884b682fdacf`).
-  PLAY with C4+F3 held: held voices 2→0, status 1 (release tail still active),
-  screen/status update. PNGs: `build/lofi/ui_*.png`, `screen_boot.png`,
-  `screen_worst.png`.
-- **Checks**: `blood check` ok; `blood lint lofi lofi_render` 0 findings;
-  `blood test lofi lofi_render` 20 tests pass; full workspace 318 tests pass.
+  worst refill 292,914 cycles (31.55%), worst engine 282,890 (30.47%),
+  dropouts 0, peak 0.6242.
+- **Presets/flash**: `lofi SAVE` saved `USER 01`, count 5, seq 1/2; second
+  save with `FM1_FLASH_CUT=6` failed verification and kept old seq 1;
+  `probe_store` cuts ops 1..5 kept old preset through soft reset and reload,
+  cut 6 committed new seq 2/copy B (macro0 0.75), soft reset/reload verified.
+- **Safe mode**: `probe_safe` boot 1/2 reset before mark_success (boot counts
+  1,2); boot 3 entered `SAFE MODE` (action 1, count 3, reset cause 0x40) with
+  lit screen, frames 2, audio halves 0. `lofi.main` with retained count 2
+  entered SAFE MODE (diagnostics status `0x100`, audio halves 0). REC+PLAY
+  boot entered DOWNLOAD MODE (status `0x101`), wrote `usb_update_mode\0` at
+  `0x01C7FD80` and soft-reset (cause 0x40), audio halves 0.
+- **Host tests**: 7 new `fw` tests (CRC, flash helpers, store safety/payload/
+  header+selection, safe state/decisions) and updated `lofi` tests including
+  user preset browsing/targets/readiness; full workspace tests pass.
+- `blood check` ok; `blood lint` 0 findings.
 
 ## Remaining work
 
-- Step 5: real preset storage (`SAVE`/`PRESETS`), safe flash region, crash
-  screen, `store`/`safe`; presets here are RAM-only built-ins.
+- Real-hardware validation: flash erase/program with interrupts off and both
+  chips, P33 watchdog/reset, retained RAM across reset and bootloader RAM use,
+  download marker / ROM download mode, panel key polarity at boot, and screen
+  timing.
 - Step 7: MIDI in, clock, hold, chord, drone, bed engine, GLO page and
   repeatable/dry/tuning options; `fw.midi` is not wired yet, note keys are the
   only note source. Device boots in deterministic repeatable seed mode solely
@@ -231,6 +306,4 @@ Commands and results from the final build (`/tmp/fm1-lofi`):
 - Local `lofi.fx`/`lofi.math` workaround should be removed once `sound`
   exposes an f32-only init/render/tape-configure path and u32 delay indices.
 - Nothing here has run on a real FM-1; cycle estimates are from the emulator's
-  compat-240 instruction count, not hardware. Confirm on hardware that ALNK0
-  ignores the sign-extension byte in the top 8 bits of each 32-bit audio word
-  (the emulator and board peak use the low 24 bits only).
+  compat-240 instruction count, not hardware.

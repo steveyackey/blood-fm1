@@ -1,0 +1,45 @@
+namespace fw.crc
+
+// CRC-16/XMODEM (polynomial 0x1021, init 0, MSB first, no reflection or
+// final xor). Same CRC the FM-1 package format uses. Shared by `fw.store`
+// (record headers and payloads) and `fw.safe` (retained boot state); both
+// validate stored records after every reset.
+
+@overflow(wrap)
+pub fn crc16_update(crc_in: u16, bytes: [u8]) -> u16 {
+    let crc: u32 = crc_in.to_u32()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        crc = crc ^ (bytes[i].to_u32() << 8u32)
+        let b: u32 = 0u32
+        while b < 8u32 {
+            if (crc & 0x8000u32) != 0u32 {
+                crc = ((crc << 1u32) ^ 0x1021u32) & 0xFFFFu32
+            } else {
+                crc = (crc << 1u32) & 0xFFFFu32
+            }
+            b += 1u32
+        }
+        i += 1u64
+    }
+    crc.to_u16()
+}
+
+pub fn crc16(bytes: [u8]) -> u16 {
+    crc16_update(0u16, bytes)
+}
+
+pub fn crc16_byte(crc_in: u16, byte: u8) -> u16 {
+    let one: [u8; 1] = [byte]
+    crc16_update(crc_in, one)
+}
+
+test "crc16 xmodem standard vector and incremental update" {
+    let v: [u8; 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+    assert crc16(v) == 0x31C3u16
+    let c: u16 = 0u16
+    let a: [u8; 3] = [0x12u8, 0x34u8, 0x56u8]
+    let b: [u8; 2] = [0x78u8, 0x9Au8]
+    assert crc16_update(crc16_update(c, a), b) == crc16([0x12u8, 0x34u8, 0x56u8, 0x78u8, 0x9Au8])
+    assert crc16_byte(0u16, 0x31u8) == crc16_update(0u16, [0x31u8])
+}

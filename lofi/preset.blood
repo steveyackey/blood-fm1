@@ -1,13 +1,31 @@
-// Built-in presets for the Step 3 pad firmware.
+// Built-in and user presets for the lofi pad firmware.
 //
-// Preset storage in flash (`store`) is Step 5; until then these four presets
-// give the EDIT button something useful to cycle. All values are f32 macros
-// in 0..1 in the same order as the panel: Tone, Movement, Attack, Release,
-// Tape, Space, Bed.
+// Four built-in presets stay at indices 0..3. Stored user presets occupy
+// indices 4..19 (16 slots) and are loaded from/saved to `fw.store` by
+// `lofi.main`; the pure `Core` keeps the same slots so host rendering and
+// tests can exercise browsing/loading without flash. Macro values are f32 in
+// 0..1 in panel order: Tone, Movement, Attack, Release, Tape, Space, Bed.
 
 namespace lofi.preset
 
 pub const COUNT: u32 = 4u32
+pub const USER_CAP: u32 = 16u32
+pub const TOTAL_CAP: u32 = 20u32
+
+@derive(Copy)
+pub struct UserPreset {
+    pub used: bool
+    pub dry: bool
+    pub macros: [f32; 7]
+}
+
+pub fn UserPreset.empty() -> UserPreset {
+    UserPreset {
+        used: false
+        dry: false
+        macros: [0.0f32; 7]
+    }
+}
 
 pub fn name_of(index: u32) -> str {
     if index == 1u32 {
@@ -39,6 +57,63 @@ pub fn macros_of(index: u32) -> [f32; 7] {
 
 pub fn dry_of(index: u32) -> bool {
     index == 2u32
+}
+
+pub fn user_name(slot: u32) -> str {
+    if slot == 0u32 { "USER 01" }
+    else if slot == 1u32 { "USER 02" }
+    else if slot == 2u32 { "USER 03" }
+    else if slot == 3u32 { "USER 04" }
+    else if slot == 4u32 { "USER 05" }
+    else if slot == 5u32 { "USER 06" }
+    else if slot == 6u32 { "USER 07" }
+    else if slot == 7u32 { "USER 08" }
+    else if slot == 8u32 { "USER 09" }
+    else if slot == 9u32 { "USER 10" }
+    else if slot == 10u32 { "USER 11" }
+    else if slot == 11u32 { "USER 12" }
+    else if slot == 12u32 { "USER 13" }
+    else if slot == 13u32 { "USER 14" }
+    else if slot == 14u32 { "USER 15" }
+    else { "USER 16" }
+}
+
+pub fn display_name(index: u32) -> str {
+    if index < COUNT {
+        name_of(index)
+    } else if index < TOTAL_CAP {
+        user_name(index - COUNT)
+    } else {
+        "WARM PAD"
+    }
+}
+
+/// Write "USER nn" (16 bytes, zero padded) without allocation.
+pub fn fill_user_name(mut dst: [u8], slot: u32) {
+    let s: u32 = if slot >= USER_CAP { 15u32 } else { slot }
+    let text: [u8; 7] = [85u8, 83u8, 69u8, 82u8, 32u8, 0u8, 0u8] // "USER "
+    let n: u32 = if s + 1u32 < 10u32 { 1u32 } else { 2u32 }
+    let d1: u8 = if n == 1u32 { (48u32 + s + 1u32).to_u8() } else { (48u32 + (s + 1u32) / 10u32).to_u8() }
+    let d2: u8 = if n == 1u32 { 48u8 } else { (48u32 + (s + 1u32) % 10u32).to_u8() }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        dst[i] = 0u8
+        i += 1u64
+    }
+    i = 0u64
+    while i < 5u64 {
+        dst[i] = text[i]
+        i += 1u64
+    }
+    if n == 1u32 {
+        dst[5u64] = 48u8
+        dst[6u64] = d1
+        dst[7u64] = 0u8
+    } else {
+        dst[5u64] = d1
+        dst[6u64] = d2
+        dst[7u64] = 0u8
+    }
 }
 
 pub fn macro_name(index: u8) -> str {

@@ -1,0 +1,238 @@
+namespace fw.flash
+
+// Low-level SPI NOR flash access through SPI0 (0x11C00) with chip select on
+// PD0 (0x500C0, active low), matching `chip/flash.blood` and the FM-1
+// hardware notes. Two parts exist: Puya 0x856014 and UC25HQ80 0xB36014; both
+// accept the same 9F/03/06/02/20/05 command set used here.
+//
+// `fw.store` is the only caller. Reads use command 0x03 (raw flash offsets),
+// so preset validation never depends on the XIP/SFCENC decoded window.
+// Erase/program commands poll status WIP bit 0 with a bounded guard; the
+// emulator completes operations at once, real hardware takes up to ~18 ms
+// per 4 KiB sector erase. This module has no host test because every entry
+// needs { Mmio }; pure address helpers are tested in `fw/store`.
+
+pub const SPI0_CON: u32 = 0x00011C00u32
+pub const SPI0_BUF: u32 = 0x00011C08u32
+pub const FLASH_CS_GPIO: u32 = 0x000500C0u32
+
+// CON bits: bit 3 enable, bit 12 direction (1 = rx), bit 14 clear pending,
+// bit 15 transfer pending (read-only in the chip model).
+pub const SPI0_TX_CON: u32 = 0x0008u32
+pub const SPI0_RX_CON: u32 = 0x1008u32
+
+pub const CMD_READ: u8 = 0x03u8
+pub const CMD_FAST_READ: u8 = 0x0Bu8
+pub const CMD_WREN: u8 = 0x06u8
+pub const CMD_WRDI: u8 = 0x04u8
+pub const CMD_RDSR1: u8 = 0x05u8
+pub const CMD_PAGE_PROGRAM: u8 = 0x02u8
+pub const CMD_SECTOR_ERASE: u8 = 0x20u8
+pub const CMD_BLOCK_ERASE: u8 = 0xD8u8
+pub const CMD_JEDEC_ID: u8 = 0x9Fu8
+
+pub const JEDEC_PUYA: u32 = 0x856014u32
+pub const JEDEC_UC25HQ80: u32 = 0xB36014u32
+
+pub const FLASH_SIZE: u32 = 0x100000u32
+pub const SECTOR_SIZE: u32 = 0x1000u32
+pub const PAGE_SIZE: u32 = 0x100u32
+
+pub const STATUS_WIP: u8 = 0x01u8
+pub const STATUS_WEL: u8 = 0x02u8
+
+pub fn is_supported_jedec(id: u32) -> bool {
+    id == JEDEC_PUYA || id == JEDEC_UC25HQ80
+}
+
+pub fn sector_base(addr: u32) -> u32 {
+    addr & 0xFFFFF000u32
+}
+
+/// Bytes that fit in the current program page before crossing a 256-byte
+/// page boundary.
+pub fn page_room(addr: u32, remaining: u64) -> u64 {
+    let room: u64 = (PAGE_SIZE - (addr & 0x000000FFu32)).to_u64()
+    if remaining < room { remaining } else { room }
+}
+
+pub fn spi0_init() needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(SPI0_CON, SPI0_TX_CON)
+    fw.mmio.poke32(SPI0_BUF, 0u32)
+}
+
+pub fn cs_low() needs { fw.mmio.Mmio } {
+    let v: u32 = fw.mmio.peek32(FLASH_CS_GPIO)
+    fw.mmio.poke32(FLASH_CS_GPIO, v & (0xFFFFFFFFu32 ^ 1u32))
+}
+
+pub fn cs_high() needs { fw.mmio.Mmio } {
+    let v: u32 = fw.mmio.peek32(FLASH_CS_GPIO)
+    fw.mmio.poke32(FLASH_CS_GPIO, v | 1u32)
+}
+
+fn tx(byte: u8) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(SPI0_CON, SPI0_TX_CON)
+    fw.mmio.poke32(SPI0_BUF, byte.to_u32())
+}
+
+fn rx() -> u8 needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(SPI0_CON, SPI0_RX_CON)
+    fw.mmio.poke32(SPI0_BUF, 0xFFu32)
+    (fw.mmio.peek32(SPI0_BUF) & 0xFFu32).to_u8()
+}
+
+fn tx_addr(addr: u32) needs { fw.mmio.Mmio } {
+    tx(((addr >> 16u32) & 0xFFu32).to_u8())
+    tx(((addr >> 8u32) & 0xFFu32).to_u8())
+    tx((addr & 0xFFu32).to_u8())
+}
+
+/// Read the 24-bit JEDEC id through command 0x9F.
+pub fn read_jedec() -> u32 needs { fw.mmio.Mmio } {
+    spi0_init()
+    cs_low()
+    tx(CMD_JEDEC_ID)
+    let a: u8 = rx()
+    let b: u8 = rx()
+    let c: u8 = rx()
+    cs_high()
+    (a.to_u32() << 16u32) | (b.to_u32() << 8u32) | c.to_u32()
+}
+
+pub fn flash_supported() -> bool needs { fw.mmio.Mmio } {
+    is_supported_jedec(read_jedec())
+}
+
+fn read_status() -> u8 needs { fw.mmio.Mmio } {
+    cs_low()
+    tx(CMD_RDSR1)
+    let v: u8 = rx()
+    cs_high()
+    v
+}
+
+/// Poll status WIP with a bounded loop so a dead bus cannot hang forever.
+pub fn wait_ready() -> bool needs { fw.mmio.Mmio } {
+    let guard: u32 = 0u32
+    while guard < 1_000_000u32 {
+        if (read_status() & STATUS_WIP) == 0u8 {
+            return true
+        }
+        guard += 1u32
+    }
+    false
+}
+
+pub fn write_enable() needs { fw.mmio.Mmio } {
+    cs_low()
+    tx(CMD_WREN)
+    cs_high()
+}
+
+fn write_disable() needs { fw.mmio.Mmio } {
+    cs_low()
+    tx(CMD_WRDI)
+    cs_high()
+}
+
+/// Read `dst.len()` bytes starting at raw flash offset `addr` (0..0xFFFFF)
+/// through command 0x03.
+@overflow(wrap)
+pub fn read_bytes(addr: u32, mut dst: [u8]) needs { fw.mmio.Mmio } {
+    spi0_init()
+    cs_low()
+    tx(CMD_READ)
+    tx_addr(addr)
+    let i: u64 = 0u64
+    while i < dst.len() {
+        dst[i] = rx()
+        i += 1u64
+    }
+    cs_high()
+}
+
+/// Erase the 4 KiB sector containing `addr`.
+pub fn erase_sector(addr: u32) needs { fw.mmio.Mmio } {
+    spi0_init()
+    write_enable()
+    cs_low()
+    tx(CMD_SECTOR_ERASE)
+    tx_addr(sector_base(addr))
+    cs_high()
+    let _ = wait_ready()
+}
+
+/// Program one page chunk (`src.len()` must not cross a 256-byte boundary).
+pub fn program_chunk(addr: u32, src: [u8]) needs { fw.mmio.Mmio } {
+    spi0_init()
+    write_enable()
+    cs_low()
+    tx(CMD_PAGE_PROGRAM)
+    tx_addr(addr)
+    let i: u64 = 0u64
+    while i < src.len() {
+        tx(src[i])
+        i += 1u64
+    }
+    cs_high()
+    let _ = wait_ready()
+}
+
+/// Program arbitrary bytes from `src` at `addr`, splitting on 256-byte page
+/// boundaries. Caller must ensure the target range was erased and is safe.
+@overflow(wrap)
+pub fn write_bytes(addr_in: u32, src: [u8]) needs { fw.mmio.Mmio } {
+    let chunk: [u8; 256] = [0u8; 256]
+    let done: u64 = 0u64
+    let total: u64 = src.len()
+    while done < total {
+        let cur: u32 = addr_in.wrapping_add(done.to_u32())
+        let room: u64 = page_room(cur, total - done)
+        let n: u64 = if room > 256u64 { 256u64 } else { room }
+        let i: u64 = 0u64
+        while i < n {
+            chunk[i] = src[done + i]
+            i += 1u64
+        }
+        program_chunk(cur, chunk[0..n])
+        done += n
+    }
+}
+
+pub fn erase_and_write(addr: u32, src: [u8]) needs { fw.mmio.Mmio } {
+    erase_sector(addr)
+    write_bytes(addr, src)
+}
+
+pub fn read_byte(addr: u32) -> u8 needs { fw.mmio.Mmio } {
+    let one: [u8; 1] = [0u8]
+    read_bytes(addr, mut one)
+    one[0]
+}
+
+pub fn jedec_name(id: u32) -> str {
+    if id == JEDEC_PUYA {
+        "PUYA"
+    } else if id == JEDEC_UC25HQ80 {
+        "UC25HQ80"
+    } else {
+        "UNKNOWN"
+    }
+}
+
+test "flash jedec ids and page helpers" {
+    assert is_supported_jedec(JEDEC_PUYA)
+    assert is_supported_jedec(JEDEC_UC25HQ80)
+    assert !is_supported_jedec(0u32)
+    assert !is_supported_jedec(0x123456u32)
+    assert jedec_name(JEDEC_PUYA) == "PUYA"
+    assert jedec_name(JEDEC_UC25HQ80) == "UC25HQ80"
+    assert sector_base(0x93000u32) == 0x93000u32
+    assert sector_base(0x93ABCu32) == 0x93000u32
+    assert sector_base(0x94000u32) == 0x94000u32
+    assert page_room(0x93000u32, 1000u64) == 256u64
+    assert page_room(0x930F0u32, 1000u64) == 16u64
+    assert page_room(0x930F0u32, 7u64) == 7u64
+    assert page_room(0x93100u32, 32u64) == 32u64
+}
