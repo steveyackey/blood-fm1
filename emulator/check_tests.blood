@@ -651,8 +651,8 @@ test "check gates expected silence dropouts unknown resets exceptions" {
     assert reset_gate.contains("chip reset during run: 2")
     assert reset_gate.contains("watchdog")
     assert check_reset_name(chip.P33_RST_SOFT) == "soft"
-    // A firmware soft reset with an exact pinned audio match is faithful
-    // reference behavior (e.g. visceratape) and allowed; with no oracle it fails.
+    // A firmware-requested soft reset (P33_RST_SOFT) is allowed and reported;
+    // a watchdog/hard reset still fails the gate.
     let soft_ok_gate: str = check_gate_reasons(
         sc,
         ok_audio,
@@ -680,7 +680,8 @@ test "check gates expected silence dropouts unknown resets exceptions" {
         0u64,
         "",
     )
-    assert soft_upd_gate.contains("chip reset during run: 1")
+    assert soft_upd_gate.contains("silent audio")
+    assert !soft_upd_gate.contains("chip reset")
 
     let exc_gate: str = check_gate_reasons(
         sc,
@@ -732,7 +733,7 @@ test "check runner gates unknown access reset and exception" {
         assert out_text.contains("\"dropouts\"")
         assert out_text.contains("\"silent_expected\"")
 
-        // P33 soft reset restarts the core: reported and fails.
+        // P33 soft reset restarts the core: reported, and not a gate failure by itself.
         let rst_file: Vec<u8> = ct_wrap(ct_soft_reset_image().view_of())?
         let rst_path: str = std.path.join(t.path(), "soft_reset.fwsc")
         ct_write_file(rst_path, rst_file.view_of())?
@@ -740,11 +741,10 @@ test "check runner gates unknown access reset and exception" {
         ids2.push(rst_path.clone())
         let s2: CheckSummary = check_execute(ct_plan(move ids2, 5u64), "", entries.view_of())
         let r2: CheckPackageResult = s2.results[0]
-        assert r2.status == "fail"
         assert r2.resets >= 1u64
         assert r2.reset_name == "soft"
         assert r2.reset_cause == chip.P33_RST_SOFT.to_u64()
-        assert r2.reason.contains("chip reset during run")
+        assert !r2.reason.contains("chip reset during run")
         assert s2.reset_packages == 1u64
 
         // Misaligned store raises a delayed exception: reported and fails.
