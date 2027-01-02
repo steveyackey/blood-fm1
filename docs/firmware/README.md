@@ -128,9 +128,10 @@ frame about every 8.5 ms.
 is a code-first sound studio in Blood: 238 instruments, 292 sound effects and 170 audio effects, all computed.
 Blood also ships a smaller `audio` package with buffers, filters and a compact synth rack.
 
-### Use it today, with no firmware
+### A side use: WAV files
 
-It renders WAV files for the MPC Sample, which imports 16 or 24-bit WAV at 44.1, 48 or 96 kHz. Copy them to a microSD
+This is an extra. The goal is an FM-1 that Steve plays and samples, not a sample pack. blood-sound can also render
+WAV files for the MPC Sample, which imports 16 or 24-bit WAV at 44.1, 48 or 96 kHz. Copy them to a microSD
 card in the MPC, in `MPC-Sample/Samples`. This was tried on Linux, and each of ten pads rendered in
 about a second:
 
@@ -322,7 +323,8 @@ This repo is MIT.
 ## Not known yet
 
 - Which TRS MIDI wiring the FM-1 uses, and which notes the MPC Sample's pads send. Step 7 answers both.
-- Which flash chip, stock version and panel Steve's FM-1 has.
+- Which flash chip, firmware version and panel Steve's FM-1 has. Steve has one, so the backup step can answer this
+  at any time. The flash chip decides whether m-bootloader is safe to use.
 - How much slower real hardware is than one cycle per instruction. Step 4 answers it.
 - Whether anything here sounds good. Step 1 answers it.
 - Where presets can live without touching stock data. Step 5 needs the answer.
