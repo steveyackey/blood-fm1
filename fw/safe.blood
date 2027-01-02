@@ -455,10 +455,12 @@ pub fn save_crash(pc: u32, status: u32, trap_kind: u32, trap_expr: u32, trap_fn:
 }
 
 /// Feed the watchdog when at least FEED_INTERVAL_CYCLES have elapsed since
-/// `last_cycle`; returns the new timestamp. Wrap-safe.
+/// `last_cycle`, or when the core cycle counter reads 0 (an emulator that
+/// does not model 0x1EEE218; a real P33 watchdog would otherwise reset the
+/// unit every 2 s). Returns the new timestamp. Wrap-safe.
 pub fn maybe_feed(last_cycle: u32, now_cycle: u32) -> u32 needs { fw.mmio.Mmio } {
     let dt: u32 = now_cycle.wrapping_sub(last_cycle)
-    if dt >= FEED_INTERVAL_CYCLES {
+    if dt >= FEED_INTERVAL_CYCLES || now_cycle == 0u32 {
         feed_watchdog()
         now_cycle
     } else {
