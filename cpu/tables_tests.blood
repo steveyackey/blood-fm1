@@ -1,0 +1,726 @@
+// Drift tests for the generated CPU tables (`cpu/fields.blood`,
+// `cpu/forminfo.blood`).  Every generated entry is checked against the public
+// `isa` metadata for every form; no generated value is taken on faith.
+
+namespace cpu
+
+fn tables_default_raw() -> [u32; 8] {
+    [
+        0x1001u32, 0x1002u32, 0x1003u32, 0x1004u32,
+        0x1005u32, 0x1006u32, 0x1007u32, 0x1008u32,
+    ]
+}
+
+fn tables_make_decoded(form: u16, raw: [u32; 8]) -> isa.Decoded {
+    isa.Decoded {
+        form: form,
+        base: isa.form_base(form),
+        length: isa.form_length(form),
+        group: isa.form_group(form),
+        flags: isa.form_flags(form),
+        count: isa.form_field_count(form),
+        raw: raw,
+    }
+}
+
+fn tables_width_mask(width: u8) -> u32 {
+    if width == 0u8 {
+        0u32
+    } else if width.to_u64() >= 32u64 {
+        0xFFFFFFFFu32
+    } else {
+        ((1u64 << width.to_u64()) - 1u64).to_u32()
+    }
+}
+
+fn tables_width_high_bit(width: u8) -> u32 {
+    if width == 0u8 {
+        0u32
+    } else if width.to_u64() >= 32u64 {
+        0x80000000u32
+    } else {
+        (1u64 << (width.to_u64() - 1u64)).to_u32()
+    }
+}
+
+/// Probe raw values chosen to expose width, scale, add, zero_as, sign, and
+/// modimm inversion (and bit/invbit shift positions).
+fn tables_probe(kind: u8, width: u8, index: u64) -> u32 {
+    if kind == isa.KIND_BIT || kind == isa.KIND_INVBIT {
+        if index == 0u64 {
+            0u32
+        } else if index == 1u64 {
+            1u32
+        } else if index == 2u64 {
+            31u32
+        } else if index == 3u64 {
+            if width == 0u8 { 0u32 } else { (width.to_u64() - 1u64).to_u32() }
+        } else if index == 4u64 {
+            7u32
+        } else {
+            17u32
+        }
+    } else if kind == isa.KIND_MODIMM {
+        if index == 0u64 {
+            0u32
+        } else if index == 1u64 {
+            1u32
+        } else if index == 2u64 {
+            0x3FFu32
+        } else if index == 3u64 {
+            0x400u32
+        } else if index == 4u64 {
+            0x7FFu32
+        } else {
+            0xFFFu32
+        }
+    } else {
+        if index == 0u64 {
+            0u32
+        } else if index == 1u64 {
+            1u32
+        } else if index == 2u64 {
+            tables_width_high_bit(width)
+        } else if index == 3u64 {
+            tables_width_mask(width)
+        } else if index == 4u64 {
+            tables_width_mask(width) & 2u32
+        } else {
+            tables_width_mask(width) & 0x5A5A5A5Au32
+        }
+    }
+}
+
+fn tables_collect_names() -> Vec<u8> {
+    let names: Vec<u8> = []
+    let f: u64 = 0u64
+    while f < isa.FORM_COUNT.to_u64() {
+        let form: u16 = f.to_u16()
+        let count: u64 = isa.form_field_count(form).to_u64()
+        let j: u64 = 0u64
+        while j < count {
+            let name: u8 = isa.field_name(form, j.to_u8())
+            if !names.contains(name) {
+                names.push(name)
+            }
+            j += 1u64
+        }
+        f += 1u64
+    }
+    let a: u64 = 1u64
+    while a < names.len() {
+        let key: u8 = names[a]
+        let b: u64 = a
+        while b > 0u64 && names[b - 1u64] > key {
+            names[b] = names[b - 1u64]
+            b -= 1u64
+        }
+        names[b] = key
+        a += 1u64
+    }
+    names
+}
+
+test "fields.blood field metadata matches isa for every form" {
+    let names: Vec<u8> = tables_collect_names()
+    assert FAST_FIELD_SLOTS == names.len()
+    for byte in 0..128u64 {
+        let expected: u8 = 255u8
+        let k: u64 = 0u64
+        while k < names.len() {
+            if names[k].to_u64() == byte {
+                expected = k.to_u8()
+            }
+            k += 1u64
+        }
+        assert FAST_NAME_SLOT[byte] == expected
+    }
+
+    let forms: u64 = isa.FORM_COUNT.to_u64()
+    let total_fields: u64 = 0u64
+    for fi in 0..forms {
+        let form: u16 = fi.to_u16()
+        let base_raw: [u32; 8] = tables_default_raw()
+        let base_dec: isa.Decoded = tables_make_decoded(form, base_raw)
+        let count: u64 = isa.form_field_count(form).to_u64()
+
+        // Presence and absence for every name byte used by any instruction.
+        for b in 97u64..=122u64 {
+            let name: u8 = b.to_u8()
+            let present: bool = isa.field_index(form, name).is_some()
+            assert fast_has_field(base_dec, name) == present
+            if !present {
+                assert fast_field_raw(base_dec, name) == .None
+                assert fast_field_kind(base_dec, name) == .None
+                assert fast_field_value(base_dec, name) == .None
+                assert fast_reg_field(base_dec, name) == .None
+                assert fast_reg_value(base_dec, name) == 0u64
+            }
+        }
+
+        for j in 0..count {
+            let j8: u8 = j.to_u8()
+            let name: u8 = isa.field_name(form, j8)
+            let kind: u8 = isa.field_kind(form, j8)
+            let width: u8 = isa.field_width(form, j8)
+            let code: u16 = fast_code(base_dec, name)
+            assert code != 0xFFFFu16
+            let d: u64 = (code >> 3u16).to_u64()
+            assert FAST_KIND[d] == kind
+            assert FAST_WIDTH[d] == width
+            // A field name must resolve to this local index.
+            assert (code & 7u16).to_u64() == j
+
+            for p in 0..6u64 {
+                let raw: [u32; 8] = tables_default_raw()
+                raw[j] = tables_probe(kind, width, p)
+                let dec: isa.Decoded = tables_make_decoded(form, raw)
+                let field: isa.Field = isa.field_at(dec, j8)
+                assert isa.field_named(dec, name) == .Some(field)
+                assert fast_field_kind(dec, name) == .Some(field.kind)
+                assert fast_field_raw(dec, name) == .Some(field.raw)
+                if kind == isa.KIND_GPR_HI {
+                    // GPR_HI is a register kind: its decoded value is raw+8.
+                    // fields.blood's static tail returns raw from
+                    // fast_field_value (kind <= KIND_PAIR); the register fast
+                    // paths expose raw+8, so check both contracts here.
+                    assert fast_field_value(dec, name) == .Some(field.raw.to_i64())
+                    assert fast_reg_field(dec, name) == .Some(field.value.to_u64())
+                    assert fast_reg_value(dec, name) == field.value.to_u64()
+                } else {
+                    assert fast_field_value(dec, name) == .Some(field.value)
+                    assert fast_reg_field(dec, name) == .Some(field.value.to_u64())
+                    assert fast_reg_value(dec, name) == field.value.to_u64()
+                }
+            }
+            total_fields += 1u64
+        }
+    }
+    assert total_fields > 0u64
+}
+
+// --- expected form classification, derived only from isa public metadata ---
+
+fn tables_route(id: str, group: str) -> u8 {
+    if group == "fpu" || id.starts_with("copex") {
+        return 0u8
+    }
+    let mul_owned: bool = group == "multiply"
+        || (group == "arithmetic"
+            && (id.starts_with("mul.") || id.starts_with("div.")
+                || id.starts_with("madd") || id.starts_with("msub")))
+        || (group == "dsp"
+            && (id.starts_with("mul") || id.starts_with("madd")
+                || id.starts_with("msub") || id.starts_with("sum")
+                || id.starts_with("sad4") || id.starts_with("add4")))
+    if mul_owned {
+        return 1u8
+    }
+    if group == "dsp" {
+        return 2u8
+    }
+    if group == "memory" || group == "stack" {
+        return 3u8
+    }
+    if group == "branches" || group == "jumps" || group == "returns"
+        || group == "control" || group == "cache" {
+        return 4u8
+    }
+    if group == "arithmetic" || group == "bitops" || group == "constants"
+        || group == "logic" || group == "moves" || group == "shifts" {
+        return 5u8
+    }
+    255u8
+}
+
+fn tables_float_code(id: str) -> u8 {
+    if id.starts_with("bfeq.") || id.starts_with("iff.eq.") {
+        return 1u8
+    }
+    if id.starts_with("bfne.") || id.starts_with("iff.ne.") {
+        return 2u8
+    }
+    if id.starts_with("bfge.") || id.starts_with("iff.ge.") {
+        return 3u8
+    }
+    if id.starts_with("bflt.") || id.starts_with("iff.lt.") {
+        return 4u8
+    }
+    if id.starts_with("bfgt.") || id.starts_with("iff.gt.") {
+        return 5u8
+    }
+    if id.starts_with("bfle.") || id.starts_with("iff.le.") {
+        return 6u8
+    }
+    if id.starts_with("bfueq.") || id.starts_with("iff.ueq.") {
+        return 7u8
+    }
+    if id.starts_with("bfune.") || id.starts_with("iff.une.") {
+        return 8u8
+    }
+    if id.starts_with("bfuge.") || id.starts_with("iff.uge.") {
+        return 9u8
+    }
+    if id.starts_with("bfult.") || id.starts_with("iff.ult.") {
+        return 10u8
+    }
+    if id.starts_with("bfugt.") || id.starts_with("iff.ugt.") {
+        return 11u8
+    }
+    if id.starts_with("bfule.") || id.starts_with("iff.ule.") {
+        return 12u8
+    }
+    if id.starts_with("bfuno.") || id.starts_with("iff.uno.") {
+        return 13u8
+    }
+    if id.starts_with("bford.") || id.starts_with("iff.ord.") {
+        return 14u8
+    }
+    255u8
+}
+
+fn tables_cmp_class(id: str) -> u8 {
+    let rel: u8 = 255u8
+    let signed: bool = false
+    let anded: bool = false
+    if id.starts_with("beq.") {
+        rel = 0u8
+        if id.starts_with("beq.and.") {
+            anded = true
+        }
+    } else if id.starts_with("bne.") {
+        rel = 1u8
+        if id.starts_with("bne.and.") {
+            anded = true
+        }
+    } else if id.starts_with("bge.") {
+        rel = 2u8
+    } else if id.starts_with("bges.") {
+        rel = 2u8
+        signed = true
+    } else if id.starts_with("blt.") {
+        rel = 3u8
+    } else if id.starts_with("blts.") {
+        rel = 3u8
+        signed = true
+    } else if id.starts_with("bgt.") {
+        rel = 4u8
+    } else if id.starts_with("bgts.") {
+        rel = 4u8
+        signed = true
+    } else if id.starts_with("ble.") {
+        rel = 5u8
+    } else if id.starts_with("bles.") {
+        rel = 5u8
+        signed = true
+    } else {
+        return 255u8
+    }
+    let code: u8 = rel
+    let signed_code: u8 = if signed { code | 8u8 } else { code }
+    let and_code: u8 = if anded { signed_code | 16u8 } else { signed_code }
+    if id.contains(".rr") { and_code | 32u8 } else { and_code }
+}
+
+fn tables_ctrl_kind(id: str) -> u8 {
+    let noop: bool = id == "nop" || id == "csync" || id == "trigger" || id == "ssync"
+        || id == "sevl" || id == "sevg" || id == "wfe"
+        || id == "lockclr" || id == "lockset"
+        || id == "pfetch" || id == "iflush" || id == "flush" || id == "flushinv"
+    if noop {
+        return 0u8
+    }
+    if id == "swi" {
+        return 1u8
+    }
+    if id == "idle" {
+        return 2u8
+    }
+    if id == "cli" {
+        return 3u8
+    }
+    if id == "sti" {
+        return 4u8
+    }
+    if id == "cli.r" {
+        return 5u8
+    }
+    if id == "sti.r" {
+        return 6u8
+    }
+    if id == "btbclr" {
+        return 7u8
+    }
+    if id == "bkpt" {
+        return 8u8
+    }
+    if id == "syscall" || id == "hbkpt" {
+        return 9u8
+    }
+    if id == "rts" || id == "rtss" {
+        return 10u8
+    }
+    if id == "rtx" || id == "rthw" {
+        return 11u8
+    }
+    if id == "rte" {
+        return 12u8
+    }
+    if id == "rtns" {
+        return 13u8
+    }
+    if id == "rti" {
+        return 14u8
+    }
+    if id == "goto.s" || id == "goto.l" {
+        return 15u8
+    }
+    if id == "goto.r" {
+        return 16u8
+    }
+    if id == "call.s" || id == "call.l" || id == "call.xl" {
+        return 17u8
+    }
+    if id == "gotoss.xl" {
+        return 18u8
+    }
+    if id == "call.r" {
+        return 19u8
+    }
+    if id == "callns.r" {
+        return 20u8
+    }
+    if id == "tbb" || id == "tbh" {
+        return 21u8
+    }
+    if id == "beqz" || id == "bnez" {
+        return 22u8
+    }
+    if id == "dbnz.r" {
+        return 23u8
+    }
+    if id == "ifs2ns.c" || id == "ifs2ns.s" {
+        return 24u8
+    }
+    if id.starts_with("bc.") {
+        return 25u8
+    }
+    if id.starts_with("if.") || id.starts_with("ifs.") || id.starts_with("iff.") {
+        return 26u8
+    }
+    if id.starts_with("bf") {
+        return 27u8
+    }
+    if id == "rep" || id == "rep.i" {
+        return 28u8
+    }
+    if tables_cmp_class(id) != 255u8 {
+        return 29u8
+    }
+    255u8
+}
+
+fn tables_rel_code(name: str) -> u8 {
+    if name == "eq" {
+        0u8
+    } else if name == "ne" {
+        1u8
+    } else if name == "ge" {
+        2u8
+    } else if name == "lt" {
+        3u8
+    } else if name == "gt" {
+        4u8
+    } else if name == "le" {
+        5u8
+    } else {
+        255u8
+    }
+}
+
+fn tables_block_info(id: str) -> u16 {
+    if !(id.starts_with("if.") || id.starts_with("ifs.") || id.starts_with("iff.")) {
+        return 0u16
+    }
+    let is_rr: bool = id.contains(".rr")
+    if id.starts_with("if.eq.and.") {
+        if id.ends_with(".rr") { return 1u16 } else { return 2u16 }
+    }
+    if id.starts_with("if.ne.and.") {
+        if id.ends_with(".rr") { return 3u16 } else { return 4u16 }
+    }
+    if id.starts_with("if.unknown.") {
+        return 5u16
+    }
+    if id.starts_with("iff.ne.") {
+        return 6u16
+    }
+    if id.starts_with("iff.") {
+        let fc: u8 = tables_float_code(id)
+        if fc == 255u8 {
+            return 0u16
+        }
+        if is_rr {
+            return fc.to_u16() * 256u16 + 7u16
+        }
+        return fc.to_u16() * 256u16 + 9u16
+    }
+    let signed: bool = id.starts_with("ifs.")
+    let rest: str = if signed {
+        id[4..]
+    } else if id.starts_with("if.") {
+        id[3..]
+    } else {
+        return 0u16
+    }
+    let dot: u64 = rest.find(".") ?? rest.len()
+    let rel: u8 = tables_rel_code(rest[0..dot])
+    if rel == 255u8 {
+        return 0u16
+    }
+    if is_rr {
+        let payload: u16 = rel.to_u16() + if signed { 8u16 } else { 0u16 }
+        return payload * 256u16 + 8u16
+    }
+    if signed {
+        return rel.to_u16() * 256u16 + 10u16
+    }
+    rel.to_u16() * 256u16 + 11u16
+}
+
+fn tables_mem_kind(id: str) -> u8 {
+    if id == "testset.b" {
+        return 1u8
+    }
+    if id == "ld.w.npc" || id == "ld.w.npc.r" {
+        return 2u8
+    }
+    if id == "st.w.modimm" {
+        return 3u8
+    }
+    if id.starts_with("rmw.") {
+        return 4u8
+    }
+    if id.starts_with("ldm.") || id.starts_with("stm.") {
+        return 5u8
+    }
+    if id.starts_with("push.") {
+        return 6u8
+    }
+    if id.starts_with("pop.") {
+        return 7u8
+    }
+    if id.starts_with("ld.") || id.starts_with("st.") {
+        return 8u8
+    }
+    255u8
+}
+
+fn tables_ldst_desc(form: u16, id: str) -> u16 {
+    let store: u16 = if id.starts_with("st.") { 1u16 } else { 0u16 }
+    let size_class: u16 = if id.starts_with("ld.w") || id.starts_with("st.w") {
+        3u16
+    } else if id.starts_with("ld.d") || id.starts_with("st.d") {
+        4u16
+    } else if id.starts_with("ld.h") || id.starts_with("st.h") {
+        2u16
+    } else if id.starts_with("ld.b") || id.starts_with("st.b") {
+        1u16
+    } else {
+        0u16
+    }
+    let signed: u16 = if id.starts_with("ld.hs") || id.starts_with("ld.bs") { 16u16 } else { 0u16 }
+    let hi_half: u16 = if id.contains(".hi") { 32u16 } else { 0u16 }
+    let mode: u16 = if id.contains(".sp") {
+        1u16
+    } else if id.ends_with(".prer") {
+        7u16
+    } else if id.ends_with(".pre") {
+        6u16
+    } else if id.ends_with(".pi") || id.ends_with(".pi.l") {
+        4u16
+    } else if id.ends_with(".pin") || id.ends_with(".pin.l") {
+        5u16
+    } else if id.ends_with(".idxs") {
+        3u16
+    } else if id.ends_with(".idx") {
+        2u16
+    } else {
+        0u16
+    }
+    let short: u16 = if isa.field_index(form, 100u8).is_some() { 512u16 } else { 0u16 }
+    store | (size_class * 2u16) | signed | hi_half | (mode * 64u16) | short
+}
+
+fn tables_rmw_desc(id: str) -> u16 {
+    let uses_imm: u16 = if id.ends_with(".i") || id.ends_with(".s12")
+        || id.ends_with(".modimm") || id.ends_with(".nmodimm") {
+        1u16
+    } else {
+        0u16
+    }
+    let b_op: u16 = if id == "rmw.and.invr" {
+        1u16
+    } else if id == "rmw.or.bitr" || id == "rmw.xor.bitr" || id == "rmw.and.bitr" {
+        2u16
+    } else if id == "rmw.and.invbitr" {
+        3u16
+    } else {
+        0u16
+    }
+    let op: u16 = if id.starts_with("rmw.or.") {
+        0u16
+    } else if id.starts_with("rmw.xor.") {
+        1u16
+    } else if id.starts_with("rmw.and.") {
+        2u16
+    } else if id.starts_with("rmw.add.") {
+        3u16
+    } else if id.starts_with("rmw.sub.") {
+        4u16
+    } else if id.starts_with("rmw.lsl.") {
+        5u16
+    } else if id.starts_with("rmw.shl3.") {
+        6u16
+    } else if id.starts_with("rmw.lsr.") {
+        7u16
+    } else if id.starts_with("rmw.asr.") {
+        8u16
+    } else {
+        15u16
+    }
+    uses_imm | (b_op * 2u16) | (op * 16u16)
+}
+
+fn tables_ldm_desc(id: str) -> u16 {
+    let pre: u16 = if id.contains(".pre") { 1u16 } else { 0u16 }
+    let update: u16 = if id.ends_with("2") { 2u16 } else { 0u16 }
+    let store: u16 = if id.starts_with("stm.") { 4u16 } else { 0u16 }
+    pre | update | store
+}
+
+fn tables_shift_kind(id: str) -> u8 {
+    if id.starts_with("lsl.") {
+        0u8
+    } else if id.starts_with("lsr.") {
+        1u8
+    } else if id.starts_with("asr.") {
+        2u8
+    } else {
+        3u8
+    }
+}
+
+test "forminfo routing and classification tables match isa for every form" {
+    let forms: u64 = isa.FORM_COUNT.to_u64()
+    for fi in 0..forms {
+        let form: u16 = fi.to_u16()
+        let id: str = isa.form_id(form)
+        let group: str = isa.form_group_name(form)
+        assert route_of(form) == tables_route(id, group)
+        assert ctrl_kind(form) == tables_ctrl_kind(id)
+        assert bc_cond(form) == tables_bc_cond(id)
+        assert float_code(form) == tables_float_code(id)
+        assert cmp_class(form) == tables_cmp_class(id)
+        assert block_info(form) == tables_block_info(id)
+        assert mem_kind(form) == tables_mem_kind(id)
+        assert mem_ldst_desc(form) == tables_ldst_desc(form, id)
+        assert mem_rmw_desc(form) == tables_rmw_desc(id)
+        assert mem_ldm_desc(form) == tables_ldm_desc(id)
+        assert shift_kind(form) == tables_shift_kind(id)
+
+        // Cross-checks against isa base/flags/block metadata.
+        let base: u16 = isa.form_base(form)
+        assert base.to_u64() < forms
+        if id.ends_with(".p") {
+            assert base != form
+        } else {
+            assert base == form
+        }
+        if tables_ctrl_kind(id) == 26u8 {
+            assert isa.block_then_field(form).is_some()
+            assert isa.block_else_field(form).is_some()
+            assert block_info(form) != 0u16
+        }
+        if tables_ctrl_kind(id) == 28u8 {
+            assert isa.body_field(form).is_some()
+        }
+    }
+}
+
+fn tables_bc_cond(id: str) -> u8 {
+    if id == "bc.eq" {
+        0u8
+    } else if id == "bc.ne" {
+        1u8
+    } else if id == "bc.cs" {
+        2u8
+    } else if id == "bc.cc" {
+        3u8
+    } else if id == "bc.hi" {
+        4u8
+    } else if id == "bc.ls" {
+        5u8
+    } else if id == "bc.ge" {
+        6u8
+    } else if id == "bc.lt" {
+        7u8
+    } else if id == "bc.gt" {
+        8u8
+    } else if id == "bc.le" {
+        9u8
+    } else {
+        255u8
+    }
+}
+
+fn tables_parse_u64(s: str) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return 0xFFFFFFFFFFFFFFFFu64
+        }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    v
+}
+
+test "forminfo F constants match isa non-pair forms" {
+    provide { std.sys.Host } {
+        let text: str = std.sys.Fs.read_text("cpu/forminfo.blood")?
+        let lines: Vec<str> = text.split("\n")
+        let seen: Vec<u8> = Vec.filled<u8>(isa.FORM_COUNT.to_u64(), 0u8)
+        let count: u64 = 0u64
+        for i in 0..lines.len() {
+            let line: str = lines[i]
+            if line.starts_with("pub const F_") {
+                let colon: u64 = line.find_from(":", 10u64) ?? line.len()
+                let name: str = line[10u64..colon]
+                let eq: u64 = line.find_from("= ", colon) ?? line.len()
+                let end: u64 = line.find_from("u16", eq) ?? line.len()
+                let value: u64 = tables_parse_u64(line[eq + 2u64..end])
+                assert value < isa.FORM_COUNT.to_u64()
+                assert seen[value] == 0u8
+                seen[value] = 1u8
+                let id: str = isa.form_id(value.to_u16())
+                assert !id.ends_with(".p")
+                let upper: str = std.text.ascii_upper_str(id)
+                let expected: str = "F_${upper.replace(".", "_")}"
+                assert name == expected
+                count += 1u64
+            }
+        }
+        let expected_count: u64 = 0u64
+        for f in 0..isa.FORM_COUNT.to_u64() {
+            let id: str = isa.form_id(f.to_u16())
+            if !id.ends_with(".p") {
+                assert seen[f] == 1u8
+                expected_count += 1u64
+            }
+        }
+        assert count == expected_count
+    }
+}

@@ -168,6 +168,16 @@ makes them. If the script still exists on the Mac, use it as the reference.
 *Check:* it reproduces both files byte for byte, or the differences are explained and the replay and speed results
 do not change. `--check` fails after a one-number edit.
 
+**Done:** the `gen` workspace member generates both files from
+`isa/generated_table.blood` (parse + pure derive + deterministic emit) with
+`blood run gen.main -- --check` / `--write`; `cpu/tables_tests.blood` is the
+drift test. Bodies are byte-for-byte identical to the checked-in tables; only
+the headers now name `gen` and say Do not edit. Known caveat preserved
+byte-for-byte: static `fast_value_desc` checks `kind <= isa.KIND_PAIR` before
+`KIND_GPR_HI`, so `fast_field_value` returns raw for GPR_HI while
+`isa.field_at`/`fast_reg_*` return raw+8; decide separately whether to change
+that contract.
+
 ## Step 5: port the Python, later
 
 None of it runs inside the emulator, so it blocks nothing. Port a script when it next needs a real change, into the

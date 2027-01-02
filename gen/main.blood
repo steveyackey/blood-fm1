@@ -1,0 +1,146 @@
+namespace gen
+
+// Generator for the CPU fast field tables and form classification tables.
+//
+// Usage (from the repository root):
+//   blood run gen.main -- --write    regenerate cpu/fields.blood, cpu/forminfo.blood
+//   blood run gen.main -- --check    fail if either file differs from generated output
+//
+// Reads isa/generated_table.blood as source data and writes deterministic
+// Blood source.  `--check` never modifies files and reports the stale path and
+// first differing line.
+
+pub const ISA_TABLE_PATH: str = "isa/generated_table.blood"
+pub const FIELDS_PATH: str = "cpu/fields.blood"
+pub const FORMINFO_PATH: str = "cpu/forminfo.blood"
+
+pub const USAGE: str = "gen: regenerate CPU tables from isa/generated_table.blood\nusage: blood run gen.main -- [--check | --write]\n  --check   compare cpu/fields.blood and cpu/forminfo.blood with generated output\n  --write   rewrite both files (default)\n"
+
+pub fn say(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn existing_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => { return .None }
+        std.Malformed { .. } => { return .None }
+    }
+    .Some(text)
+}
+
+fn first_diff_line(a: str, b: str) -> u64 {
+    let n: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    let line: u64 = 1u64
+    let i: u64 = 0u64
+    while i < n {
+        let x: u8 = a.byte(i)
+        let y: u8 = b.byte(i)
+        if x != y {
+            return line
+        }
+        if x == 10u8 {
+            line += 1u64
+        }
+        i += 1u64
+    }
+    line
+}
+
+fn check_one(path: str, want: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    match existing_text(path) {
+        .None => {
+            std.sys.Stdio.eprintln("gen: ${path} is missing or unreadable")
+            false
+        }
+        .Some(got) => {
+            if got == want {
+                true
+            } else {
+                let line: u64 = first_diff_line(got, want)
+                std.sys.Stdio.eprintln("gen: stale: ${path} differs at line ${line} (expected ${want.len()} bytes, found ${got.len()}); run: blood run gen.main -- --write")
+                false
+            }
+        }
+    }
+}
+
+fn write_one(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok: bool = try {
+        std.sys.write_text(path, content)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gen: cannot write ${path}")
+            false
+        }
+    }
+    if ok {
+        let _ = say("wrote ${path} (${content.len()} bytes)\n")
+    }
+    ok
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let check_only: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--check" {
+            check_only = true
+        } else if a == "--write" {
+            check_only = false
+        } else if a == "--help" || a == "-h" {
+            let _ = say(USAGE)
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("gen: unknown argument '$a'")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    let src: str = try { std.sys.Fs.read_text(ISA_TABLE_PATH)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gen: cannot read ${ISA_TABLE_PATH} (run from the repository root)")
+            return 1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("gen: ${ISA_TABLE_PATH} is not valid UTF-8")
+            return 1u8
+        }
+    }
+    let isa: Isa = try { parse_isa(src)? } catch {
+        GenError { what } => {
+            std.sys.Stdio.eprintln("gen: ${what}")
+            return 1u8
+        }
+    }
+    let fields_src: str = emit_fields(derive_field_tables(isa))
+    let forminfo_src: str = emit_forminfo(derive_form_tables(isa))
+
+    if check_only {
+        let ok_fields: bool = check_one(FIELDS_PATH, fields_src)
+        let ok_forminfo: bool = check_one(FORMINFO_PATH, forminfo_src)
+        if ok_fields && ok_forminfo {
+            let _ = say("ok: ${FIELDS_PATH} and ${FORMINFO_PATH} are up to date\n")
+            0u8
+        } else {
+            1u8
+        }
+    } else {
+        let ok_fields: bool = write_one(FIELDS_PATH, fields_src)
+        let ok_forminfo: bool = write_one(FORMINFO_PATH, forminfo_src)
+        if ok_fields && ok_forminfo {
+            0u8
+        } else {
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

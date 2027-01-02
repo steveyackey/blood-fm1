@@ -1,0 +1,227 @@
+// Pure tests for the CPU table generator: ISA table parsing, field/form table
+// derivation, classification rules, and deterministic source rendering.
+
+namespace gen
+
+const SAMPLE_ISA: str = r#"
+namespace isa
+
+priv const FORM_IDS: [str; 4] = [
+    "add.rr",
+    "add.rri",
+    "mul.rr",
+    "add.rr.p",
+]
+
+priv const GROUP_NAMES: [str; 1] = [
+    "arithmetic",
+]
+
+priv const FORM_BASE: [u16; 4] = [
+    0, 1, 2, 0,
+]
+
+priv const FORM_GROUP: [u8; 4] = [
+    0, 0, 0, 0,
+]
+
+priv const FORM_FIELD_START: [u16; 4] = [
+    0, 2, 5, 7,
+]
+
+priv const FORM_FIELD_COUNT: [u8; 4] = [
+    2, 3, 2, 2,
+]
+
+priv const FIELD_NAME: [u8; 9] = [
+    100, 115, 100, 115, 110, 100, 115, 100, 115,
+]
+
+priv const FIELD_KIND: [u8; 9] = [
+    0, 0, 0, 0, 6, 0, 0, 0, 0,
+]
+
+priv const FIELD_WIDTH: [u8; 9] = [
+    3, 3, 3, 3, 8, 3, 3, 3, 3,
+]
+
+priv const FIELD_SCALE: [i16; 9] = [
+    1, 1, 1, 1, 4, 1, 1, 1, 1,
+]
+
+priv const FIELD_ADD: [i16; 9] = [
+    0, 0, 0, 0, 2, 0, 0, 0, 0,
+]
+
+priv const FIELD_ZERO_AS: [i16; 9] = [
+    -1, -1, -1, -1, 5, -1, -1, -1, -1,
+]
+
+priv const FIELD_FLAGS: [u8; 9] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+"#
+
+fn sample_isa() -> Isa {
+    try { parse_isa(SAMPLE_ISA)? } catch {
+        GenError { .. } => Isa {
+            form_ids: [],
+            form_base: [],
+            form_group: [],
+            group_names: [],
+            field_start: [],
+            field_count: [],
+            field_name: [],
+            field_kind: [],
+            field_width: [],
+            field_scale: [],
+            field_add: [],
+            field_zero_as: [],
+            field_flags: [],
+        }
+    }
+}
+
+fn table_index(tables: FieldTables, byte: u8) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tables.tables.len() {
+        if tables.tables[i].byte == byte {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "parse_isa reads arrays and reports missing tables" {
+    let isa: Isa = sample_isa()
+    assert isa.form_ids.len() == 4u64
+    assert isa.form_ids[1] == "add.rri"
+    assert isa.form_base[3] == 0i64
+    assert isa.field_name.len() == 9u64
+    assert isa.field_scale[4] == 4i64
+    assert isa.field_zero_as[4] == 5i64
+    assert isa.field_add[4] == 2i64
+    assert isa.field_zero_as[0] == -1i64
+    assert isa.group_names[0] == "arithmetic"
+
+    let missing: Vec<i64> = try { parse_i64_array(SAMPLE_ISA, "NOPE")? } catch {
+        GenError { what } => {
+            assert what.contains("NOPE")
+            []
+        }
+    }
+    assert missing.is_empty()
+}
+
+test "field tables pack names, descriptors, and direct register indexes" {
+    let isa: Isa = sample_isa()
+    let ft: FieldTables = derive_field_tables(isa)
+    assert ft.names.len() == 3u64
+    assert ft.names[0] == 100u8
+    assert ft.names[1] == 110u8
+    assert ft.names[2] == 115u8
+    assert ft.slots[100] == 0u8
+    assert ft.slots[110] == 1u8
+    assert ft.slots[115] == 2u8
+    assert ft.slots[97] == 255u8
+    assert ft.slots[127] == 255u8
+    assert ft.descs.len() == 2u64
+    assert ft.descs[0].kind == 0u8
+    assert ft.descs[0].width == 3u8
+    assert ft.descs[1].kind == 6u8
+    assert ft.descs[1].scale == 4i64
+    assert ft.descs[1].add == 2i64
+    assert ft.descs[1].zero_as == 5i64
+
+    let di: u64 = table_index(ft, 100u8) ?? 999u64
+    let ni: u64 = table_index(ft, 110u8) ?? 999u64
+    let si: u64 = table_index(ft, 115u8) ?? 999u64
+    assert di < ft.tables.len() && ni < ft.tables.len() && si < ft.tables.len()
+    assert ft.tables[di].codes[0] == 0u16 && ft.tables[di].codes[1] == 0u16
+    assert ft.tables[di].regs[0] == 0u8 && ft.tables[di].regs[1] == 0u8
+    assert ft.tables[ni].codes[0] == 65535u16
+    assert ft.tables[ni].codes[1] == 10u16
+    assert ft.tables[ni].codes[2] == 65535u16
+    assert ft.tables[ni].codes[3] == 65535u16
+    assert ft.tables[ni].regs[1] == 255u8
+    assert ft.tables[si].codes[1] == 1u16
+    assert ft.tables[si].regs[3] == 1u8
+}
+
+test "form tables derive constants and classifications from isa metadata" {
+    let isa: Isa = sample_isa()
+    let ft: FormTables = derive_form_tables(isa)
+    assert ft.consts.len() == 3u64
+    assert ft.consts[0].name == "F_ADD_RR"
+    assert ft.consts[0].value == 0u16
+    assert ft.consts[1].name == "F_ADD_RRI"
+    assert ft.consts[1].value == 1u16
+    assert ft.consts[2].name == "F_MUL_RR"
+    assert ft.consts[2].value == 2u16
+    assert ft.route[0] == 5u8
+    assert ft.route[1] == 5u8
+    assert ft.route[2] == 1u8
+    assert ft.route[3] == 5u8
+    assert ft.ctrl_kind[0] == 255u8
+    assert ft.bc_cond[0] == 255u8
+    assert ft.float_code[0] == 255u8
+    assert ft.cmp_class[0] == 255u8
+    assert ft.block_info[0] == 0u16
+    assert ft.mem_kind[0] == 255u8
+    assert ft.mem_ldst_desc[0] == 512u16
+    assert ft.mem_rmw_desc[0] == 240u16
+    assert ft.mem_ldm_desc[0] == 0u16
+    assert ft.shift_kind[0] == 3u8
+
+    assert route_for("fpu", "fcmp.rr") == 0u8
+    assert route_for("dsp", "mul.rr") == 1u8
+    assert route_for("dsp", "sat8.u.rhrh") == 2u8
+    assert route_for("memory", "ld.w") == 3u8
+    assert route_for("control", "nop") == 4u8
+    assert route_for("shifts", "lsl.rr") == 5u8
+    assert ctrl_kind_of("beq.and.rr") == 29u8
+    assert classify_cmp("beq.and.rr") == 48u8
+    assert classify_cmp("bges.ri") == 10u8
+    assert float_code_of("iff.eq.rr") == 1u8
+    assert block_info_of("ifs.ge.ri.s12") == 522u16
+    assert block_info_of("iff.ne.rr.3") == 6u16
+    assert mem_kind_of("rmw.add.s12") == 4u8
+    assert ldst_desc_of("ld.hs.pre", true) == 916u16
+    assert rmw_desc_of("rmw.and.invr") == 34u16
+    assert rmw_desc_of("rmw.add.s12") == 49u16
+    assert ldm_desc_of("stm.pre2") == 7u16
+    assert shift_kind_of("lsr.rri") == 1u8
+}
+
+test "emitters render deterministic generated Blood source" {
+    let isa: Isa = sample_isa()
+    let fields_src: str = emit_fields(derive_field_tables(isa))
+    let forminfo_src: str = emit_forminfo(derive_form_tables(isa))
+    let fields_again: str = emit_fields(derive_field_tables(isa))
+    let forminfo_again: str = emit_forminfo(derive_form_tables(isa))
+    assert fields_src == fields_again
+    assert forminfo_src == forminfo_again
+
+    assert fields_src.starts_with("// Generated by gen/main.blood. Do not edit.\n")
+    assert fields_src.contains("namespace cpu\n")
+    assert fields_src.contains("const FAST_FIELD_SLOTS: u64 = 3u64\n")
+    assert fields_src.contains("const FAST_F_100: [u16; 4] = [\n    0, 0, 0, 0,\n]\n")
+    assert fields_src.contains("const FAST_F_110: [u16; 4] = [\n    65535, 10, 65535, 65535,\n]\n")
+    assert fields_src.contains("const FAST_R_110: [u8; 4] = [\n    255, 255, 255, 255,\n]\n")
+    assert fields_src.contains("const FAST_KIND: [u8; 2] = [\n    0, 6,\n]\n")
+    assert fields_src.contains("const FAST_SCALE: [i16; 2] = [\n    1i16, 4i16,\n]\n")
+    assert fields_src.contains("const FAST_ZERO_AS: [i16; 2] = [\n    -1i16, 5i16,\n]\n")
+    assert fields_src.ends_with("    fast_code(dec, name) != 0xFFFFu16\n}\n")
+
+    assert forminfo_src.starts_with("// Generated by gen/main.blood. Do not edit.\n")
+    assert forminfo_src.contains("pub const F_ADD_RR: u16 = 0u16\n")
+    assert forminfo_src.contains("pub const F_MUL_RR: u16 = 2u16\n")
+    assert !forminfo_src.contains("F_ADD_RR_P")
+    assert forminfo_src.contains("priv const FORM_ROUTE: [u8; 4] = [\n    5, 5, 1, 5,\n]\n")
+    assert forminfo_src.contains("priv const FORM_MEM_LDST_DESC: [u16; 4] = [\n    512, 512, 512, 512,\n]\n")
+    assert forminfo_src.ends_with("pub fn shift_kind(base: u16) -> u8 { FORM_SHIFT_KIND[base.to_u64()] }\n")
+
+    assert first_diff_line("a\nb\n", "a\nc\n") == 2u64
+    assert first_diff_line("same\n", "same\n") == 2u64
+}

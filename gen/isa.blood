@@ -1,0 +1,230 @@
+namespace gen
+
+// Parser for the committed `isa/generated_table.blood` metadata.
+//
+// The generator must stay independent of CPU runtime code, so it reads the
+// generated ISA tables as text and extracts only the arrays it needs.  The
+// file format is the simple `const NAME: [T; N] = [...]` emitted by
+// `tools/gen_isa_table.py`; numeric arrays are decimal or hex integers and
+// the two string arrays contain plain quoted ASCII ids/names.
+
+pub struct GenError {
+    pub what: str
+}
+
+pub struct Isa {
+    pub form_ids: Vec<str>,
+    pub form_base: Vec<i64>,
+    pub form_group: Vec<i64>,
+    pub group_names: Vec<str>,
+    pub field_start: Vec<i64>,
+    pub field_count: Vec<i64>,
+    pub field_name: Vec<i64>,
+    pub field_kind: Vec<i64>,
+    pub field_width: Vec<i64>,
+    pub field_scale: Vec<i64>,
+    pub field_add: Vec<i64>,
+    pub field_zero_as: Vec<i64>,
+    pub field_flags: Vec<i64>,
+}
+
+fn is_space_or_comma(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8
+}
+
+fn skip_separator(src: str, at: u64, end: u64) -> u64 {
+    let i: u64 = at
+    while i < end && is_space_or_comma(src.byte(i)) {
+        i += 1u64
+    }
+    i
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+fn hex_value(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 {
+        (b - 48u8).to_i64()
+    } else if b >= 65u8 && b <= 70u8 {
+        (b - 55u8).to_i64()
+    } else {
+        (b - 87u8).to_i64()
+    }
+}
+
+/// Parse one integer token, returning `(value, next_offset)`.
+priv fn parse_i64_token(src: str, at: u64, end: u64) -> (i64, u64) {
+    let i: u64 = skip_separator(src, at, end)
+    let negative: bool = if i < end && src.byte(i) == 45u8 {
+        i += 1u64
+        true
+    } else {
+        false
+    }
+    let value: i64 = 0i64
+    if i + 1u64 < end && src.byte(i) == 48u8
+        && (src.byte(i + 1u64) == 120u8 || src.byte(i + 1u64) == 88u8) {
+        i += 2u64
+        while i < end && is_hex_digit(src.byte(i)) {
+            value = value * 16i64 + hex_value(src.byte(i))
+            i += 1u64
+        }
+    } else {
+        while i < end {
+            let b: u8 = src.byte(i)
+            if b >= 48u8 && b <= 57u8 {
+                value = value * 10i64 + (b - 48u8).to_i64()
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    if negative {
+        (-value, i)
+    } else {
+        (value, i)
+    }
+}
+
+/// Locate the bytes between `[` and the closing `]` of a const array.
+priv fn array_span(src: str, name: str) -> Option<(u64, u64)> {
+    let needle: str = "const ${name}:"
+    let pos: u64 = src.find(needle) ?? src.len()
+    if pos >= src.len() {
+        return .None
+    }
+    let eq: u64 = src.find_from("= [", pos) ?? src.len()
+    if eq >= src.len() {
+        return .None
+    }
+    let start: u64 = eq + 3u64
+    let close: u64 = src.find_from("]", start) ?? src.len()
+    if close >= src.len() || close < start {
+        return .None
+    }
+    .Some((start, close))
+}
+
+/// Parse a numeric `const NAME: [T; N] = [...]` array.
+pub fn parse_i64_array(src: str, name: str) -> Vec<i64> fails { GenError } {
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    match array_span(src, name) {
+        .Some(span) => {
+            start = span.0
+            end = span.1
+        }
+        .None => {
+            fail GenError { what: "isa table is missing numeric array ${name}" }
+        }
+    }
+    let values: Vec<i64> = []
+    let i: u64 = start
+    while true {
+        let p: u64 = skip_separator(src, i, end)
+        if p >= end {
+            break
+        }
+        let parsed = parse_i64_token(src, p, end)
+        if parsed.1 == p {
+            fail GenError { what: "isa table has a malformed token in ${name}" }
+        }
+        values.push(parsed.0)
+        i = parsed.1
+    }
+    if values.is_empty() {
+        fail GenError { what: "isa table array ${name} is empty" }
+    }
+    values
+}
+
+/// Parse a string `const NAME: [str; N] = [...]` array (plain ASCII, no escapes).
+pub fn parse_str_array(src: str, name: str) -> Vec<str> fails { GenError } {
+    let start: u64 = 0u64
+    let end: u64 = 0u64
+    match array_span(src, name) {
+        .Some(span) => {
+            start = span.0
+            end = span.1
+        }
+        .None => {
+            fail GenError { what: "isa table is missing string array ${name}" }
+        }
+    }
+    let values: Vec<str> = []
+    let i: u64 = start
+    while i < end {
+        if src.byte(i) == 34u8 {
+            let j: u64 = i + 1u64
+            while j < end && src.byte(j) != 34u8 {
+                j += 1u64
+            }
+            if j >= end {
+                fail GenError { what: "isa table has an unterminated string in ${name}" }
+            }
+            values.push(src[i + 1u64..j].clone())
+            i = j + 1u64
+        } else {
+            i += 1u64
+        }
+    }
+    if values.is_empty() {
+        fail GenError { what: "isa table array ${name} is empty" }
+    }
+    values
+}
+
+fn require_len(what: str, got: u64, want: u64) fails { GenError } {
+    if got != want {
+        fail GenError { what: "${what} has length ${got}, expected ${want}" }
+    }
+}
+
+/// Parse all metadata needed by the CPU table generator.
+pub fn parse_isa(src: str) -> Isa fails { GenError } {
+    let form_ids: Vec<str> = parse_str_array(src, "FORM_IDS")?
+    let group_names: Vec<str> = parse_str_array(src, "GROUP_NAMES")?
+    let form_base: Vec<i64> = parse_i64_array(src, "FORM_BASE")?
+    let form_group: Vec<i64> = parse_i64_array(src, "FORM_GROUP")?
+    let field_start: Vec<i64> = parse_i64_array(src, "FORM_FIELD_START")?
+    let field_count: Vec<i64> = parse_i64_array(src, "FORM_FIELD_COUNT")?
+    let field_name: Vec<i64> = parse_i64_array(src, "FIELD_NAME")?
+    let field_kind: Vec<i64> = parse_i64_array(src, "FIELD_KIND")?
+    let field_width: Vec<i64> = parse_i64_array(src, "FIELD_WIDTH")?
+    let field_scale: Vec<i64> = parse_i64_array(src, "FIELD_SCALE")?
+    let field_add: Vec<i64> = parse_i64_array(src, "FIELD_ADD")?
+    let field_zero_as: Vec<i64> = parse_i64_array(src, "FIELD_ZERO_AS")?
+    let field_flags: Vec<i64> = parse_i64_array(src, "FIELD_FLAGS")?
+
+    let form_count: u64 = form_ids.len()
+    require_len("FORM_BASE", form_base.len(), form_count)?
+    require_len("FORM_GROUP", form_group.len(), form_count)?
+    require_len("FORM_FIELD_START", field_start.len(), form_count)?
+    require_len("FORM_FIELD_COUNT", field_count.len(), form_count)?
+    let field_total: u64 = field_name.len()
+    require_len("FIELD_KIND", field_kind.len(), field_total)?
+    require_len("FIELD_WIDTH", field_width.len(), field_total)?
+    require_len("FIELD_SCALE", field_scale.len(), field_total)?
+    require_len("FIELD_ADD", field_add.len(), field_total)?
+    require_len("FIELD_ZERO_AS", field_zero_as.len(), field_total)?
+    require_len("FIELD_FLAGS", field_flags.len(), field_total)?
+
+    Isa {
+        form_ids: form_ids,
+        form_base: form_base,
+        form_group: form_group,
+        group_names: group_names,
+        field_start: field_start,
+        field_count: field_count,
+        field_name: field_name,
+        field_kind: field_kind,
+        field_width: field_width,
+        field_scale: field_scale,
+        field_add: field_add,
+        field_zero_as: field_zero_as,
+        field_flags: field_flags,
+    }
+}

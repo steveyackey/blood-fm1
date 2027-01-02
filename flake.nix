@@ -74,6 +74,14 @@
             llvmPackages = pkgs.llvmPackages_22;
             pkgCacheHash = "sha256-qa67cSz+nZyAsBMG5qmvJ981swksDyNQp6AgsX27zNU=";
           };
+          gen = blood-nix.lib.${system}.mkBloodPackage {
+            pname = "fm1-gen";
+            version = "0.1.0";
+            src = ./.;
+            programs = [ { name = "gen"; entry = "gen.main"; } ];
+            llvmPackages = pkgs.llvmPackages_22;
+            pkgCacheHash = "sha256-qa67cSz+nZyAsBMG5qmvJ981swksDyNQp6AgsX27zNU=";
+          };
           firmware-blink = pkgs.stdenvNoCC.mkDerivation {
             pname = "fm1-firmware-blink";
             version = "0.1.0";
@@ -105,6 +113,7 @@
         in
         {
           default = fm1;
+          inherit gen;
           inherit firmware-blink;
           pi32v2-llvm = pi32v2Llvm system;
         }
