@@ -1,10 +1,11 @@
-# `lofi`: Step 5 FM-1 pad firmware with presets and safe boot
+# `lofi`: Step 7 FM-1 pad firmware (MIDI, chord, hold, drone, bed)
 
-Step 5 of the custom firmware plan
+Steps 5 and 7 of the custom firmware plan
 ([`docs/firmware/README.md`](../docs/firmware/README.md)).
 This workspace member joins `sound` and `fw` into a playable pad: 27 note
-keys, seven encoders, panel buttons, one main screen page, flash-stored user
-presets, safe boot/watchdog and safe/download screens. All audio and control
+keys, seven encoders, panel buttons, main + GLO pages, TRS MIDI input with
+clock follow, Hold/Chord/Drone modes, the Bed noise engine, MIDI-learned pad
+notes, flash-stored user presets, safe boot/watchdog and safe/download screens. All audio and control
 logic is single-precision `f32`, allocates nothing after startup, and runs
 the same code on the host and the FM-1.
 
@@ -13,7 +14,7 @@ the same code on the host and the FM-1.
 | File | Holds |
 | --- | --- |
 | `preset.blood` | Four built-in presets (`WARM PAD`, `TAPE PAD`, `DRY INIT`, `DEEP SPACE`), 16 user slots (`USER 01`..`USER 16`), macro names, fixed ASCII name helper |
-| `core.blood` | Pure `Core`: `sound.Engine` state, init/reset, macros, built-in + user presets, note/button/preset-browse save request, timestamped event queue, 128-frame block render, scope/peak/block counters, diagnostics values |
+| `core.blood` | Pure `Core`: `sound.Engine` + Bed state, init/reset, macros, presets, note/chord/hold/drone routing, MIDI byte parser and clock follow, pad map/learn, GLO settings/tuning, save request, event queue, block render, scope/peak/diagnostics values |
 | `fx.blood` | Local f32-only chorus/tape processing and tape configure over `sound` effect structs with u32 delay indices |
 | `math.blood` | Deterministic single-precision `exp2`, `note_hz` (65-entry table + interpolation) |
 | `pcm.blood` | Sign-extended 24-bit ALNK word conversion and 16-bit WAV sample conversion shared with `lofi_render` |
@@ -22,7 +23,9 @@ the same code on the host and the FM-1.
 | `main.blood` | `lofi.main.entry` (`@export("fw_entry")`): safe boot plan/watchdog, store load/save, panel scan, ALNK0 halves, UI scheduler, diagnostics |
 | `probe_store.blood`, `probe_safe.blood` | Small emulator test firmware entries (`lofi.probe_store.entry`, `lofi.probe_safe.entry`) used only by `emulator_step5_check.sh` |
 | `core_tests.blood`, `font_tests.blood`, `pcm_tests.blood` | Host tests for the pure modules |
-| `parity_check.sh` | Builds and runs the device parity script, renders the host WAV, compares bytes |
+| `parity_check.sh` | Step 5 device/host parity script (105 blocks) |
+| `step7_parity_check.sh` | Step 7 device/host parity script (progression + MIDI + clock + GLO repeatable) |
+| `emulator_step7_check.sh` | Step 7 emulator verification: MIDI note/chord, hold, drone loop, bed, pad learn, clock, GLO, worst block |
 | `emulator_step5_check.sh` | Builds lofi + probes and verifies flash-cut old/new survival, reboot load, lofi SAVE, two-failed-start safe mode, safe/download screens |
 
 `lofi_render/` is a separate host-only workspace member that renders a block
@@ -42,7 +45,15 @@ script with the same `lofi.core.Core` and writes a WAV byte-compatible with
 | SAVE (control 9) | Request a flash save: `SAVE: WAIT` until no held/active voices, then save to the selected user slot or next free slot (`SAVE: OK`), `SAVE: FULL` if 16 slots are used, `SAVE: FAIL` on flash/JEDEC/verify error |
 | HOME (control 8) | Clear status to `HOME` and leave preset browse |
 | Master pot (ADC channel 4) | Read periodically and shown on screen as `POT nnn`; does not change audio |
-| Other buttons | Ignored |
+| SEL (control 3) | Toggle Hold (latch chord across key release; new gesture replaces) |
+| ENV (control 4) | Toggle Chord (one key plays scale chord) |
+| LFO (control 5) | Toggle Drone (sustain + bar-locked movement loop) |
+| GLO (control 7) | Toggle GLO page; encoders edit channel/tune/velocity/repeat/clock/scale/bed type |
+| ARP (control 10) | Cycle chord type TRI / 7TH / 9TH |
+| SEQ (control 11) | Cycle drone loop 1 / 2 / 4 / 8 bars (realigns to bar 0) |
+| REC (control 13) | Arm one-shot pad-note MIDI learn (next MIDI note captures root/chord snapshot) |
+| MIDI in (UART1) | Notes/CC/clock/start/stop; see docs/firmware/lofi.md for CC map and channel filter |
+| Other buttons (OCT-/OCT+) | Ignored |
 
 Controls are sampled by `fw.panel.Panel.scan` and applied **only at 128-frame
 audio block boundaries**: key down/up compares the current key mask to the
@@ -194,7 +205,8 @@ blood run lofi_render.main -- --out build/lofi --name lofi_host_parity --blocks 
 ```
 
 Both paths use `lofi.core.Core` with `sound.SAMPLE_RATE = 44117.6 Hz`,
-`repeatable = true`, seed `20270102`, 128-frame blocks, the same macro/note
+`firmware_config()` (`repeatable = false` by default; toggled in GLO or with
+host script `B:repeat:1`), seed `20270102`, 128-frame blocks, the same macro/note
 commands at block starts, and the same `lofi.pcm` 24→16-bit conversion. The
 device WAV is written by `fm1 audio --wav` from the captured ALNK0 words; the
 host WAV header and conversion match it byte for byte. Flash store code is
@@ -212,9 +224,10 @@ render boundaries (`ms = (enable + (b - 1.5) * 696320) / 240000` at the
 emulator's compat-240 clock, where 128 frames = 696,320 cycles), runs 300 ms,
 renders the host WAV with the captured block count, and `cmp`s them.
 
-Observed: 105 blocks, `13f1c498e7956ec0134aa170f41c4597d1d0a2c82fa515c2ef65b97854d1b0b4`
+Observed after Step 7: 105 blocks, `79fff44f24bb39d7c128ff3435b6693f8967e363eb30f7d00dc2a96b8b41eb02`
 for both `build/lofi/lofi_device_parity.wav` and
-`build/lofi/lofi_host_parity.wav` (identical), also after Step 5.
+`build/lofi/lofi_host_parity.wav` (identical). The Step 7 parity script adds
+the new features and reports `3bed1a6915a66df0e9db04b5fa28030527843c9eb695dd50562636ac7d6af8fb`.
 
 ## Budgets and measurements
 
@@ -224,15 +237,15 @@ Measured in the emulator (`compat-240`: one CPU instruction = one cycle; the
 
 | Item | Measured | Budget |
 | --- | ---: | ---: |
-| Worst engine render per 128-frame block | 282,890 cycles (30.47% at 320 MHz) | — |
-| Worst full refill (controls + render + PCM write) | 292,914 cycles (31.55% at 320 MHz) | 35% = 324,950 |
+| Worst engine render per 128-frame block (12 keys + bed + drone) | 292,435 cycles (31.50% at 320 MHz) | — |
+| Worst full refill (controls + render + PCM write) | 311,500 cycles (33.55% at 320 MHz) | 35% = 324,950 |
 | Peak active voices | 12 | 12-slot pool |
 | Audio dropouts / halves | 0 / 170 | 0 |
 | Peak audio level (12 voices) | 0.6242 | ≤ 1 |
-| App `.bin` | 38,892 B | 400 KB |
-| `.elf` text / data / bss | 38,876 / 0 / 2,264 B | — |
-| `.fwsc` package | 58,388 B | (contains app + package overhead) |
-| Stack: entry frame / `Core.new` transient | 88,744 B / 85,676 B (peak ~174 KB stack plus ~24 KB fixed DMA/screen; safe state is below at `0x01C1F000`) | 400 KB including stacks/delay lines |
+| App `.bin` | 56,612 B | 400 KB |
+| `.elf` text / data / bss | 56,596 / 0 / 2,264 B | — |
+| `.fwsc` package | 74,772 B | (contains app + package overhead) |
+| Stack: entry frame / `Core.new` transient | 89,820 B / 86,276 B (peak ~176 KB stack plus ~24 KB fixed DMA/screen; safe state is below at `0x01C1F000`) | 400 KB including stacks/delay lines |
 | Double-precision / soft-float helpers in linked program | none (`pi32v2-nm` finds no `__adddf3`, `__muldf3`, `__addsf3`, `__fixuns*`, `__floatundi*`, or `std.f32` helpers) | none |
 | Allocation after startup | none (no `malloc`/`__blood_wasm_alloc` call; runtime `free`/string helper remains linked from string ABI, but no allocation path is called) | none |
 
@@ -271,10 +284,12 @@ matches `sound.Engine.render` closely (dry and wet host tests compare it to
 Commands and results from the final build (`/tmp/fm1-lofi`, `/tmp/fm1-step5`):
 
 - **Parity**: `sh lofi/parity_check.sh` → 105 blocks, byte-identical WAVs,
-  SHA-256 `13f1c498e7956ec0134aa170f41c4597d1d0a2c82fa515c2ef65b97854d1b0b4`.
-- **Worst block**: 12-key chord at 0 ms, 500 ms run → peak voices 12,
-  worst refill 292,914 cycles (31.55%), worst engine 282,890 (30.47%),
-  dropouts 0, peak 0.6242.
+  SHA-256 `79fff44f24bb39d7c128ff3435b6693f8967e363eb30f7d00dc2a96b8b41eb02`;
+  `sh lofi/step7_parity_check.sh` → 226 blocks, SHA-256
+  `3bed1a6915a66df0e9db04b5fa28030527843c9eb695dd50562636ac7d6af8fb`.
+- **Worst block (Step 7)**: 12 keys + bed level 1 + drone + effects → peak
+  voices 12, worst refill 311,500 cycles (33.55%), worst engine 292,435
+  (31.50%), dropouts 0, peak 0.5161; repeatable ON worst 317,142 (34.16%).
 - **Presets/flash**: `lofi SAVE` saved `USER 01`, count 5, seq 1/2; second
   save with `FM1_FLASH_CUT=6` failed verification and kept old seq 1;
   `probe_store` cuts ops 1..5 kept old preset through soft reset and reload,
@@ -290,16 +305,42 @@ Commands and results from the final build (`/tmp/fm1-lofi`, `/tmp/fm1-step5`):
   user preset browsing/targets/readiness; full workspace tests pass.
 - `blood check` ok; `blood lint` 0 findings.
 
+## Step 7 features and verification
+
+- **Hold/Chord/Drone**: ENV toggles chord (TRI/7TH/9TH with ARP; scale
+  MAJ/MIN/SUS/PNT in GLO), SEL toggles hold, LFO toggles drone; SEQ cycles
+  drone bars 1/2/4/8. Hold latches notes until a new key gesture or hold off;
+  drone auto-starts the last root if idle, ignores note-up, realigns to bar 0
+  and locks chorus/tape/bed modulation rates and noise restarts to the loop.
+- **Bed**: five seeded noise textures (VINYL/RAIN/HISS/ROOM/WIND) on the Bed
+  macro, wet chain only; dry bypass excludes it. GLO encoder 6 selects type.
+- **MIDI**: `fw.midi` UART1 ring polled at block boundaries; parser handles
+  note on/off, running status, channel filter, CC 1/74/64/120/123, clock and
+  transport, ignores SysEx. Clock follow averages 24 pulse intervals (24
+  ppqn); Start resets bar/beat and pulse count.
+- **GLO page**: channel (0=OMNI..16), tuning cents +-100, velocity
+  FIXED/MIDI, repeatable ON/OFF, clock INT/MIDI, chord scale, bed type.
+  Repeatable is off by default; toggle resets seeded phases/noise per note.
+- **Pad learn**: REC arms; next MIDI note stores a 16-entry map snapshot
+  (root + chord on/off/type/scale) and is consumed; mapping is RAM-only.
+- **Parity**: `sh lofi/step7_parity_check.sh` renders the new scripted
+  sequence (GLO repeatable via encoder, TAPE PAD bed, chord, hold, drone,
+  MIDI notes, Start + clocks) byte-identically on device/host (SHA-256
+  `3bed1a6915a66df0e9db04b5fa28030527843c9eb695dd50562636ac7d6af8fb`).
+  `sh lofi/emulator_step7_check.sh` checks all Step 7 metrics and writes
+  WAVs under `build/lofi/step7_*.wav`. Worst 12-voice + bed + drone block is
+  311,500 cycles = 33.55% at 320 MHz (35% limit; repeatable-on 34.16%).
+  Details, hashes and limits: [`docs/firmware/lofi.md`](../docs/firmware/lofi.md).
+
 ## Remaining work
 
 - Real-hardware validation: flash erase/program with interrupts off and both
   chips, P33 watchdog/reset, retained RAM across reset and bootloader RAM use,
   download marker / ROM download mode, panel key polarity at boot, and screen
   timing.
-- Step 7: MIDI in, clock, hold, chord, drone, bed engine, GLO page and
-  repeatable/dry/tuning options; `fw.midi` is not wired yet, note keys are the
-  only note source. Device boots in deterministic repeatable seed mode solely
-  for host/device parity.
+- Step 7 is implemented and emulator-verified; real TRS MIDI wiring, clock
+  jitter and MPC pad note numbers still need a hardware session. GLO settings
+  are runtime-only (not stored in presets).
 - Master pot is displayed but not applied to audio yet; keys are fixed
   velocity (no velocity/pressure).
 - One main page only: EDIT/FX/ENV/LFO/GLO pages from the plan come later.

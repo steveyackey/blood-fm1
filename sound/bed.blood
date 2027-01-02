@@ -1,0 +1,191 @@
+// `bed`: a noise/texture source that runs under any engine.
+//
+// Five deterministic seeded textures using filtered xorshift noise and random
+// impulses: vinyl crackle, rain, hiss, room tone and wind. Fixed state only,
+// no allocation, single precision f32. The Bed level is driven by macro 6
+// (Bed) and is mixed into the wet chain before chorus/tape/reverb; dry bypass
+// excludes it like the rest of the effects chain.
+
+namespace sound
+
+pub const BED_VINYL: u8 = 0u8
+pub const BED_RAIN: u8 = 1u8
+pub const BED_HISS: u8 = 2u8
+pub const BED_ROOM: u8 = 3u8
+pub const BED_WIND: u8 = 4u8
+pub const BED_KIND_COUNT: u8 = 5u8
+pub const BED_MASTER: f32 = 0.42f32
+
+@derive(Copy)
+pub struct Bed {
+    pub kind: u8
+    pub level: f32
+    pub gain: f32
+    pub rate: f32
+    pub seed: u64
+    pub repeatable: bool
+    pub s: u32
+    pub lp_l: f32
+    pub lp_r: f32
+    pub crack_l: f32
+    pub crack_r: f32
+    pub wind_phase: f32
+    pub wind_inc: f32
+}
+
+pub fn Bed.new() -> Bed {
+    Bed {
+        kind: BED_VINYL
+        level: 0.0f32
+        gain: 0.0f32
+        rate: SAMPLE_RATE
+        seed: 0x9E3779B97F4A7C15u64
+        repeatable: false
+        s: 0xBED0001u32
+        lp_l: 0.0f32
+        lp_r: 0.0f32
+        crack_l: 0.0f32
+        crack_r: 0.0f32
+        wind_phase: 0.0f32
+        wind_inc: 0.11f32 / SAMPLE_RATE
+    }
+}
+
+pub fn Bed.set_kind(mut b: Bed, kind: u8) {
+    b.kind = if kind >= BED_KIND_COUNT { BED_KIND_COUNT - 1u8 } else { kind }
+    b.lp_l = 0.0f32
+    b.lp_r = 0.0f32
+    b.crack_l = 0.0f32
+    b.crack_r = 0.0f32
+}
+
+pub fn Bed.configure(mut b: Bed, level: f32, rate: f32) {
+    b.level = clamp01(finite_f32(level))
+    b.gain = b.level * BED_MASTER
+    let r: f32 = clamp_f32(finite_f32(rate), 8000.0f32, 48000.0f32)
+    b.rate = r
+    b.wind_inc = 0.11f32 / r
+}
+
+/// Full reset of noise state from seed. Repeatable note retakes and drone
+/// loop boundaries restart from the same seed.
+pub fn Bed.reset(mut b: Bed, seed: u64, repeatable: bool) {
+    b.seed = seed
+    b.repeatable = repeatable
+    b.restart(seed)
+}
+
+@overflow(wrap)
+fn bed_xor32(x: u32) -> u32 {
+    let y: u32 = x ^ (x << 13u32)
+    let z: u32 = y ^ (y >> 17u32)
+    z ^ (z << 5u32)
+}
+
+@inline
+fn bed_noise32(u: u32) -> f32 {
+    u.to_f32() * (2.0f32 / 65536.0f32) - 1.0f32
+}
+
+@inline
+fn bed_impulse32(u: u32) -> f32 {
+    let bits: u32 = (u >> 4u32) & 0x7FFu32
+    let amp: f32 = bits.to_f32() * (1.0f32 / 2048.0f32)
+    if ((u >> 15u32) & 1u32) != 0u32 { amp } else { -amp }
+}
+
+pub fn Bed.restart(mut b: Bed, seed: u64) {
+    let hs: u32 = (mix64(seed ^ 0xBED0001u64) >> 32u64).to_u32()
+    b.s = (hs | 1u32) & 0xFFFFFFFFu32
+    b.lp_l = 0.0f32
+    b.lp_r = 0.0f32
+    b.crack_l = 0.0f32
+    b.crack_r = 0.0f32
+    b.wind_phase = phase_from_seed(seed, 90u8, 0u8)
+}
+
+/// Render one stereo sample pair scaled by the Bed level. Returns (0,0) when
+/// the level is zero (and does not advance the noise state then).
+pub fn Bed.process(mut b: Bed) -> (f32, f32) {
+    if b.gain <= 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let u: u32 = bed_xor32(b.s)
+    b.s = u
+    let nl: f32 = bed_noise32(u >> 16u32)
+    let nr: f32 = bed_noise32(u & 0xFFFFu32)
+    let sig_l: f32 = 0.0f32
+    let sig_r: f32 = 0.0f32
+    if b.kind == BED_VINYL {
+        // Soft surface noise plus sparse decaying crackle impulses.
+        b.lp_l = b.lp_l + 0.28f32 * (nl - b.lp_l)
+        b.lp_r = b.lp_r + 0.28f32 * (nr - b.lp_r)
+        if (u & 0x7FFu32) == 0u32 {
+            b.crack_l = bed_impulse32(u >> 16u32) * 0.9f32
+        }
+        if ((u >> 11u32) & 0x7FFu32) == 0u32 {
+            b.crack_r = bed_impulse32(u) * 0.9f32
+        }
+        let cl: f32 = b.crack_l
+        let cr: f32 = b.crack_r
+        b.crack_l = cl * 0.994f32
+        b.crack_r = cr * 0.994f32
+        sig_l = b.lp_l * 0.22f32 + cl * 0.70f32
+        sig_r = b.lp_r * 0.22f32 + cr * 0.70f32
+    } else if b.kind == BED_RAIN {
+        // Broadband rain: softened highs with a little low body and slow drift.
+        b.lp_l = b.lp_l + 0.35f32 * (nl - b.lp_l)
+        b.lp_r = b.lp_r + 0.35f32 * (nr - b.lp_r)
+        let lfo: f32 = 0.85f32 + 0.15f32 * lfo_sin(b.wind_phase)
+        sig_l = (b.lp_l * 0.30f32 + (nl - b.lp_l) * 0.16f32) * lfo
+        sig_r = (b.lp_r * 0.30f32 + (nr - b.lp_r) * 0.16f32) * lfo
+        b.wind_phase = advance_bed01(b.wind_phase, b.wind_inc)
+    } else if b.kind == BED_HISS {
+        // Bright high-passed tape/air hiss.
+        b.lp_l = b.lp_l + 0.11f32 * (nl - b.lp_l)
+        b.lp_r = b.lp_r + 0.11f32 * (nr - b.lp_r)
+        sig_l = (nl - b.lp_l) * 0.34f32
+        sig_r = (nr - b.lp_r) * 0.34f32
+    } else if b.kind == BED_ROOM {
+        // Low room tone with a touch of air.
+        b.lp_l = b.lp_l + 0.035f32 * (nl - b.lp_l)
+        b.lp_r = b.lp_r + 0.035f32 * (nr - b.lp_r)
+        let lfo: f32 = 0.90f32 + 0.10f32 * lfo_sin(b.wind_phase)
+        sig_l = (b.lp_l * 1.55f32 + nl * 0.035f32) * lfo
+        sig_r = (b.lp_r * 1.55f32 + nr * 0.035f32) * lfo
+        b.wind_phase = advance_bed01(b.wind_phase, b.wind_inc)
+    } else {
+        // Wind: slowly swept low-pass with breathing amplitude, stereo phase.
+        let lfo_l: f32 = 0.5f32 + 0.5f32 * lfo_sin(b.wind_phase)
+        let lfo_r: f32 = 0.5f32 + 0.5f32 * lfo_sin(b.wind_phase + 0.17f32)
+        let a_l: f32 = 0.015f32 + 0.075f32 * lfo_l
+        let a_r: f32 = 0.015f32 + 0.075f32 * lfo_r
+        b.lp_l = b.lp_l + a_l * (nl - b.lp_l)
+        b.lp_r = b.lp_r + a_r * (nr - b.lp_r)
+        sig_l = b.lp_l * (1.1f32 + 0.7f32 * lfo_l)
+        sig_r = b.lp_r * (1.1f32 + 0.7f32 * lfo_r)
+        b.wind_phase = advance_bed01(b.wind_phase, b.wind_inc)
+    }
+    let g: f32 = b.gain
+    (sig_l * g, sig_r * g)
+}
+
+@inline
+fn advance_bed01(p: f32, inc: f32) -> f32 {
+    let n: f32 = p + inc
+    if n >= 1.0f32 { n - 1.0f32 } else { n }
+}
+
+pub fn bed_kind_name(kind: u8) -> str {
+    if kind == BED_RAIN {
+        "RAIN"
+    } else if kind == BED_HISS {
+        "HISS"
+    } else if kind == BED_ROOM {
+        "ROOM"
+    } else if kind == BED_WIND {
+        "WIND"
+    } else {
+        "VINYL"
+    }
+}

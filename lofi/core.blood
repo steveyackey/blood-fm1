@@ -1,11 +1,12 @@
-// Pure lofi application core: pad engine state, presets, controls, scope and
-// block rendering. No hardware access and no allocation after init, so the
-// same code runs in the FM-1 firmware and in the host renderer.
+// Pure lofi application core: pad + bed engine state, presets, controls,
+// hold/chord/drone, MIDI input/clock, pad map, scope and block rendering.
+// No hardware access and no allocation after init, so the same code runs in
+// the FM-1 firmware and in the host renderer.
 //
-// `sound.Engine` holds the voice pool, voices, effects, event queue, macro
-// values and clock. This module keeps sound's public note_on/note_off and DSP
-// components, but initializes/sets macros/renders directly instead of calling
-// `Engine.init`/`Engine.set_macro`/`Engine.render`: those reference
+// `sound.Engine` holds the voice pool, voices, effects, bed, event queue,
+// macro values and clock. This module keeps sound's public note_on/note_off
+// and DSP components, but initializes/sets macros/renders directly instead of
+// calling `Engine.init`/`Engine.set_macro`/`Engine.render`: those reference
 // `sound.Tape.configure`, whose `std.f32.exp` pulls the f64 slow path and
 // compiler-rt double helpers into the linked firmware. The tape cutoff here
 // uses the same formula with `std.f32.exp2` (single precision only).
@@ -31,19 +32,80 @@ pub const STATUS_HOME: u32 = 6u32
 pub const STATUS_SAVE_OK: u32 = 7u32
 pub const STATUS_SAVE_FULL: u32 = 8u32
 pub const STATUS_SAVE_FAIL: u32 = 9u32
+pub const STATUS_GLO: u32 = 10u32
+pub const STATUS_HOLD: u32 = 11u32
+pub const STATUS_CHORD: u32 = 12u32
+pub const STATUS_DRONE: u32 = 13u32
+pub const STATUS_BARS: u32 = 14u32
+pub const STATUS_REPEAT: u32 = 15u32
+pub const STATUS_CLOCK: u32 = 16u32
+pub const STATUS_PAD_LEARN: u32 = 17u32
+pub const STATUS_PAD_LEARNED: u32 = 18u32
+pub const STATUS_CHORD_TYPE: u32 = 19u32
+pub const STATUS_SCALE: u32 = 20u32
+pub const STATUS_BED_TYPE: u32 = 21u32
+pub const STATUS_TUNE: u32 = 22u32
+pub const STATUS_VEL: u32 = 23u32
 
 // Panel button control numbers (same numbering as fw.panel/board).
 pub const BTN_FX: u8 = 2u8
+pub const BTN_HOLD: u8 = 3u8
+pub const BTN_CHORD: u8 = 4u8
+pub const BTN_DRONE: u8 = 5u8
 pub const BTN_EDIT: u8 = 6u8
+pub const BTN_GLO: u8 = 7u8
 pub const BTN_HOME: u8 = 8u8
 pub const BTN_SAVE: u8 = 9u8
+pub const BTN_CHORD_TYPE: u8 = 10u8
+pub const BTN_DRONE_BARS: u8 = 11u8
 pub const BTN_PLAY: u8 = 12u8
+pub const BTN_PAD_LEARN: u8 = 13u8
+
+pub const CH_TRI: u8 = 0u8
+pub const CH_7TH: u8 = 1u8
+pub const CH_9TH: u8 = 2u8
+pub const CH_TYPE_COUNT: u8 = 3u8
+
+pub const CH_SCALE_MAJ: u8 = 0u8
+pub const CH_SCALE_MIN: u8 = 1u8
+pub const CH_SCALE_SUS: u8 = 2u8
+pub const CH_SCALE_PENT: u8 = 3u8
+pub const CH_SCALE_COUNT: u8 = 4u8
+
+pub const MAX_PAD_MAP: u32 = 16u32
+
+const SCALE_MAJ: [u8; 5] = [0u8, 4u8, 7u8, 11u8, 14u8]
+const SCALE_MIN: [u8; 5] = [0u8, 3u8, 7u8, 10u8, 14u8]
+const SCALE_SUS: [u8; 5] = [0u8, 5u8, 7u8, 10u8, 14u8]
+const SCALE_PENT: [u8; 5] = [0u8, 2u8, 7u8, 9u8, 12u8]
 
 pub const BLOCK_FRAMES: u64 = 128u64
 pub const FIRMWARE_SEED: u64 = 20270102u64
 
+@derive(Copy)
+pub struct PadEntry {
+    pub used: bool
+    pub input_note: u8
+    pub root: u8
+    pub chord: bool
+    pub chord_type: u8
+    pub scale: u8
+}
+
+pub fn PadEntry.empty() -> PadEntry {
+    PadEntry {
+        used: false
+        input_note: 0u8
+        root: 0u8
+        chord: false
+        chord_type: CH_TRI
+        scale: CH_SCALE_MAJ
+    }
+}
+
 pub struct Core {
     pub engine: sound.Engine
+    pub voice_vel: [f32; 12]
     pub preset_index: u32
     pub dry: bool
     pub status: u32
@@ -56,12 +118,64 @@ pub struct Core {
     pub user: [lofi.preset.UserPreset; 16]
     pub preset_browse: bool
     pub save_requested: bool
+    // Pages and performance modes.
+    pub page: u8
+    pub hold: bool
+    pub chord_enabled: bool
+    pub chord_type: u8
+    pub chord_scale: u8
+    pub drone: bool
+    pub drone_bars: u32
+    pub drone_loops: u32
+    pub drone_phase: f32
+    // GLO settings.
+    pub midi_channel: u8
+    pub tuning_cents: f32
+    pub tune_ratio: f32
+    pub tone_base: f32
+    pub velocity_follow: bool
+    pub clock_follow: bool
+    pub bed_type: u8
+    pub midi_bpm: f32
+    // Pad map and learn.
+    pub pads: [lofi.core.PadEntry; 16]
+    pub pad_next: u32
+    pub pad_learn: bool
+    pub pad_learn_count: u32
+    // Active input tracking (physical keys and sounding/latched inputs).
+    pub physical: [u64; 2]
+    pub sounding: [u64; 2]
+    pub key_root: [u8; 128]
+    pub key_is_chord: [u8; 128]
+    pub key_chord: [u8; 128]
+    pub key_scale: [u8; 128]
+    pub last_root: u8
+    // MIDI byte parser state.
+    pub midi_status: u8
+    pub midi_have_status: bool
+    pub midi_sysex: bool
+    pub midi_expected: u8
+    pub midi_len: u8
+    pub midi_data0: u8
+    pub midi_data1: u8
+    pub midi_bytes: u32
+    // MIDI clock follow.
+    pub clock_have_last: bool
+    pub clock_last_sample: u64
+    pub clock_deltas: [u32; 24]
+    pub clock_delta_sum: u32
+    pub clock_delta_head: u32
+    pub clock_delta_count: u32
+    pub clock_running: bool
+    pub clock_pulse_pos: u32
 }
 
 @inline(never)
 pub fn Core.new() -> Core {
+    let pe: lofi.core.PadEntry = lofi.core.PadEntry.empty()
     Core {
         engine: sound.Engine.new()
+        voice_vel: [1.0f32; 12]
         preset_index: 0u32
         dry: false
         status: STATUS_READY
@@ -74,14 +188,59 @@ pub fn Core.new() -> Core {
         user: [lofi.preset.UserPreset.empty(); 16]
         preset_browse: false
         save_requested: false
+        page: 0u8
+        hold: false
+        chord_enabled: false
+        chord_type: CH_TRI
+        chord_scale: CH_SCALE_MAJ
+        drone: false
+        drone_bars: 1u32
+        drone_loops: 0u32
+        drone_phase: 0.0f32
+        midi_channel: 0u8
+        tuning_cents: 0.0f32
+        tune_ratio: 1.0f32
+        tone_base: 1.0f32
+        velocity_follow: false
+        clock_follow: true
+        bed_type: sound.BED_VINYL
+        midi_bpm: DEFAULT_BPM
+        pads: [pe; 16]
+        pad_next: 0u32
+        pad_learn: false
+        pad_learn_count: 0u32
+        physical: [0u64; 2]
+        sounding: [0u64; 2]
+        key_root: [0u8; 128]
+        key_is_chord: [0u8; 128]
+        key_chord: [0u8; 128]
+        key_scale: [0u8; 128]
+        last_root: 60u8
+        midi_status: 0u8
+        midi_have_status: false
+        midi_sysex: false
+        midi_expected: 0u8
+        midi_len: 0u8
+        midi_data0: 0u8
+        midi_data1: 0u8
+        midi_bytes: 0u32
+        clock_have_last: false
+        clock_last_sample: 0u64
+        clock_deltas: [0u32; 24]
+        clock_delta_sum: 0u32
+        clock_delta_head: 0u32
+        clock_delta_count: 0u32
+        clock_running: false
+        clock_pulse_pos: 0u32
     }
 }
 
-/// Deterministic config used by the firmware and host renderer.
+/// Deterministic config used by the firmware and host renderer. Repeatable is
+/// off by default (retakes drift); toggle it on in GLO to lock retakes.
 pub fn firmware_config() -> sound.Config {
     sound.Config {
         sample_rate: sound.SAMPLE_RATE
-        repeatable: true
+        repeatable: false
         seed: FIRMWARE_SEED
     }
 }
@@ -93,6 +252,9 @@ pub fn Core.init(mut c: Core, cfg: sound.Config) {
     c.engine.repeatable = cfg.repeatable
     c.engine.seed = seed
     c.engine.pool.reset()
+    for i in 0..12u64 {
+        c.voice_vel[i] = 1.0f32
+    }
     let v: sound.PadVoice = sound.PadVoice.zero()
     for i in 0..sound.MAX_VOICES {
         c.engine.voices[i] = v
@@ -103,6 +265,9 @@ pub fn Core.init(mut c: Core, cfg: sound.Config) {
     lofi.fx.tape_configure(mut c.engine.tape, sound.DEFAULT_MACROS[sound.MACRO_TAPE.to_u64()], rate)
     c.engine.reverb.reset()
     c.engine.reverb.configure(sound.DEFAULT_MACROS[sound.MACRO_SPACE.to_u64()], rate)
+    c.engine.bed.set_kind(sound.BED_VINYL)
+    c.engine.bed.reset(seed, cfg.repeatable)
+    c.engine.bed.configure(sound.DEFAULT_MACROS[sound.MACRO_BED.to_u64()], rate)
     c.engine.macros = sound.DEFAULT_MACROS
     c.engine.dry = false
     c.engine.sample_time = 0u64
@@ -137,6 +302,57 @@ pub fn Core.init(mut c: Core, cfg: sound.Config) {
     }
     c.preset_browse = false
     c.save_requested = false
+    c.page = 0u8
+    c.hold = false
+    c.chord_enabled = false
+    c.chord_type = CH_TRI
+    c.chord_scale = CH_SCALE_MAJ
+    c.drone = false
+    c.drone_bars = 1u32
+    c.drone_loops = 0u32
+    c.drone_phase = 0.0f32
+    c.midi_channel = 0u8
+    c.tuning_cents = 0.0f32
+    c.tune_ratio = 1.0f32
+    c.tone_base = 210.0f32 * lofi.math.exp2(sound.DEFAULT_MACROS[0] * 5.55f32)
+    c.velocity_follow = false
+    c.clock_follow = true
+    c.bed_type = sound.BED_VINYL
+    c.midi_bpm = DEFAULT_BPM
+    let pe: lofi.core.PadEntry = lofi.core.PadEntry.empty()
+    for i in 0..16u64 {
+        c.pads[i] = pe
+    }
+    c.pad_next = 0u32
+    c.pad_learn = false
+    c.pad_learn_count = 0u32
+    c.physical = [0u64; 2]
+    c.sounding = [0u64; 2]
+    for i in 0..128u64 {
+        c.key_root[i] = 0u8
+        c.key_is_chord[i] = 0u8
+        c.key_chord[i] = 0u8
+        c.key_scale[i] = 0u8
+    }
+    c.last_root = 60u8
+    c.midi_status = 0u8
+    c.midi_have_status = false
+    c.midi_sysex = false
+    c.midi_expected = 0u8
+    c.midi_len = 0u8
+    c.midi_data0 = 0u8
+    c.midi_data1 = 0u8
+    c.midi_bytes = 0u32
+    c.clock_have_last = false
+    c.clock_last_sample = 0u64
+    for i in 0..24u64 {
+        c.clock_deltas[i] = 0u32
+    }
+    c.clock_delta_sum = 0u32
+    c.clock_delta_head = 0u32
+    c.clock_delta_count = 0u32
+    c.clock_running = false
+    c.clock_pulse_pos = 0u32
 }
 
 const PAD_DETUNE_LO: f32 = 0.99539f32
@@ -147,10 +363,13 @@ const PAD_RES_K: f32 = 0.62f32
 const PAD_PI: f32 = 3.14159265f32
 const ENV_ATTACK_CODE: u8 = 1u8
 
-fn apply_voice_tone(mut c: Core, slot: u64, tone: f32) {
-    let t: f32 = sound.clamp01(tone)
-    let freq: f32 = lofi.math.note_hz(c.engine.voices[slot].note)
-    let base: f32 = 210.0f32 * lofi.math.exp2(t * 5.55f32)
+pub fn Core.tuning_ratio(c: Core) -> f32 {
+    c.tune_ratio
+}
+
+fn apply_voice_tone_freq(mut c: Core, slot: u64, tone: f32, freq: f32) {
+    let _t: f32 = tone
+    let base: f32 = c.tone_base
     let track: f32 = sound.clamp_f32(0.65f32 + 0.35f32 * (freq / 261.63f32), 0.55f32, 2.1f32)
     let max_c: f32 = c.engine.rate * 0.27f32
     let cutoff: f32 = sound.clamp_f32(base * track, 80.0f32, max_c)
@@ -162,6 +381,11 @@ fn apply_voice_tone(mut c: Core, slot: u64, tone: f32) {
     c.engine.voices[slot].a3 = g * (g * a1)
 }
 
+fn apply_voice_tone(mut c: Core, slot: u64, tone: f32) {
+    let freq: f32 = lofi.math.note_hz(c.engine.voices[slot].note) * c.tune_ratio
+    apply_voice_tone_freq(mut c, slot, tone, freq)
+}
+
 fn start_voice(
     mut c: Core,
     slot: u64,
@@ -171,8 +395,9 @@ fn start_voice(
     p0: f32,
     p1: f32,
     p2: f32,
+    vel_scale: f32,
 ) {
-    let freq: f32 = lofi.math.note_hz(note)
+    let freq: f32 = lofi.math.note_hz(note) * c.tune_ratio
     let base_inc: f32 = freq / c.engine.rate
     c.engine.voices[slot].note = note
     c.engine.voices[slot].inc0 = base_inc * PAD_DETUNE_LO
@@ -192,13 +417,15 @@ fn start_voice(
     c.engine.voices[slot].level = 0.0f32
     c.engine.voices[slot].stage = ENV_ATTACK_CODE
     c.engine.voices[slot].release_inc = 0.0f32
-    apply_voice_tone(mut c, slot, tone)
+    c.voice_vel[slot] = sound.clamp_f32(sound.finite_f32(vel_scale), 0.0f32, 1.0f32)
+    apply_voice_tone_freq(mut c, slot, tone, freq)
 }
 
 pub fn Core.set_macro(mut c: Core, index: u8, value: f32) {
     let v: f32 = sound.clamp01(sound.finite_f32(value))
     if index == sound.MACRO_TONE {
         c.engine.macros[sound.MACRO_TONE.to_u64()] = v
+        c.tone_base = 210.0f32 * lofi.math.exp2(v * 5.55f32)
         for i in 0..sound.MAX_VOICES {
             apply_voice_tone(mut c, i, v)
         }
@@ -217,6 +444,10 @@ pub fn Core.set_macro(mut c: Core, index: u8, value: f32) {
         c.engine.reverb.configure(v, c.engine.rate)
     } else if index == sound.MACRO_BED {
         c.engine.macros[sound.MACRO_BED.to_u64()] = v
+        c.engine.bed.configure(v, c.engine.rate)
+    }
+    if c.drone {
+        drone_set_rates(mut c)
     }
 }
 
@@ -237,13 +468,514 @@ pub fn Core.turn_macro(mut c: Core, index: u8, clicks: i32) {
     c.set_macro(index, next)
 }
 
-/// Encoders 0..6 map directly to macros 0..6 (Tone..Bed).
+pub fn Core.set_repeatable(mut c: Core, on: bool) {
+    c.engine.repeatable = on
+    if on {
+        c.engine.chorus.reset_phases(c.engine.seed)
+        c.engine.tape.reset_mod(c.engine.seed)
+        c.engine.bed.reset(c.engine.seed, true)
+    } else {
+        c.engine.bed.repeatable = false
+    }
+}
+
+pub fn Core.set_bed_type(mut c: Core, kind: u8) {
+    let k: u8 = if kind >= sound.BED_KIND_COUNT { sound.BED_KIND_COUNT - 1u8 } else { kind }
+    c.bed_type = k
+    c.engine.bed.set_kind(k)
+}
+
+
+pub fn Core.set_hold(mut c: Core, on: bool) {
+    set_hold_state(mut c, on)
+}
+
+pub fn Core.set_chord(mut c: Core, on: bool) {
+    c.chord_enabled = on
+}
+
+pub fn Core.set_chord_type(mut c: Core, chord_type: u8) {
+    c.chord_type = if chord_type >= CH_TYPE_COUNT { CH_TYPE_COUNT - 1u8 } else { chord_type }
+}
+
+pub fn Core.set_chord_scale(mut c: Core, scale: u8) {
+    c.chord_scale = if scale >= CH_SCALE_COUNT { CH_SCALE_COUNT - 1u8 } else { scale }
+}
+
+pub fn Core.set_drone(mut c: Core, on: bool) {
+    set_drone_state(mut c, on)
+}
+
+pub fn Core.set_drone_bars(mut c: Core, bars: u32) {
+    let b: u32 = if bars == 8u32 {
+        8u32
+    } else if bars == 4u32 {
+        4u32
+    } else if bars == 2u32 {
+        2u32
+    } else {
+        1u32
+    }
+    c.drone_bars = b
+    if c.drone {
+        drone_restart_align(mut c)
+    }
+}
+
+pub fn Core.set_midi_channel(mut c: Core, channel: u8) {
+    c.midi_channel = if channel > 16u8 { 16u8 } else { channel }
+}
+
+pub fn Core.set_velocity_follow(mut c: Core, on: bool) {
+    c.velocity_follow = on
+}
+
+pub fn Core.set_clock_follow(mut c: Core, on: bool) {
+    c.clock_follow = on
+}
+
+pub fn Core.set_pad_learn(mut c: Core, on: bool) {
+    c.pad_learn = on
+}
+
+pub fn Core.set_tuning(mut c: Core, cents: f32) {
+    c.tuning_cents = sound.clamp_f32(sound.finite_f32(cents), -100.0f32, 100.0f32)
+    c.tune_ratio = lofi.math.exp2(c.tuning_cents / 1200.0f32)
+    let tone: f32 = c.engine.macros[sound.MACRO_TONE.to_u64()]
+    for i in 0..sound.MAX_VOICES {
+        if !(c.engine.pool.slots[i].state is .Free) {
+            let note: u8 = c.engine.voices[i].note
+            let freq: f32 = lofi.math.note_hz(note) * c.tune_ratio
+            let base_inc: f32 = freq / c.engine.rate
+            c.engine.voices[i].inc0 = base_inc * PAD_DETUNE_LO
+            c.engine.voices[i].inc1 = base_inc
+            c.engine.voices[i].inc2 = base_inc * PAD_DETUNE_HI
+            apply_voice_tone_freq(mut c, i, tone, freq)
+        }
+    }
+}
+
+pub fn chord_type_name(t: u8) -> str {
+    if t == CH_7TH {
+        "7TH"
+    } else if t == CH_9TH {
+        "9TH"
+    } else {
+        "TRI"
+    }
+}
+
+pub fn chord_scale_name(s: u8) -> str {
+    if s == CH_SCALE_MIN {
+        "MIN"
+    } else if s == CH_SCALE_SUS {
+        "SUS"
+    } else if s == CH_SCALE_PENT {
+        "PNT"
+    } else {
+        "MAJ"
+    }
+}
+
+fn chord_interval(scale: u8, i: u64) -> u8 {
+    if scale == CH_SCALE_MIN {
+        SCALE_MIN[i]
+    } else if scale == CH_SCALE_SUS {
+        SCALE_SUS[i]
+    } else if scale == CH_SCALE_PENT {
+        SCALE_PENT[i]
+    } else {
+        SCALE_MAJ[i]
+    }
+}
+
+/// Build the chord for `root` in the chosen scale/type. Returns up to five
+/// MIDI notes and the count (notes above 127 are dropped).
+pub fn chord_notes(root: u8, chord_type: u8, scale: u8) -> ([u8; 5], u64) {
+    let count: u64 = if chord_type == CH_7TH {
+        4u64
+    } else if chord_type == CH_9TH {
+        5u64
+    } else {
+        3u64
+    }
+    let out: [u8; 5] = [root, root, root, root, root]
+    let n: u64 = 0u64
+    for i in 0..count {
+        let iv: u8 = chord_interval(scale, i)
+        let sum: u32 = root.to_u32() + iv.to_u32()
+        if sum <= 127u32 {
+            out[n] = sum.to_u8()
+            n += 1u64
+        }
+    }
+    (out, n)
+}
+
+@inline
+fn bit_get(bits: [u64; 2], note: u8) -> bool {
+    let idx: u64 = (note / 64u8).to_u64()
+    let shift: u64 = (note % 64u8).to_u64()
+    (bits[idx] & (1u64 << shift)) != 0u64
+}
+
+fn set_bit(mut c: Core, which: u8, note: u8, on: bool) {
+    let idx: u64 = (note / 64u8).to_u64()
+    let shift: u64 = (note % 64u8).to_u64()
+    let bit: u64 = 1u64 << shift
+    if which == 0u8 {
+        if on {
+            c.physical[idx] = c.physical[idx] | bit
+        } else {
+            c.physical[idx] = c.physical[idx] & (0xFFFFFFFFFFFFFFFFu64 ^ bit)
+        }
+    } else {
+        if on {
+            c.sounding[idx] = c.sounding[idx] | bit
+        } else {
+            c.sounding[idx] = c.sounding[idx] & (0xFFFFFFFFFFFFFFFFu64 ^ bit)
+        }
+    }
+}
+
+@inline
+fn has_physical(c: Core) -> bool {
+    (c.physical[0] | c.physical[1]) != 0u64
+}
+
+fn release_input(mut c: Core, input: u8) {
+    if !bit_get(c.sounding, input) {
+        return
+    }
+    let idx: u64 = input.to_u64()
+    let root: u8 = c.key_root[idx]
+    let use_chord: bool = c.key_is_chord[idx] != 0u8
+    if use_chord {
+        let res: ([u8; 5], u64) = chord_notes(root, c.key_chord[idx], c.key_scale[idx])
+        let notes: [u8; 5] = res.0
+        let count: u64 = res.1
+        for i in 0..count {
+            let _ = c.engine.note_off(notes[i])
+        }
+    } else {
+        let _ = c.engine.note_off(root)
+    }
+    set_bit(mut c, 1u8, input, false)
+}
+
+fn release_all_sounding(mut c: Core) {
+    for i in 0..128u64 {
+        let n: u8 = i.to_u8()
+        if bit_get(c.sounding, n) {
+            release_input(mut c, n)
+        }
+    }
+}
+
+fn release_latched(mut c: Core) {
+    for i in 0..128u64 {
+        let n: u8 = i.to_u8()
+        if bit_get(c.sounding, n) && !bit_get(c.physical, n) {
+            release_input(mut c, n)
+        }
+    }
+}
+
+fn set_hold_state(mut c: Core, on: bool) {
+    if c.hold == on {
+        return
+    }
+    c.hold = on
+    if !on {
+        release_latched(mut c)
+    }
+}
+
+fn start_auto_drone(mut c: Core) {
+    let root: u8 = if c.last_root != 0u8 {
+        c.last_root
+    } else if c.last_note != 0u8 {
+        c.last_note
+    } else {
+        60u8
+    }
+    let _ = trigger_resolved(mut c, root, root, c.chord_enabled, c.chord_type, c.chord_scale, 127u8, 0u8)
+}
+
+fn drone_set_rates(mut c: Core) {
+    let bars: f32 = if c.drone_bars == 0u32 { 1.0f32 } else { c.drone_bars.to_f32() }
+    let loop_inc: f32 = c.engine.bpm / (60.0f32 * c.engine.rate * 4.0f32 * bars)
+    c.engine.chorus.slow_inc = loop_inc
+    c.engine.chorus.fast_inc = loop_inc * 12.0f32
+    c.engine.tape.wow_inc = loop_inc
+    c.engine.tape.flut_inc1 = loop_inc * 12.0f32
+    c.engine.tape.flut_inc2 = loop_inc * 21.0f32
+    c.engine.bed.wind_inc = loop_inc
+}
+
+fn drone_zero_phases(mut c: Core) {
+    c.engine.chorus.phase_slow = 0.0f32
+    c.engine.chorus.phase_fast = 0.0f32
+    c.engine.tape.wow_phase = 0.0f32
+    c.engine.tape.flut_phase1 = 0.0f32
+    c.engine.tape.flut_phase2 = 0.0f32
+    c.engine.bed.wind_phase = 0.0f32
+}
+
+fn drone_restore_rates(mut c: Core) {
+    let rate: f32 = c.engine.rate
+    c.engine.chorus.configure(c.engine.macros[sound.MACRO_MOVEMENT.to_u64()], rate)
+    lofi.fx.tape_configure(mut c.engine.tape, c.engine.macros[sound.MACRO_TAPE.to_u64()], rate)
+    c.engine.bed.configure(c.engine.macros[sound.MACRO_BED.to_u64()], rate)
+}
+
+fn drone_restart_align(mut c: Core) {
+    c.engine.bar = 0u32
+    c.engine.beat = 0.0f32
+    c.drone_phase = 0.0f32
+    drone_zero_phases(mut c)
+    drone_set_rates(mut c)
+    c.engine.bed.restart(c.engine.seed)
+    c.engine.tape.reset_mod(c.engine.seed)
+}
+
+fn set_drone_state(mut c: Core, on: bool) {
+    if c.drone == on {
+        return
+    }
+    c.drone = on
+    if on {
+        drone_restart_align(mut c)
+        if c.engine.pool.active_count() == 0u64 {
+            start_auto_drone(mut c)
+        }
+    } else {
+        release_latched(mut c)
+        drone_restore_rates(mut c)
+    }
+}
+
+fn trigger_resolved(
+    mut c: Core,
+    input: u8,
+    root: u8,
+    use_chord: bool,
+    ctype: u8,
+    scale: u8,
+    velocity: u8,
+    flags: u8,
+) -> u64 {
+    let from_midi: bool = (flags & 1u8) != 0u8
+    let mark_physical: bool = (flags & 2u8) != 0u8
+    c.preset_browse = false
+    let holdish: bool = c.hold || c.drone
+    if holdish && !has_physical(c) {
+        release_all_sounding(mut c)
+    }
+    if bit_get(c.sounding, input) {
+        release_input(mut c, input)
+    }
+    if mark_physical {
+        set_bit(mut c, 0u8, input, true)
+    }
+    let idx: u64 = input.to_u64()
+    c.key_root[idx] = root
+    c.key_is_chord[idx] = if use_chord { 1u8 } else { 0u8 }
+    c.key_chord[idx] = ctype
+    c.key_scale[idx] = scale
+    set_bit(mut c, 1u8, input, true)
+    c.last_note = input
+    c.last_root = root
+    let vel_scale: f32 = if from_midi && c.velocity_follow {
+        sound.clamp_f32(velocity.to_f32() / 127.0f32, 0.0f32, 1.0f32)
+    } else {
+        1.0f32
+    }
+    if c.engine.repeatable {
+        c.engine.chorus.reset_phases(c.engine.seed)
+        c.engine.tape.reset_mod(c.engine.seed)
+        c.engine.bed.reset(c.engine.seed, true)
+    }
+    let notes_res: ([u8; 5], u64) = if use_chord {
+        chord_notes(root, ctype, scale)
+    } else {
+        ([root, root, root, root, root], 1u64)
+    }
+    let notes: [u8; 5] = notes_res.0
+    let count: u64 = notes_res.1
+    let tone: f32 = c.engine.macros[sound.MACRO_TONE.to_u64()]
+    let attack: f32 = c.engine.macros[sound.MACRO_ATTACK.to_u64()]
+    let first_slot: u64 = 0u64
+    for i in 0..count {
+        let note: u8 = notes[i]
+        let now: u64 = c.engine.sample_time
+        let al: (u64, bool) = c.engine.pool.allocate(note, now)
+        let slot: u64 = al.0
+        c.engine.last_stolen = al.1
+        let p0: f32 = 0.0f32
+        let p1: f32 = 0.0f32
+        let p2: f32 = 0.0f32
+        if c.engine.repeatable {
+            p0 = sound.phase_from_seed(c.engine.seed, note, 0u8)
+            p1 = sound.phase_from_seed(c.engine.seed, note, 1u8)
+            p2 = sound.phase_from_seed(c.engine.seed, note, 2u8)
+        } else {
+            p0 = c.engine.rng.unit()
+            p1 = c.engine.rng.unit()
+            p2 = c.engine.rng.unit()
+        }
+        start_voice(mut c, slot, note, tone, attack, p0, p1, p2, vel_scale)
+        if i == 0u64 {
+            first_slot = slot
+        }
+    }
+    first_slot
+}
+
+fn learn_pad_entry(mut c: Core, input_note: u8) {
+    let root: u8 = if c.last_root != 0u8 {
+        c.last_root
+    } else if c.last_note != 0u8 {
+        c.last_note
+    } else {
+        60u8
+    }
+    let entry: lofi.core.PadEntry = lofi.core.PadEntry {
+        used: true
+        input_note: input_note
+        root: root
+        chord: c.chord_enabled
+        chord_type: c.chord_type
+        scale: c.chord_scale
+    }
+    let slot: u32 = 16u32
+    let i: u32 = 0u32
+    while i < 16u32 {
+        if c.pads[i.to_u64()].used && c.pads[i.to_u64()].input_note == input_note {
+            slot = i
+            break
+        }
+        if slot == 16u32 && !c.pads[i.to_u64()].used {
+            slot = i
+        }
+        i += 1u32
+    }
+    if slot == 16u32 {
+        slot = c.pad_next % 16u32
+        c.pad_next = (c.pad_next + 1u32) % 16u32
+    }
+    c.pads[slot.to_u64()] = entry
+    c.pad_learn = false
+    c.pad_learn_count += 1u32
+    c.status = STATUS_PAD_LEARNED
+}
+
+/// Panel key note on (fixed velocity path).
+pub fn Core.note_on(mut c: Core, note: u8) -> u64 {
+    c.input_note_on(note, 127u8, false)
+}
+
+/// Input note on from panel or MIDI. Applies pad map, chord, hold/drone and
+/// optional MIDI velocity follow.
+pub fn Core.input_note_on(mut c: Core, note: u8, velocity: u8, from_midi: bool) -> u64 {
+    if from_midi && c.pad_learn {
+        learn_pad_entry(mut c, note)
+        return 0u64
+    }
+    let root: u8 = note
+    let use_chord: bool = c.chord_enabled
+    let ctype: u8 = c.chord_type
+    let scale: u8 = c.chord_scale
+    if from_midi {
+        let i: u64 = 0u64
+        while i < 16u64 {
+            if c.pads[i].used && c.pads[i].input_note == note {
+                root = c.pads[i].root
+                use_chord = c.pads[i].chord
+                ctype = c.pads[i].chord_type
+                scale = c.pads[i].scale
+                break
+            }
+            i += 1u64
+        }
+    }
+    let flags: u8 = (if from_midi { 1u8 } else { 0u8 }) | 2u8
+    trigger_resolved(mut c, note, root, use_chord, ctype, scale, velocity, flags)
+}
+
+pub fn Core.input_note_off(mut c: Core, note: u8, from_midi: bool) -> u64 {
+    let was_phys: bool = bit_get(c.physical, note)
+    let _ = from_midi
+    set_bit(mut c, 0u8, note, false)
+    if c.hold || c.drone {
+        return 0u64
+    }
+    if !bit_get(c.sounding, note) {
+        return 0u64
+    }
+    release_input(mut c, note)
+    if was_phys { 1u64 } else { 0u64 }
+}
+
+pub fn Core.note_off(mut c: Core, note: u8) -> u64 {
+    c.input_note_off(note, false)
+}
+
+pub fn Core.panic(mut c: Core) {
+    for n in 0..128u64 {
+        let _ = c.engine.note_off(n.to_u8())
+    }
+    c.physical = [0u64; 2]
+    c.sounding = [0u64; 2]
+}
+
 pub fn Core.encoder(mut c: Core, id: u8, clicks: i32) {
-    if id == 1u8 && c.preset_browse {
+    if c.page == 1u8 {
+        glo_encoder(mut c, id, clicks)
+    } else if id == 1u8 && c.preset_browse {
         c.step_preset(clicks)
         c.status = STATUS_PRESET
     } else if id < 7u8 {
         c.turn_macro(id, clicks)
+    }
+}
+
+fn wrap_i32(v: i32, n: i32) -> i32 {
+    let r: i32 = v % n
+    if r < 0i32 {
+        r += n
+    }
+    r
+}
+
+fn glo_encoder(mut c: Core, id: u8, clicks: i32) {
+    if clicks == 0i32 {
+        return
+    }
+    if id == 0u8 {
+        let v: i32 = wrap_i32(c.midi_channel.to_i32() + clicks, 17i32)
+        c.midi_channel = v.to_u8()
+        c.status = STATUS_GLO
+    } else if id == 1u8 {
+        c.set_tuning(c.tuning_cents + clicks.to_f32() * 5.0f32)
+        c.status = STATUS_TUNE
+    } else if id == 2u8 {
+        c.velocity_follow = !c.velocity_follow
+        c.status = STATUS_VEL
+    } else if id == 3u8 {
+        c.set_repeatable(!c.engine.repeatable)
+        c.status = STATUS_REPEAT
+    } else if id == 4u8 {
+        c.clock_follow = !c.clock_follow
+        c.status = STATUS_CLOCK
+    } else if id == 5u8 {
+        let v: i32 = wrap_i32(c.chord_scale.to_i32() + clicks, CH_SCALE_COUNT.to_i32())
+        c.chord_scale = v.to_u8()
+        c.status = STATUS_SCALE
+    } else if id == 6u8 {
+        let v: i32 = wrap_i32(c.bed_type.to_i32() + clicks, sound.BED_KIND_COUNT.to_i32())
+        c.set_bed_type(v.to_u8())
+        c.status = STATUS_BED_TYPE
     }
 }
 
@@ -409,52 +1141,48 @@ pub fn Core.commit_saved(mut c: Core, slot: u32, dry: bool) {
     c.status = STATUS_SAVE_OK
 }
 
-pub fn Core.note_on(mut c: Core, note: u8) -> u64 {
-    c.preset_browse = false
-    c.last_note = note
-    let now: u64 = c.engine.sample_time
-    let res: (u64, bool) = c.engine.pool.allocate(note, now)
-    let slot: u64 = res.0
-    c.engine.last_stolen = res.1
-    let p0: f32 = 0.0f32
-    let p1: f32 = 0.0f32
-    let p2: f32 = 0.0f32
-    if c.engine.repeatable {
-        p0 = sound.phase_from_seed(c.engine.seed, note, 0u8)
-        p1 = sound.phase_from_seed(c.engine.seed, note, 1u8)
-        p2 = sound.phase_from_seed(c.engine.seed, note, 2u8)
-        c.engine.chorus.reset_phases(c.engine.seed)
-        c.engine.tape.reset_mod(c.engine.seed)
-    } else {
-        p0 = c.engine.rng.unit()
-        p1 = c.engine.rng.unit()
-        p2 = c.engine.rng.unit()
-    }
-    let tone: f32 = c.engine.macros[sound.MACRO_TONE.to_u64()]
-    let attack: f32 = c.engine.macros[sound.MACRO_ATTACK.to_u64()]
-    start_voice(mut c, slot, note, tone, attack, p0, p1, p2)
-    slot
-}
-
-pub fn Core.note_off(mut c: Core, note: u8) -> u64 {
-    c.engine.note_off(note)
-}
-
-pub fn Core.panic(mut c: Core) {
-    for n in 0..128u64 {
-        let _ = c.engine.note_off(n.to_u8())
-    }
-}
-
 pub fn Core.button(mut c: Core, control: u8) {
     if control == BTN_FX {
         let next: bool = !c.dry
         c.set_dry(next)
         c.status = if next { STATUS_DRY } else { STATUS_WET }
+    } else if control == BTN_HOLD {
+        set_hold_state(mut c, !c.hold)
+        c.status = STATUS_HOLD
+    } else if control == BTN_CHORD {
+        c.chord_enabled = !c.chord_enabled
+        c.status = STATUS_CHORD
+    } else if control == BTN_DRONE {
+        set_drone_state(mut c, !c.drone)
+        c.status = STATUS_DRONE
+    } else if control == BTN_CHORD_TYPE {
+        let v: i32 = wrap_i32(c.chord_type.to_i32() + 1i32, CH_TYPE_COUNT.to_i32())
+        c.chord_type = v.to_u8()
+        c.status = STATUS_CHORD_TYPE
+    } else if control == BTN_DRONE_BARS {
+        let cur: u32 = c.drone_bars
+        if cur == 1u32 {
+            c.drone_bars = 2u32
+        } else if cur == 2u32 {
+            c.drone_bars = 4u32
+        } else if cur == 4u32 {
+            c.drone_bars = 8u32
+        } else {
+            c.drone_bars = 1u32
+        }
+        if c.drone {
+            drone_restart_align(mut c)
+        }
+        c.status = STATUS_BARS
     } else if control == BTN_EDIT {
+        c.page = 0u8
         c.preset_browse = true
         c.next_preset()
         c.status = STATUS_PRESET
+    } else if control == BTN_GLO {
+        c.page = if c.page == 1u8 { 0u8 } else { 1u8 }
+        c.preset_browse = false
+        c.status = STATUS_GLO
     } else if control == BTN_PLAY {
         c.panic()
         c.preset_browse = false
@@ -464,8 +1192,12 @@ pub fn Core.button(mut c: Core, control: u8) {
         c.save_requested = true
         c.status = STATUS_SAVE_WAIT
     } else if control == BTN_HOME {
+        c.page = 0u8
         c.preset_browse = false
         c.status = STATUS_HOME
+    } else if control == BTN_PAD_LEARN {
+        c.pad_learn = !c.pad_learn
+        c.status = if c.pad_learn { STATUS_PAD_LEARN } else { STATUS_READY }
     }
 }
 
@@ -500,6 +1232,66 @@ pub fn Core.status_text(c: Core) -> str {
         "SAVE: FAIL"
     } else if c.status == STATUS_HOME {
         "HOME"
+    } else if c.status == STATUS_GLO {
+        "GLO"
+    } else if c.status == STATUS_HOLD {
+        if c.hold { "HOLD: ON" } else { "HOLD: OFF" }
+    } else if c.status == STATUS_CHORD {
+        if c.chord_enabled { "CHORD: ON" } else { "CHORD: OFF" }
+    } else if c.status == STATUS_DRONE {
+        if c.drone { "DRONE: ON" } else { "DRONE: OFF" }
+    } else if c.status == STATUS_BARS {
+        if c.drone_bars == 1u32 {
+            "DRONE: 1 BAR"
+        } else if c.drone_bars == 2u32 {
+            "DRONE: 2 BARS"
+        } else if c.drone_bars == 4u32 {
+            "DRONE: 4 BARS"
+        } else {
+            "DRONE: 8 BARS"
+        }
+    } else if c.status == STATUS_REPEAT {
+        if c.engine.repeatable { "REPEAT: ON" } else { "REPEAT: OFF" }
+    } else if c.status == STATUS_CLOCK {
+        if c.clock_follow { "CLK: MIDI" } else { "CLK: INT" }
+    } else if c.status == STATUS_PAD_LEARN {
+        "PAD LEARN"
+    } else if c.status == STATUS_PAD_LEARNED {
+        "PAD LEARNED"
+    } else if c.status == STATUS_CHORD_TYPE {
+        if c.chord_type == CH_7TH {
+            "CHORD: 7TH"
+        } else if c.chord_type == CH_9TH {
+            "CHORD: 9TH"
+        } else {
+            "CHORD: TRI"
+        }
+    } else if c.status == STATUS_SCALE {
+        if c.chord_scale == CH_SCALE_MIN {
+            "SCALE: MIN"
+        } else if c.chord_scale == CH_SCALE_SUS {
+            "SCALE: SUS"
+        } else if c.chord_scale == CH_SCALE_PENT {
+            "SCALE: PNT"
+        } else {
+            "SCALE: MAJ"
+        }
+    } else if c.status == STATUS_BED_TYPE {
+        if c.bed_type == sound.BED_RAIN {
+            "BED: RAIN"
+        } else if c.bed_type == sound.BED_HISS {
+            "BED: HISS"
+        } else if c.bed_type == sound.BED_ROOM {
+            "BED: ROOM"
+        } else if c.bed_type == sound.BED_WIND {
+            "BED: WIND"
+        } else {
+            "BED: VINYL"
+        }
+    } else if c.status == STATUS_TUNE {
+        "TUNE: SET"
+    } else if c.status == STATUS_VEL {
+        if c.velocity_follow { "VEL: MIDI" } else { "VEL: FIXED" }
     } else {
         "READY"
     }
@@ -525,6 +1317,9 @@ fn apply_core_event(mut c: Core, ev: sound.Event) {
         .Clock { bpm } => {
             let b: f32 = sound.finite_f32(bpm)
             c.engine.bpm = sound.clamp_f32(b, 20.0f32, 300.0f32)
+            if c.drone {
+                drone_set_rates(mut c)
+            }
         }
     }
 }
@@ -533,7 +1328,8 @@ fn render_pad(mut c: Core) -> f32 {
     let sum: f32 = 0.0f32
     for i in 0..sound.MAX_VOICES {
         if !(c.engine.pool.slots[i].state is .Free) {
-            let s: f32 = c.engine.voices[i].next()
+            let vel: f32 = c.voice_vel[i]
+            let s: f32 = c.engine.voices[i].next(vel)
             sum += s
             if c.engine.voices[i].stage == ENV_OFF_CODE {
                 c.engine.pool.finish(i)
@@ -543,10 +1339,226 @@ fn render_pad(mut c: Core) -> f32 {
     sum
 }
 
+fn midi_expected_data(status: u8) -> u8 {
+    let hi: u8 = status & 0xF0u8
+    if hi == 0xC0u8 || hi == 0xD0u8 {
+        1u8
+    } else if hi == 0x80u8 || hi == 0x90u8 || hi == 0xA0u8 || hi == 0xB0u8 || hi == 0xE0u8 {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+fn midi_clock_pulse(mut c: Core) {
+    let now: u64 = c.engine.sample_time
+    if c.clock_have_last {
+        if now > c.clock_last_sample {
+            let delta64: u64 = now - c.clock_last_sample
+            let delta: u32 = if delta64 > 10000000u64 { 10000000u32 } else { delta64.to_u32() }
+            let idx: u32 = 0u32
+            if c.clock_delta_count < 24u32 {
+                idx = c.clock_delta_count
+                c.clock_delta_count += 1u32
+            } else {
+                idx = c.clock_delta_head
+                c.clock_delta_head = (c.clock_delta_head + 1u32) % 24u32
+            }
+            let old: u32 = c.clock_deltas[idx.to_u64()]
+            c.clock_deltas[idx.to_u64()] = delta
+            c.clock_delta_sum = c.clock_delta_sum - old + delta
+            if c.clock_follow && c.clock_delta_count > 0u32 {
+                let sumf: f32 = c.clock_delta_sum.to_f32()
+                if sumf > 0.0f32 {
+                    let bpm: f32 = (60.0f32 * c.engine.rate * c.clock_delta_count.to_f32()) / (24.0f32 * sumf)
+                    let cl: f32 = sound.clamp_f32(sound.finite_f32(bpm), 20.0f32, 300.0f32)
+                    c.engine.bpm = cl
+                    c.midi_bpm = cl
+                    if c.drone {
+                        drone_set_rates(mut c)
+                    }
+                }
+            }
+        }
+    } else {
+        c.clock_have_last = true
+    }
+    c.clock_last_sample = now
+    if c.clock_follow {
+        c.clock_pulse_pos += 1u32
+        c.engine.bar = c.clock_pulse_pos / 96u32
+        let rem: u32 = c.clock_pulse_pos % 96u32
+        c.engine.beat = rem.to_f32() / 24.0f32
+        if c.drone {
+            let bars: u32 = if c.drone_bars == 0u32 { 1u32 } else { c.drone_bars }
+            let total: u32 = 96u32 * bars
+            let in_loop: u32 = c.clock_pulse_pos % total
+            if in_loop == 0u32 && c.clock_pulse_pos > 0u32 {
+                c.drone_loops += 1u32
+                c.engine.bed.restart(c.engine.seed)
+                c.engine.tape.reset_mod(c.engine.seed)
+            }
+            let p: f32 = in_loop.to_f32() / total.to_f32()
+            c.drone_phase = p
+            c.engine.chorus.phase_slow = p
+            c.engine.chorus.phase_fast = p * 12.0f32
+            c.engine.tape.wow_phase = p
+            c.engine.tape.flut_phase1 = p * 12.0f32
+            c.engine.tape.flut_phase2 = p * 21.0f32
+            c.engine.bed.wind_phase = p
+        }
+    }
+}
+
+fn midi_start(mut c: Core) {
+    c.clock_running = true
+    c.clock_have_last = false
+    c.clock_delta_sum = 0u32
+    c.clock_delta_count = 0u32
+    c.clock_delta_head = 0u32
+    for i in 0..24u64 {
+        c.clock_deltas[i] = 0u32
+    }
+    c.clock_pulse_pos = 0u32
+    if c.clock_follow {
+        c.engine.bar = 0u32
+        c.engine.beat = 0.0f32
+        if c.drone {
+            c.drone_phase = 0.0f32
+            drone_zero_phases(mut c)
+            drone_set_rates(mut c)
+            c.engine.bed.restart(c.engine.seed)
+            c.engine.tape.reset_mod(c.engine.seed)
+        }
+    }
+}
+
+fn midi_realtime(mut c: Core, byte: u8) {
+    if byte == 0xF8u8 {
+        midi_clock_pulse(mut c)
+    } else if byte == 0xFAu8 {
+        midi_start(mut c)
+    } else if byte == 0xFBu8 {
+        c.clock_running = true
+    } else if byte == 0xFCu8 {
+        c.clock_running = false
+    } else if byte == 0xFFu8 {
+        c.panic()
+        c.clock_running = false
+        c.midi_have_status = false
+        c.midi_status = 0u8
+        c.midi_expected = 0u8
+        c.midi_len = 0u8
+        c.midi_sysex = false
+    }
+}
+
+fn midi_cc(mut c: Core, control: u8, value: u8) {
+    if control == 64u8 {
+        let on: bool = value >= 64u8
+        set_hold_state(mut c, on)
+        c.status = STATUS_HOLD
+    } else if control == 120u8 || control == 123u8 {
+        c.panic()
+        c.status = STATUS_PANIC
+    } else if control == 1u8 {
+        c.set_macro(sound.MACRO_MOVEMENT, value.to_f32() / 127.0f32)
+    } else if control == 74u8 {
+        c.set_macro(sound.MACRO_TONE, value.to_f32() / 127.0f32)
+    }
+}
+
+fn midi_message(mut c: Core, status: u8, d0: u8, d1: u8) {
+    let hi: u8 = status & 0xF0u8
+    let chan: u32 = (status & 0x0Fu8).to_u32() + 1u32
+    let match_chan: bool = c.midi_channel == 0u8 || c.midi_channel.to_u32() == chan
+    if hi == 0x90u8 {
+        if d1 == 0u8 {
+            if match_chan {
+                let _ = c.input_note_off(d0, true)
+            }
+        } else if match_chan {
+            let _ = c.input_note_on(d0, d1, true)
+        }
+    } else if hi == 0x80u8 {
+        if match_chan {
+            let _ = c.input_note_off(d0, true)
+        }
+    } else if hi == 0xB0u8 {
+        if match_chan {
+            midi_cc(mut c, d0, d1)
+        }
+    }
+}
+
+/// Feed one raw MIDI byte from the TRS jack (UART1 via fw.midi on device).
+pub fn Core.midi_byte(mut c: Core, byte: u8) {
+    c.midi_bytes += 1u32
+    if byte >= 0xF8u8 {
+        midi_realtime(mut c, byte)
+        return
+    }
+    if byte >= 0x80u8 {
+        if byte == 0xF0u8 {
+            c.midi_sysex = true
+            c.midi_have_status = false
+            c.midi_status = 0u8
+            c.midi_len = 0u8
+            c.midi_expected = 0u8
+            return
+        }
+        if byte == 0xF7u8 {
+            c.midi_sysex = false
+            c.midi_have_status = false
+            c.midi_status = 0u8
+            c.midi_len = 0u8
+            c.midi_expected = 0u8
+            return
+        }
+        if byte >= 0xF0u8 {
+            c.midi_sysex = false
+            c.midi_have_status = false
+            c.midi_status = 0u8
+            c.midi_len = 0u8
+            c.midi_expected = 0u8
+            return
+        }
+        c.midi_status = byte
+        c.midi_have_status = true
+        c.midi_sysex = false
+        c.midi_len = 0u8
+        c.midi_expected = midi_expected_data(byte)
+        return
+    }
+    if c.midi_sysex || !c.midi_have_status || c.midi_expected == 0u8 {
+        return
+    }
+    if c.midi_len == 0u8 {
+        c.midi_data0 = byte
+    } else if c.midi_len == 1u8 {
+        c.midi_data1 = byte
+    }
+    c.midi_len += 1u8
+    if c.midi_len < c.midi_expected {
+        return
+    }
+    let st: u8 = c.midi_status
+    let d0: u8 = c.midi_data0
+    let d1: u8 = c.midi_data1
+    c.midi_len = 0u8
+    midi_message(mut c, st, d0, d1)
+}
+
 /// Render one audio block into stereo f32 slices (128 frames from the
 /// firmware and host renderer). Updates scope/peak/level and block count.
 pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 {
     let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    let bed_on: bool = c.engine.bed.level > 0.0f32
+    let dry_mode: bool = c.engine.dry
+    let drone_on: bool = c.drone
+    let bars: f32 = if c.drone_bars == 0u32 { 1.0f32 } else { c.drone_bars.to_f32() }
+    let beat_inc: f32 = c.engine.bpm / (60.0f32 * c.engine.rate)
+    let drone_inc: f32 = beat_inc / (4.0f32 * bars)
     for i in 0..n {
         while c.engine.event_len > 0u64 && c.engine.events[0].sample <= c.engine.sample_time {
             let ev: sound.Event = c.engine.events[0]
@@ -556,16 +1568,26 @@ pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 
             }
             c.engine.event_len = m
             apply_core_event(mut c, ev)
+            // Rare mid-block changes: refresh hoisted values.
+            beat_inc = c.engine.bpm / (60.0f32 * c.engine.rate)
+            drone_inc = beat_inc / (4.0f32 * bars)
+            bed_on = c.engine.bed.level > 0.0f32
         }
-        let beat_inc: f32 = c.engine.bpm / (60.0f32 * c.engine.rate)
         let pad: f32 = render_pad(mut c)
         let out_l: f32 = 0.0f32
         let out_r: f32 = 0.0f32
-        if c.engine.dry {
+        if dry_mode {
             out_l = pad
             out_r = pad
         } else {
-            let ch: (f32, f32) = lofi.fx.chorus_process(mut c.engine.chorus, pad, pad)
+            let bed_l: f32 = 0.0f32
+            let bed_r: f32 = 0.0f32
+            if bed_on {
+                let bd: (f32, f32) = c.engine.bed.process()
+                bed_l = bd.0
+                bed_r = bd.1
+            }
+            let ch: (f32, f32) = lofi.fx.chorus_process(mut c.engine.chorus, pad + bed_l, pad + bed_r)
             let tp: (f32, f32) = lofi.fx.tape_process(mut c.engine.tape, ch.0, ch.1)
             let rv: (f32, f32) = c.engine.reverb.process(tp.0, tp.1)
             let mix: f32 = c.engine.reverb.mix
@@ -580,6 +1602,18 @@ pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 
         if c.engine.beat >= 4.0f32 {
             c.engine.beat -= 4.0f32
             c.engine.bar += 1u32
+        }
+        if drone_on {
+            let np: f32 = c.drone_phase + drone_inc
+            if np >= 1.0f32 {
+                c.drone_phase = np - 1.0f32
+                c.drone_loops += 1u32
+                c.engine.bed.restart(c.engine.seed)
+                c.engine.tape.reset_mod(c.engine.seed)
+                drone_zero_phases(mut c)
+            } else {
+                c.drone_phase = np
+            }
         }
     }
     let peak: f32 = 0.0f32

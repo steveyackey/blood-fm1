@@ -265,6 +265,119 @@ fn draw_hex32(addr: u32, top: u32, x: u32, y: u32, value: u32, color: u32) needs
     }
 }
 
+
+fn draw_signed_number(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    value: i32,
+    digits: u32,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    let cx: u32 = x
+    if value < 0i32 {
+        draw_glyph(addr, top, cx, y, lofi.font.glyph_index(45u8), 1u32, color)
+        cx += 6u32
+    }
+    let mag: u32 = if value < 0i32 { (0i32 - value).to_u32() } else { value.to_u32() }
+    draw_number(addr, top, cx, y, mag, digits, 1u32, color)
+}
+
+fn draw_glo_row(addr: u32, top: u32, i: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
+    let row_y: u32 = 34u32 + i * 20u32
+    if row_y >= top + CHUNK_ROWS || row_y + 18u32 <= top {
+        return
+    }
+    let bg: u32 = if (i & 1u32) == 0u32 { ROW_BG } else { KEY_BG }
+    fill_rect(addr, top, 4u32, row_y, 232u32, 18u32, bg)
+    let label: str = if i == 0u32 {
+        "MIDI CH"
+    } else if i == 1u32 {
+        "TUNE CT"
+    } else if i == 2u32 {
+        "VELOCITY"
+    } else if i == 3u32 {
+        "REPEAT"
+    } else if i == 4u32 {
+        "CLK FOL"
+    } else if i == 5u32 {
+        "CH SCALE"
+    } else {
+        "BED TYPE"
+    }
+    draw_text(addr, top, 10u32, row_y + 6u32, label, 1u32, TEXT)
+    if i == 0u32 {
+        if c.midi_channel == 0u8 {
+            draw_text(addr, top, 150u32, row_y + 6u32, "OMNI", 1u32, ACCENT)
+        } else {
+            draw_number(addr, top, 150u32, row_y + 6u32, c.midi_channel.to_u32(), 2u32, 1u32, ACCENT)
+        }
+    } else if i == 1u32 {
+        let cents: i32 = (c.tuning_cents + 0.5f32).to_i32()
+        draw_signed_number(addr, top, 132u32, row_y + 6u32, cents, 4u32, ACCENT)
+    } else if i == 2u32 {
+        if c.velocity_follow {
+            draw_text(addr, top, 150u32, row_y + 6u32, "MIDI", 1u32, ACCENT)
+        } else {
+            draw_text(addr, top, 150u32, row_y + 6u32, "FIXED", 1u32, ACCENT)
+        }
+    } else if i == 3u32 {
+        if c.engine.repeatable {
+            draw_text(addr, top, 150u32, row_y + 6u32, "ON", 1u32, GOOD)
+        } else {
+            draw_text(addr, top, 150u32, row_y + 6u32, "OFF", 1u32, DIM)
+        }
+    } else if i == 4u32 {
+        if c.clock_follow {
+            draw_text(addr, top, 150u32, row_y + 6u32, "MIDI", 1u32, GOOD)
+        } else {
+            draw_text(addr, top, 150u32, row_y + 6u32, "INT", 1u32, DIM)
+        }
+    } else if i == 5u32 {
+        draw_text(addr, top, 150u32, row_y + 6u32, lofi.core.chord_scale_name(c.chord_scale), 1u32, ACCENT)
+    } else {
+        draw_text(addr, top, 150u32, row_y + 6u32, sound.bed_kind_name(c.bed_type), 1u32, ACCENT)
+    }
+}
+
+fn draw_flags(addr: u32, top: u32, y: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
+    let cx: u32 = 8u32
+    if c.hold {
+        draw_text(addr, top, cx, y, "HOLD", 1u32, GOOD)
+        cx += 30u32
+    }
+    if c.chord_enabled {
+        draw_text(addr, top, cx, y, "CHORD", 1u32, ACCENT)
+        cx += 36u32
+    }
+    if c.drone {
+        draw_text(addr, top, cx, y, "DRONE", 1u32, GOOD)
+        cx += 36u32
+    }
+    if c.engine.repeatable {
+        draw_text(addr, top, cx, y, "RPT", 1u32, GOOD)
+        cx += 24u32
+    }
+    if c.clock_follow {
+        draw_text(addr, top, cx, y, "CLK", 1u32, DIM)
+        cx += 24u32
+    }
+    if c.pad_learn {
+        draw_text(addr, top, cx, y, "PAD", 1u32, WARN)
+        cx += 24u32
+    }
+    if c.velocity_follow {
+        draw_text(addr, top, cx, y, "VEL", 1u32, DIM)
+        cx += 24u32
+    }
+    if c.midi_channel != 0u8 {
+        draw_text(addr, top, cx, y, "CH", 1u32, DIM)
+        cx += 18u32
+        draw_number(addr, top, cx, y, c.midi_channel.to_u32(), 2u32, 1u32, DIM)
+    }
+}
+
 /// Safe/download screen chunk renderer. Uses only the fixed strip buffer and
 /// no Core: called by `lofi.main` when audio and storage are off.
 pub fn render_safe_chunk(
@@ -323,6 +436,23 @@ pub fn render_safe_chunk(
 pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
     fill_chunk(addr, BG)
     fill_rect(addr, top, 0u32, 0u32, 240u32, 30u32, KEY_BG)
+    if c.page == 1u8 {
+        draw_text(addr, top, 8u32, 7u32, "GLO", 2u32, ACCENT)
+        draw_glyph(addr, top, 206u32, 11u32, lofi.font.glyph_index(80u8), 1u32, DIM)
+        draw_glyph(addr, top, 212u32, 11u32, lofi.font.glyph_index(50u8), 1u32, DIM)
+        let i: u32 = 0u32
+        while i < 7u32 {
+            draw_glo_row(addr, top, i, c)
+            i += 1u32
+        }
+        draw_scope(addr, top, c)
+        fill_rect(addr, top, 0u32, 218u32, 240u32, 22u32, KEY_BG)
+        let st: str = c.status_text()
+        let color: u32 = if c.status == lofi.core.STATUS_SAVE_WAIT || c.status == lofi.core.STATUS_SAVE_FAIL || c.status == lofi.core.STATUS_SAVE_FULL { WARN } else { TEXT }
+        draw_text(addr, top, 8u32, 222u32, st, 1u32, color)
+        draw_text(addr, top, 8u32, 232u32, "ENCODER 0-6", 1u32, DIM)
+        return
+    }
     draw_text(addr, top, 8u32, 7u32, lofi.preset.display_name(c.preset_index), 2u32, ACCENT)
     // Top-right page/preset indicator P<index>/<count>. Keep the original
     // layout for the four built-ins so existing screen hashes stay stable.
@@ -347,5 +477,6 @@ pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio
     fill_rect(addr, top, 0u32, 218u32, 240u32, 22u32, KEY_BG)
     let st: str = c.status_text()
     let color: u32 = if c.status == lofi.core.STATUS_SAVE_WAIT || c.status == lofi.core.STATUS_SAVE_FAIL || c.status == lofi.core.STATUS_SAVE_FULL { WARN } else { TEXT }
-    draw_text(addr, top, 8u32, 224u32, st, 1u32, color)
+    draw_text(addr, top, 8u32, 222u32, st, 1u32, color)
+    draw_flags(addr, top, 232u32, c)
 }

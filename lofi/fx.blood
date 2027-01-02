@@ -30,6 +30,14 @@ fn read_ring(buf: [f32], write: u32, delay: f32, mask: u32) -> f32 {
 }
 
 @inline
+fn fast_lfo(p_in: f32) -> f32 {
+    let p: f32 = if p_in >= 1.0f32 { p_in - 1.0f32 } else { p_in }
+    let t: f32 = 2.0f32 * p - 1.0f32
+    let a: f32 = if t < 0.0f32 { -t } else { t }
+    -(4.0f32 * t * (1.0f32 - a))
+}
+
+@inline
 fn advance01(p: f32, inc: f32) -> f32 {
     let n: f32 = p + inc
     if n >= 1.0f32 { n - 1.0f32 } else { n }
@@ -44,8 +52,8 @@ pub fn chorus_process(mut c: sound.Chorus, in_l: f32, in_r: f32) -> (f32, f32) {
     let out_r: f32 = 0.0f32
     for tap in 0..3u32 {
         let off: f32 = tap.to_f32() * (1.0f32 / 3.0f32)
-        let slow: f32 = sound.lfo_sin(c.phase_slow + off) * c.depth_slow
-        let fast: f32 = sound.lfo_sin(c.phase_fast + off) * c.depth_fast
+        let slow: f32 = fast_lfo(c.phase_slow + off) * c.depth_slow
+        let fast: f32 = fast_lfo(c.phase_fast + off) * c.depth_fast
         let d: f32 = c.base + slow + fast
         let tl: f32 = read_ring(c.buf_l, w, d, RING_MASK)
         let tr: f32 = read_ring(c.buf_r, w, d, RING_MASK)
@@ -97,8 +105,8 @@ pub fn tape_process(mut t: sound.Tape, in_l: f32, in_r: f32) -> (f32, f32) {
     t.buf_l[w.to_u64()] = sound.finite_f32(dl)
     t.buf_r[w.to_u64()] = sound.finite_f32(dr)
 
-    let wow: f32 = sound.lfo_sin(t.wow_phase) * t.wow_depth
-    let fl: f32 = (sound.lfo_sin(t.flut_phase1) * 0.7f32 + sound.lfo_sin(t.flut_phase2) * 0.3f32) * t.flut_depth
+    let wow: f32 = fast_lfo(t.wow_phase) * t.wow_depth
+    let fl: f32 = (fast_lfo(t.flut_phase1) * 0.7f32 + fast_lfo(t.flut_phase2) * 0.3f32) * t.flut_depth
     let d: f32 = t.base + wow + fl
     let yl: f32 = read_ring(t.buf_l, w, d, RING_MASK)
     let yr: f32 = read_ring(t.buf_r, w, d, RING_MASK)

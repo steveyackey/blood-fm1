@@ -4,7 +4,7 @@
 
 namespace lofi_render
 
-pub const USAGE: str = "lofi_render: render the lofi pad to WAV\nusage: lofi_render [options]\n  --out DIR         output directory (default build/lofi)\n  --name NAME       output basename (default lofi_host)\n  --blocks N        number of 128-frame blocks (default 96)\n  --script TEXT     semicolon-separated block events; default is the parity script:\n                    0:on:60;24:on:53;48:off:60;56:off:53;64:on:64;80:off:64\n  --help            show this help\nWrites DIR/NAME.wav at engine rate 44117.6 Hz (44.1 kHz WAV header, like fm1 audio).\n"
+pub const USAGE: str = "lofi_render: render the lofi pad to WAV\nusage: lofi_render [options]\n  --out DIR         output directory (default build/lofi)\n  --name NAME       output basename (default lofi_host)\n  --blocks N        number of 128-frame blocks (default 96)\n  --script TEXT     semicolon-separated block events; default is the parity script:\n                    0:on:60;24:on:53;48:off:60;56:off:53;64:on:64;80:off:64\n                    flags: hold chord drone bars bed repeat scale ctype chan tune\n                    clk vel padlearn midi:HEX clock start stop (see lofi_render/script.blood)\n  --help            show this help\nWrites DIR/NAME.wav at engine rate 44117.6 Hz (44.1 kHz WAV header, like fm1 audio).\n"
 
 const WAV_RATE: u32 = 44100u32
 
@@ -24,6 +24,42 @@ fn apply_event(mut core: lofi.core.Core, ev: lofi_render.script.Event) {
         core.set_dry(ev.a != 0i32)
     } else if ev.kind == lofi_render.script.KIND_POT {
         core.set_pot(ev.a.to_u32())
+    } else if ev.kind == lofi_render.script.KIND_MIDI {
+        for i in 0..ev.n.to_u64() {
+            core.midi_byte(ev.d[i])
+        }
+    } else if ev.kind == lofi_render.script.KIND_HOLD {
+        core.set_hold(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_CHORD {
+        core.set_chord(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_DRONE {
+        core.set_drone(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_BARS {
+        core.set_drone_bars(ev.a.to_u32())
+    } else if ev.kind == lofi_render.script.KIND_BED {
+        core.set_bed_type(ev.a.to_u8())
+    } else if ev.kind == lofi_render.script.KIND_REPEAT {
+        core.set_repeatable(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_SCALE {
+        core.set_chord_scale(ev.a.to_u8())
+    } else if ev.kind == lofi_render.script.KIND_CTYPE {
+        core.set_chord_type(ev.a.to_u8())
+    } else if ev.kind == lofi_render.script.KIND_CHAN {
+        core.set_midi_channel(ev.a.to_u8())
+    } else if ev.kind == lofi_render.script.KIND_TUNE {
+        core.set_tuning(ev.value)
+    } else if ev.kind == lofi_render.script.KIND_CLK {
+        core.set_clock_follow(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_VEL {
+        core.set_velocity_follow(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_PADLEARN {
+        core.set_pad_learn(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_CLOCK {
+        core.midi_byte(0xF8u8)
+    } else if ev.kind == lofi_render.script.KIND_START {
+        core.midi_byte(0xFAu8)
+    } else if ev.kind == lofi_render.script.KIND_STOP {
+        core.midi_byte(0xFCu8)
     }
 }
 

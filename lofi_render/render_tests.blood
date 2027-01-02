@@ -33,3 +33,38 @@ test "bad scripts are rejected" {
     assert lofi_render.script.parse_script("0:wat").is_none()
     assert lofi_render.script.parse_event(" 1:on:60 ").is_some()
 }
+
+test "script parses step7 performance midi and bed events" {
+    let parsed = lofi_render.script.parse_script("0:midi:903c64;8:clock;9:hold:1;10:chord:1;11:drone:1;12:bars:4;13:bed:2;14:repeat:1;15:scale:2;16:ctype:1;17:chan:3;18:tune:-25.5;19:clk:0;20:vel:1;21:padlearn:1;22:start;23:stop")
+    assert parsed is .Some
+    let events: Vec<lofi_render.script.Event> = parsed.unwrap_or(Vec.new<lofi_render.script.Event>())
+    assert events.len() == 17u64
+    assert events[0].kind == lofi_render.script.KIND_MIDI && events[0].n == 3u8
+    assert events[0].d[0] == 0x90u8 && events[0].d[1] == 0x3Cu8 && events[0].d[2] == 0x64u8
+    assert events[1].kind == lofi_render.script.KIND_CLOCK
+    assert events[2].kind == lofi_render.script.KIND_HOLD && events[2].a == 1i32
+    assert events[3].kind == lofi_render.script.KIND_CHORD && events[3].a == 1i32
+    assert events[4].kind == lofi_render.script.KIND_DRONE && events[4].a == 1i32
+    assert events[5].kind == lofi_render.script.KIND_BARS && events[5].a == 4i32
+    assert events[6].kind == lofi_render.script.KIND_BED && events[6].a == 2i32
+    assert events[7].kind == lofi_render.script.KIND_REPEAT && events[7].a == 1i32
+    assert events[8].kind == lofi_render.script.KIND_SCALE && events[8].a == 2i32
+    assert events[9].kind == lofi_render.script.KIND_CTYPE && events[9].a == 1i32
+    assert events[10].kind == lofi_render.script.KIND_CHAN && events[10].a == 3i32
+    assert events[11].kind == lofi_render.script.KIND_TUNE && events[11].value == -25.5f32
+    assert events[12].kind == lofi_render.script.KIND_CLK && events[12].a == 0i32
+    assert events[13].kind == lofi_render.script.KIND_VEL && events[13].a == 1i32
+    assert events[14].kind == lofi_render.script.KIND_PADLEARN && events[14].a == 1i32
+    assert events[15].kind == lofi_render.script.KIND_START
+    assert events[16].kind == lofi_render.script.KIND_STOP
+}
+
+test "bad step7 scripts are rejected" {
+    assert lofi_render.script.parse_script("0:midi:903").is_none()
+    assert lofi_render.script.parse_script("0:midi:zz").is_none()
+    assert lofi_render.script.parse_script("0:bars:3").is_none()
+    assert lofi_render.script.parse_script("0:bed:5").is_none()
+    assert lofi_render.script.parse_script("0:tune:120").is_none()
+    assert lofi_render.script.parse_script("0:hold:2").is_none()
+    assert lofi_render.script.parse_script("0:chan:17").is_none()
+}

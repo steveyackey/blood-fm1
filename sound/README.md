@@ -15,6 +15,7 @@ on the host and is intended to run on the FM-1 once `fw/` exists.
 | `pad.blood` | `PadVoice`: three detuned band-limited saws, resonant TPT low-pass, slow ADSR envelope |
 | `effects.blood` | `Chorus` (three-phase stereo), `Tape` (drive, wow, flutter, low-pass, hiss), `Reverb` (four delay lines, 64 KiB) |
 | `engine.blood` | `Engine` interface, timestamped event queue, musical position, dry bypass, output limiter |
+| `bed.blood` | `Bed` noise/texture source: VINYL, RAIN, HISS, ROOM, WIND; seeded xorshift32, fixed state, wet-only |
 
 ## API
 
@@ -50,8 +51,8 @@ let frames = e.render(mut left_block, mut right_block) // stereo f32 slices, equ
   velocity and voices use `FIXED_VELOCITY = 0.85`.
 - **Macros** (0..7): `Tone` (pad filter cutoff), `Movement` (chorus depth,
   rate and mix), `Attack`, `Release`, `Tape` (drive/wow/flutter/low-pass/hiss),
-  `Space` (reverb mix and decay), `Bed` (stored for the later bed engine; unused
-  in step 1). Values clamp to `0..1`.
+  `Space` (reverb mix and decay), `Bed` (bed noise level; 0 is silent/free).
+  Values clamp to `0..1`.
 - **Repeatable mode**: off by default. With `repeatable: false`, oscillator
   phases and hiss come from a free-running deterministic RNG stream, so retakes
   drift. With `repeatable: true`, every `note_on` derives the three oscillator
@@ -59,8 +60,8 @@ let frames = e.render(mut left_block, mut right_block) // stereo f32 slices, equ
   hiss noise from `seed`, so the same note retake and the same event timeline
   render bit-for-bit identically.
 - **Dry bypass**: `set_dry(true)` routes the pad straight to the output,
-  skipping chorus, tape and reverb (mono L == R, no hiss or reverb tail) for
-  clean sampling into the MPC.
+  skipping chorus, tape, reverb and bed (mono L == R, no hiss or reverb tail)
+  for clean sampling into the MPC.
 - **Output**: finite sanitizing, soft rational saturation, final soft limiter
   to `[-1, 1]`. No output can be NaN or exceed full scale.
 
@@ -162,6 +163,9 @@ deciding.
   `note_on`, macros (clamp, tone, attack, release, effects), finite/no-NaN/
   clipping stress with 12 voices at extreme settings, four-chord progression
   render.
+- `bed_tests.blood`: level-0 silence, all five kinds finite/stereo/non-silent
+  with linear level, seed/kind determinism, restart repeat, dry bypass and
+  wet macro response.
 - `wav_tests.blood`: WAV header/PCM16 encoding and metrics.
 
 ## Licenses

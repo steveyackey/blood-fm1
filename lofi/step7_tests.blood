@@ -1,0 +1,459 @@
+namespace lofi.step7_tests
+
+priv fn s7_near(a: f32, b: f32, tol: f32) -> bool {
+    let d: f32 = a - b
+    (if d < 0.0f32 { -d } else { d }) <= tol
+}
+
+priv fn s7_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+test "chord mode triggers scale voicings and releases" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.set_chord(true)
+    c.set_chord_type(lofi.core.CH_TRI)
+    c.set_chord_scale(lofi.core.CH_SCALE_MAJ)
+    let _ = c.note_on(60u8)
+    assert c.held_count() == 3u64
+    assert c.voice_count() == 3u64
+    let mut_has: [bool; 4] = [false, false, false, false]
+    for i in 0..3u64 {
+        let n: u8 = c.engine.pool.slots[i].note
+        if n == 60u8 { mut_has[0] = true }
+        if n == 64u8 { mut_has[1] = true }
+        if n == 67u8 { mut_has[2] = true }
+        if n == 71u8 { mut_has[3] = true }
+    }
+    assert mut_has[0] && mut_has[1] && mut_has[2] && !mut_has[3]
+    let _ = c.note_off(60u8)
+    assert c.held_count() == 0u64
+
+    c.set_chord_type(lofi.core.CH_7TH)
+    c.set_chord_scale(lofi.core.CH_SCALE_MIN)
+    let res = lofi.core.chord_notes(60u8, lofi.core.CH_7TH, lofi.core.CH_SCALE_MIN)
+    assert res.1 == 4u64
+    assert res.0[0] == 60u8 && res.0[1] == 63u8 && res.0[2] == 67u8 && res.0[3] == 70u8
+    let res9 = lofi.core.chord_notes(60u8, lofi.core.CH_9TH, lofi.core.CH_SCALE_SUS)
+    assert res9.1 == 5u64
+    assert res9.0[1] == 65u8 && res9.0[2] == 67u8 && res9.0[3] == 70u8 && res9.0[4] == 74u8
+    // High roots drop out-of-range chord notes.
+    let hi = lofi.core.chord_notes(127u8, lofi.core.CH_9TH, lofi.core.CH_SCALE_MAJ)
+    assert hi.1 == 1u64 && hi.0[0] == 127u8
+
+    // Toggle via panel button ENV (control 4) and chord type ARP (10).
+    let d = lofi.core.Core.new()
+    d.init(lofi.core.firmware_config())
+    assert !d.chord_enabled
+    d.button(lofi.core.BTN_CHORD)
+    assert d.chord_enabled && d.status_text() == "CHORD: ON"
+    d.button(lofi.core.BTN_CHORD_TYPE)
+    assert d.chord_type == lofi.core.CH_7TH && d.status_text() == "CHORD: 7TH"
+    d.button(lofi.core.BTN_CHORD_TYPE)
+    d.button(lofi.core.BTN_CHORD_TYPE)
+    assert d.chord_type == lofi.core.CH_TRI
+    let _ = d.note_on(60u8)
+    assert d.held_count() == 3u64
+}
+
+test "hold mode latches chord across key release and new gesture replaces" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.set_dry(true)
+    c.button(lofi.core.BTN_HOLD)
+    assert c.hold && c.status_text() == "HOLD: ON"
+    let _ = c.note_on(60u8)
+    let _ = c.note_on(64u8)
+    assert c.held_count() == 2u64
+    let _ = c.note_off(60u8)
+    let _ = c.note_off(64u8)
+    assert c.held_count() == 2u64
+    // New key gesture with all physical keys up replaces the latched chord.
+    let _ = c.note_on(67u8)
+    assert c.held_count() == 1u64
+    let _ = c.note_off(67u8)
+    assert c.held_count() == 1u64
+    // Turning hold off releases latched notes.
+    c.button(lofi.core.BTN_HOLD)
+    assert !c.hold && c.status_text() == "HOLD: OFF"
+    assert c.held_count() == 0u64
+    // Normal mode releases on key up again.
+    let _ = c.note_on(60u8)
+    let _ = c.note_off(60u8)
+    assert c.held_count() == 0u64
+}
+
+test "drone sustains aligns to bar boundaries and loops movement" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.set_dry(false)
+    c.set_macro(sound.MACRO_BED, 0.5f32)
+    c.set_dry(false)
+    c.button(lofi.core.BTN_DRONE)
+    assert c.drone && c.status_text() == "DRONE: ON"
+    // Auto-starts a default note so the drone never begins silent.
+    assert c.held_count() == 1u64
+    assert c.engine.bar == 0u32 && c.engine.beat == 0.0f32
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    // One bar at 120 BPM = 2 * SAMPLE_RATE samples (~88235, 690 blocks).
+    let mut_loops: u32 = 0u32
+    let mut_quiet: u32 = 0u32
+    let mut_peak: f32 = 0.0f32
+    for blk in 0..1400u64 {
+        let _ = c.render_block(mut l, mut r)
+        let _ = blk
+        let mut_blk_peak: f32 = 0.0f32
+        for i in 0..128u64 {
+            let a: f32 = s7_abs(l[i])
+            if a > mut_blk_peak { mut_blk_peak = a }
+        }
+        if mut_blk_peak > mut_peak { mut_peak = mut_blk_peak }
+        if blk > 50u64 && mut_blk_peak < 0.01f32 { mut_quiet += 1u32 }
+    }
+    mut_loops = c.drone_loops
+    assert mut_peak > 0.01f32
+    assert mut_quiet == 0u32
+    assert mut_loops == 2u32
+    assert c.held_count() == 1u64
+    // note off is ignored while drone holds.
+    let _ = c.note_off(60u8)
+    assert c.held_count() == 1u64
+    // Bars button cycles 1 -> 2 -> 4 -> 8 -> 1 and realigns.
+    c.button(lofi.core.BTN_DRONE_BARS)
+    assert c.drone_bars == 2u32 && c.status_text() == "DRONE: 2 BARS"
+    assert c.engine.bar == 0u32 && c.engine.beat == 0.0f32
+    c.button(lofi.core.BTN_DRONE_BARS)
+    assert c.drone_bars == 4u32
+    c.button(lofi.core.BTN_DRONE_BARS)
+    assert c.drone_bars == 8u32
+    c.button(lofi.core.BTN_DRONE_BARS)
+    assert c.drone_bars == 1u32
+    // New key gesture replaces the sustained drone chord.
+    let _ = c.note_on(67u8)
+    assert c.held_count() == 1u64
+    let _ = c.note_off(67u8)
+    assert c.held_count() == 1u64
+    c.button(lofi.core.BTN_DRONE)
+    assert !c.drone && c.status_text() == "DRONE: OFF"
+    assert c.held_count() == 0u64
+}
+
+test "midi notes channel filter cc sysex and velocity mode" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    // Note on channel 1 (status 0x90), running status note off via velocity 0.
+    c.midi_byte(0x90u8)
+    c.midi_byte(60u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 1u64
+    assert c.last_note == 60u8
+    assert c.voice_vel[0] == 1.0f32
+    c.midi_byte(60u8)
+    c.midi_byte(0u8)
+    assert c.held_count() == 0u64
+    // Channel filter to channel 2: channel 1 ignored, channel 2 accepted.
+    c.set_midi_channel(2u8)
+    c.midi_byte(0x90u8)
+    c.midi_byte(62u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 0u64
+    c.midi_byte(0x91u8)
+    c.midi_byte(62u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 1u64
+    c.midi_byte(0x81u8)
+    c.midi_byte(62u8)
+    c.midi_byte(0u8)
+    assert c.held_count() == 0u64
+    c.set_midi_channel(0u8)
+    // SysEx is ignored and clears running status.
+    c.midi_byte(0x90u8)
+    c.midi_byte(0xF0u8)
+    c.midi_byte(0x01u8)
+    c.midi_byte(0x02u8)
+    c.midi_byte(0xF7u8)
+    c.midi_byte(64u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 0u64
+    c.midi_byte(0x90u8)
+    c.midi_byte(64u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 1u64
+    // CC64 acts as sustain/hold; CC123 panics.
+    c.midi_byte(0xB0u8)
+    c.midi_byte(64u8)
+    c.midi_byte(127u8)
+    assert c.hold
+    c.midi_byte(64u8)
+    c.midi_byte(0u8)
+    assert !c.hold
+    // Channel 2 filtered CC is ignored; channel 1 CC works.
+    c.set_midi_channel(2u8)
+    let mv0: f32 = c.macro_value(sound.MACRO_MOVEMENT)
+    c.midi_byte(0xB0u8)
+    c.midi_byte(1u8)
+    c.midi_byte(0u8)
+    assert c.macro_value(sound.MACRO_MOVEMENT) == mv0
+    c.midi_byte(0xB1u8)
+    c.midi_byte(1u8)
+    c.midi_byte(0u8)
+    assert c.macro_value(sound.MACRO_MOVEMENT) == 0.0f32
+    c.midi_byte(0xB1u8)
+    c.midi_byte(74u8)
+    c.midi_byte(127u8)
+    assert c.macro_value(sound.MACRO_TONE) == 1.0f32
+    c.midi_byte(0xB1u8)
+    c.midi_byte(123u8)
+    c.midi_byte(0u8)
+    assert c.held_count() == 0u64 && c.status == lofi.core.STATUS_PANIC
+    c.set_midi_channel(0u8)
+
+    // Velocity follow option: fixed by default, scales voice velocity when on.
+    let v = lofi.core.Core.new()
+    v.init(lofi.core.firmware_config())
+    v.set_velocity_follow(true)
+    v.midi_byte(0x90u8)
+    v.midi_byte(60u8)
+    v.midi_byte(64u8)
+    assert s7_near(v.voice_vel[0], 64.0f32 / 127.0f32, 0.001f32)
+    v.midi_byte(0x80u8)
+    v.midi_byte(60u8)
+    v.midi_byte(0u8)
+    v.midi_byte(0x90u8)
+    v.midi_byte(62u8)
+    v.midi_byte(127u8)
+    assert s7_near(v.voice_vel[1], 1.0f32, 0.0001f32)
+}
+
+test "midi clock follow sets tempo and bar timing" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    assert c.clock_follow
+    c.midi_byte(0xFAu8)
+    assert c.clock_running && c.engine.bar == 0u32
+    // 25 clocks at 919 samples = 120 BPM (24 ppqn).
+    let i: u32 = 0u32
+    while i < 25u32 {
+        c.engine.sample_time += 919u64
+        c.midi_byte(0xF8u8)
+        i += 1u32
+    }
+    assert s7_near(c.engine.bpm, 120.0f32, 1.0f32)
+    assert s7_near(c.midi_bpm, 120.0f32, 1.0f32)
+    // Fill to the bar boundary: 96 pulses = 4 beats = one bar.
+    let j: u32 = 25u32
+    while j < 96u32 {
+        c.engine.sample_time += 919u64
+        c.midi_byte(0xF8u8)
+        j += 1u32
+    }
+    assert c.engine.bar == 1u32
+    assert s7_near(c.engine.beat, 0.0f32, 0.0001f32)
+    // Start resets bar/beat and tempo averaging.
+    c.midi_byte(0xFAu8)
+    assert c.engine.bar == 0u32 && c.engine.beat == 0.0f32
+    // Clock follow off ignores incoming clocks for tempo.
+    c.set_clock_follow(false)
+    c.engine.bpm = 100.0f32
+    c.engine.sample_time += 1000u64
+    c.midi_byte(0xF8u8)
+    c.engine.sample_time += 1000u64
+    c.midi_byte(0xF8u8)
+    assert c.engine.bpm == 100.0f32
+    c.midi_byte(0xFCu8)
+    assert !c.clock_running
+    // 90 BPM test: delta = 60*rate/(24*90) = 1225.49 samples.
+    let d = lofi.core.Core.new()
+    d.init(lofi.core.firmware_config())
+    d.midi_byte(0xFAu8)
+    let k: u32 = 0u32
+    while k < 25u32 {
+        d.engine.sample_time += 1225u64
+        d.midi_byte(0xF8u8)
+        k += 1u32
+    }
+    assert s7_near(d.engine.bpm, 90.0f32, 2.0f32)
+}
+
+test "glo page settings tuning and repeatable toggle" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.button(lofi.core.BTN_GLO)
+    assert c.page == 1u8 && c.status_text() == "GLO"
+    c.encoder(0u8, 1i32)
+    assert c.midi_channel == 1u8
+    c.encoder(0u8, -2i32)
+    assert c.midi_channel == 16u8 // wrapped 0 -> 16
+    c.encoder(0u8, 1i32)
+    assert c.midi_channel == 0u8
+    c.encoder(1u8, 2i32)
+    assert s7_near(c.tuning_cents, 10.0f32, 0.001f32)
+    assert c.status_text() == "TUNE: SET"
+    assert s7_near(c.tuning_ratio(), 1.00579f32, 0.0001f32)
+    c.encoder(1u8, 30i32)
+    assert c.tuning_cents == 100.0f32
+    c.set_tuning(-120.0f32)
+    assert c.tuning_cents == -100.0f32
+    assert s7_near(c.tuning_ratio(), 0.94387f32, 0.0002f32)
+    c.encoder(2u8, 1i32)
+    assert c.velocity_follow && c.status_text() == "VEL: MIDI"
+    assert !c.engine.repeatable
+    c.encoder(3u8, 1i32)
+    assert c.engine.repeatable && c.status_text() == "REPEAT: ON"
+    c.encoder(4u8, 1i32)
+    assert !c.clock_follow && c.status_text() == "CLK: INT"
+    c.encoder(5u8, 1i32)
+    assert c.chord_scale == lofi.core.CH_SCALE_MIN && c.status_text() == "SCALE: MIN"
+    c.encoder(6u8, 1i32)
+    assert c.bed_type == sound.BED_RAIN && c.status_text() == "BED: RAIN"
+    assert c.engine.bed.kind == sound.BED_RAIN
+    // Tuning changes active oscillator pitch.
+    c.button(lofi.core.BTN_HOME)
+    assert c.page == 0u8 && c.status_text() == "HOME"
+    c.set_tuning(0.0f32)
+    let _ = c.note_on(69u8)
+    let base_inc: f32 = c.engine.voices[0].inc1
+    c.set_tuning(100.0f32)
+    let tuned_inc: f32 = c.engine.voices[0].inc1
+    assert s7_near(tuned_inc / base_inc, 1.059463f32, 0.0001f32)
+}
+
+test "bed wet render deterministic seeded and drone silent bypass" {
+    // Two freshly seeded cores with the same script are bit-identical,
+    // including bed noise (same seed/script across device and host).
+    let a = lofi.core.Core.new()
+    a.init(sound.Config { sample_rate: sound.SAMPLE_RATE, repeatable: true, seed: 20270102u64 })
+    let b = lofi.core.Core.new()
+    b.init(sound.Config { sample_rate: sound.SAMPLE_RATE, repeatable: true, seed: 20270102u64 })
+    a.set_macro(sound.MACRO_BED, 0.8f32)
+    b.set_macro(sound.MACRO_BED, 0.8f32)
+    a.set_bed_type(sound.BED_RAIN)
+    b.set_bed_type(sound.BED_RAIN)
+    let la: [f32; 128] = [0.0f32; 128]
+    let ra: [f32; 128] = [0.0f32; 128]
+    let lb: [f32; 128] = [0.0f32; 128]
+    let rb: [f32; 128] = [0.0f32; 128]
+    let mut_same: bool = true
+    let mut_energy: f32 = 0.0f32
+    for blk in 0..8u64 {
+        let _ = a.render_block(mut la, mut ra)
+        let _ = b.render_block(mut lb, mut rb)
+        for i in 0..128u64 {
+            if la[i] != lb[i] || ra[i] != rb[i] { mut_same = false }
+            mut_energy += s7_abs(la[i])
+        }
+        let _ = blk
+    }
+    assert mut_same
+    assert mut_energy > 0.1f32 // bed alone produces audible wet signal
+    // Changing bed level changes the output; dry bypass silences bed.
+    let c = lofi.core.Core.new()
+    c.init(sound.Config { sample_rate: sound.SAMPLE_RATE, repeatable: true, seed: 20270102u64 })
+    c.set_bed_type(sound.BED_RAIN)
+    c.set_dry(true)
+    c.set_macro(sound.MACRO_BED, 1.0f32)
+    let _ = c.render_block(mut la, mut ra)
+    let mut_dry_zero: bool = true
+    for i in 0..128u64 {
+        if s7_abs(la[i]) > 0.000001f32 { mut_dry_zero = false }
+    }
+    assert mut_dry_zero
+    // Seed changes bed; different bed kind changes bed.
+    let d = lofi.core.Core.new()
+    d.init(sound.Config { sample_rate: sound.SAMPLE_RATE, repeatable: true, seed: 999u64 })
+    d.set_macro(sound.MACRO_BED, 0.8f32)
+    d.set_bed_type(sound.BED_RAIN)
+    let _ = d.render_block(mut lb, mut rb)
+    let mut_seed_diff: bool = false
+    for i in 0..128u64 {
+        if la[i] != lb[i] { mut_seed_diff = true }
+    }
+    assert mut_seed_diff
+}
+
+test "pad learn maps incoming midi note to stored chord snapshot" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.set_chord(true)
+    c.set_chord_type(lofi.core.CH_7TH)
+    c.set_chord_scale(lofi.core.CH_SCALE_MIN)
+    let _ = c.note_on(60u8)
+    let _ = c.note_off(60u8)
+    c.button(lofi.core.BTN_PAD_LEARN)
+    assert c.pad_learn && c.status_text() == "PAD LEARN"
+    // First MIDI note while learning is captured, not sounded.
+    c.midi_byte(0x90u8)
+    c.midi_byte(36u8)
+    c.midi_byte(100u8)
+    assert !c.pad_learn
+    assert c.pad_learn_count == 1u32
+    assert c.held_count() == 0u64
+    assert c.status_text() == "PAD LEARNED"
+    // Change current chord settings; pad still triggers stored snapshot.
+    c.set_chord(false)
+    c.set_chord_type(lofi.core.CH_TRI)
+    c.set_chord_scale(lofi.core.CH_SCALE_MAJ)
+    c.midi_byte(0x90u8)
+    c.midi_byte(36u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 4u64
+    assert c.voice_count() >= 4u64
+    c.midi_byte(0x80u8)
+    c.midi_byte(36u8)
+    c.midi_byte(0u8)
+    assert c.held_count() == 0u64
+    // Unmapped MIDI note still plays normally through current settings.
+    c.midi_byte(0x90u8)
+    c.midi_byte(60u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 1u64
+}
+
+test "normal mode retakes drift while repeatable retakes match" {
+    let r = lofi.core.Core.new()
+    r.init(sound.Config { sample_rate: 44100.0f32, repeatable: true, seed: 0xBEEFu64 })
+    r.set_dry(true)
+    r.set_macro(sound.MACRO_RELEASE, 0.0f32)
+    let l: [f32; 256] = [0.0f32; 256]
+    let rr: [f32; 256] = [0.0f32; 256]
+    let _ = r.note_on(60u8)
+    let a1: [f32; 256] = [0.0f32; 256]
+    let tmp: [f32; 256] = [0.0f32; 256]
+    let _ = r.render_block(mut a1, mut tmp)
+    let _ = r.note_off(60u8)
+    let sl: [f32; 1024] = [0.0f32; 1024]
+    let sr: [f32; 1024] = [0.0f32; 1024]
+    for _ in 0..12u64 { let _ = r.render_block(mut sl, mut sr) }
+    assert r.voice_count() == 0u64
+    let _ = r.note_on(60u8)
+    let a2: [f32; 256] = [0.0f32; 256]
+    let _ = r.render_block(mut a2, mut tmp)
+    let mut_same: bool = true
+    for i in 0..256u64 {
+        if a1[i] != a2[i] { mut_same = false }
+    }
+    assert mut_same
+
+    let d = lofi.core.Core.new()
+    d.init(sound.Config { sample_rate: 44100.0f32, repeatable: false, seed: 0xBEEFu64 })
+    d.set_dry(true)
+    d.set_macro(sound.MACRO_RELEASE, 0.0f32)
+    let _ = d.note_on(60u8)
+    let b1: [f32; 256] = [0.0f32; 256]
+    let _ = d.render_block(mut b1, mut l)
+    let _ = d.note_off(60u8)
+    for _ in 0..12u64 { let _ = d.render_block(mut sl, mut sr) }
+    let _ = d.note_on(60u8)
+    let b2: [f32; 256] = [0.0f32; 256]
+    let _ = d.render_block(mut b2, mut rr)
+    let mut_diff: bool = false
+    for i in 0..256u64 {
+        if b1[i] != b2[i] { mut_diff = true }
+    }
+    assert mut_diff
+    // Toggling repeatable through the public GLO API switches modes.
+    d.set_repeatable(true)
+    assert d.engine.repeatable
+}

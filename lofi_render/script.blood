@@ -8,6 +8,21 @@
 //   BLOCK:button:CONTROL         (panel button control number 0..40)
 //   BLOCK:dry:0|1
 //   BLOCK:pot:VALUE              (0..1023, shown on screen only)
+//   BLOCK:midi:HEX               (raw MIDI bytes into the parser, up to 8)
+//   BLOCK:hold:0|1               (latch notes)
+//   BLOCK:chord:0|1              (one key plays a chord)
+//   BLOCK:drone:0|1              (sustained bar-aligned drone)
+//   BLOCK:bars:1|2|4|8           (drone loop length)
+//   BLOCK:bed:0..4               (VINYL RAIN HISS ROOM WIND)
+//   BLOCK:repeat:0|1             (repeatable seed toggle)
+//   BLOCK:scale:0..3             (MAJ MIN SUS PNT)
+//   BLOCK:ctype:0..2             (TRI 7TH 9TH)
+//   BLOCK:chan:0..16             (0 = OMNI, 1..16)
+//   BLOCK:tune:CENTS             (-100..100)
+//   BLOCK:clk:0|1                (MIDI clock follow)
+//   BLOCK:vel:0|1                (0 fixed, 1 follow MIDI velocity)
+//   BLOCK:padlearn:0|1           (arm one-shot pad map learn)
+//   BLOCK:clock / BLOCK:start / BLOCK:stop (MIDI transport shortcuts)
 
 namespace lofi_render.script
 
@@ -18,6 +33,23 @@ pub const KIND_MACRO: u8 = 4u8
 pub const KIND_BUTTON: u8 = 5u8
 pub const KIND_DRY: u8 = 6u8
 pub const KIND_POT: u8 = 7u8
+pub const KIND_MIDI: u8 = 8u8
+pub const KIND_HOLD: u8 = 9u8
+pub const KIND_CHORD: u8 = 10u8
+pub const KIND_DRONE: u8 = 11u8
+pub const KIND_BARS: u8 = 12u8
+pub const KIND_BED: u8 = 13u8
+pub const KIND_REPEAT: u8 = 14u8
+pub const KIND_SCALE: u8 = 15u8
+pub const KIND_CTYPE: u8 = 16u8
+pub const KIND_CHAN: u8 = 17u8
+pub const KIND_TUNE: u8 = 18u8
+pub const KIND_CLK: u8 = 19u8
+pub const KIND_VEL: u8 = 20u8
+pub const KIND_PADLEARN: u8 = 21u8
+pub const KIND_CLOCK: u8 = 22u8
+pub const KIND_START: u8 = 23u8
+pub const KIND_STOP: u8 = 24u8
 
 pub const PARITY_SCRIPT: str = "0:on:60;24:on:53;48:off:60;56:off:53;64:on:64;80:off:64"
 
@@ -27,10 +59,16 @@ pub struct Event {
     pub kind: u8
     pub a: i32
     pub value: f32
+    pub d: [u8; 8]
+    pub n: u8
 }
 
 pub fn Event.none() -> Event {
-    Event { block: 0u64, kind: 0u8, a: 0i32, value: 0.0f32 }
+    Event { block: 0u64, kind: 0u8, a: 0i32, value: 0.0f32, d: [0u8; 8], n: 0u8 }
+}
+
+fn make_event(block: u64, kind: u8, a: i32, value: f32) -> Event {
+    Event { block: block, kind: kind, a: a, value: value, d: [0u8; 8], n: 0u8 }
 }
 
 fn parse_block(s: str) -> Option<u64> {
@@ -54,13 +92,59 @@ fn parse_float(s: str) -> Option<f32> {
     .Some(v)
 }
 
+fn parse_bool(s: str) -> Option<bool> {
+    let v: i32 = parse_int(s) ?? -1i32
+    if v == 0i32 {
+        .Some(false)
+    } else if v == 1i32 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+fn hex_nibble(c: u8) -> i32 {
+    if c >= 48u8 && c <= 57u8 {
+        (c - 48u8).to_i32()
+    } else if c >= 65u8 && c <= 70u8 {
+        (c - 55u8).to_i32()
+    } else if c >= 97u8 && c <= 102u8 {
+        (c - 87u8).to_i32()
+    } else {
+        -1i32
+    }
+}
+
+fn parse_hex(s: str) -> ([u8; 8], u8) {
+    let out: [u8; 8] = [0u8; 8]
+    let n: u64 = s.len()
+    if n == 0u64 || (n % 2u64) != 0u64 || n / 2u64 > 8u64 {
+        return (out, 0u8)
+    }
+    let count: u64 = n / 2u64
+    let i: u64 = 0u64
+    while i < count {
+        let hi: i32 = hex_nibble(s.byte(i * 2u64))
+        let lo: i32 = hex_nibble(s.byte(i * 2u64 + 1u64))
+        if hi < 0i32 || lo < 0i32 {
+            return (out, 0u8)
+        }
+        out[i] = ((hi * 16i32) + lo).to_u8()
+        i += 1u64
+    }
+    (out, count.to_u8())
+}
+
 pub fn parse_event(piece: str) -> Option<Event> {
     let raw: str = piece.trim()
     if raw.is_empty() {
         return .None
     }
+    if raw == "clock" || raw == "start" || raw == "stop" {
+        return .None
+    }
     let parts: Vec<str> = raw.split(":")
-    if parts.len() < 3u64 {
+    if parts.len() < 2u64 {
         return .None
     }
     let block: u64 = parse_block(parts[0]) ?? 0xFFFFFFFFFFFFFFFFu64
@@ -68,44 +152,111 @@ pub fn parse_event(piece: str) -> Option<Event> {
         return .None
     }
     let kind_s: str = parts[1].trim()
+    if kind_s == "clock" || kind_s == "start" || kind_s == "stop" {
+        let k: u8 = if kind_s == "clock" { KIND_CLOCK } else if kind_s == "start" { KIND_START } else { KIND_STOP }
+        return .Some(make_event(block, k, 0i32, 0.0f32))
+    }
+    if parts.len() < 3u64 {
+        return .None
+    }
     if kind_s == "on" || kind_s == "noteon" {
         let note: i32 = parse_int(parts[2]) ?? -1i32
         if note < 0i32 || note > 127i32 { return .None }
-        return .Some(Event { block: block, kind: KIND_ON, a: note, value: 0.0f32 })
+        return .Some(make_event(block, KIND_ON, note, 0.0f32))
     }
     if kind_s == "off" || kind_s == "noteoff" {
         let note: i32 = parse_int(parts[2]) ?? -1i32
         if note < 0i32 || note > 127i32 { return .None }
-        return .Some(Event { block: block, kind: KIND_OFF, a: note, value: 0.0f32 })
+        return .Some(make_event(block, KIND_OFF, note, 0.0f32))
     }
     if kind_s == "knob" || kind_s == "encoder" {
         if parts.len() < 4u64 { return .None }
         let idx: i32 = parse_int(parts[2]) ?? -1i32
         let clicks: i32 = parse_int(parts[3]) ?? 0i32
         if idx < 0i32 || idx > 6i32 { return .None }
-        return .Some(Event { block: block, kind: KIND_KNOB, a: idx, value: clicks.to_f32() })
+        return .Some(make_event(block, KIND_KNOB, idx, clicks.to_f32()))
     }
     if kind_s == "macro" {
         if parts.len() < 4u64 { return .None }
         let idx: i32 = parse_int(parts[2]) ?? -1i32
         let value: f32 = parse_float(parts[3]) ?? -1.0f32
         if idx < 0i32 || idx > 6i32 || value < 0.0f32 || value > 1.0f32 { return .None }
-        return .Some(Event { block: block, kind: KIND_MACRO, a: idx, value: value })
+        return .Some(make_event(block, KIND_MACRO, idx, value))
     }
     if kind_s == "button" {
         let control: i32 = parse_int(parts[2]) ?? -1i32
         if control < 0i32 || control > 40i32 { return .None }
-        return .Some(Event { block: block, kind: KIND_BUTTON, a: control, value: 0.0f32 })
+        return .Some(make_event(block, KIND_BUTTON, control, 0.0f32))
     }
     if kind_s == "dry" {
-        let on: i32 = parse_int(parts[2]) ?? -1i32
-        if on != 0i32 && on != 1i32 { return .None }
-        return .Some(Event { block: block, kind: KIND_DRY, a: on, value: 0.0f32 })
+        let b: Option<bool> = parse_bool(parts[2])
+        if b is .None { return .None }
+        let on: bool = b ?? false
+        return .Some(make_event(block, KIND_DRY, if on { 1i32 } else { 0i32 }, 0.0f32))
     }
     if kind_s == "pot" {
         let v: i32 = parse_int(parts[2]) ?? -1i32
         if v < 0i32 || v > 1023i32 { return .None }
-        return .Some(Event { block: block, kind: KIND_POT, a: v, value: 0.0f32 })
+        return .Some(make_event(block, KIND_POT, v, 0.0f32))
+    }
+    if kind_s == "midi" {
+        let hex: str = parts[2].trim()
+        let res: ([u8; 8], u8) = parse_hex(hex)
+        let bytes: [u8; 8] = res.0
+        let n: u8 = res.1
+        if n == 0u8 { return .None }
+        return .Some(Event { block: block, kind: KIND_MIDI, a: 0i32, value: 0.0f32, d: bytes, n: n })
+    }
+    if kind_s == "hold" || kind_s == "chord" || kind_s == "drone" || kind_s == "repeat" || kind_s == "clk" || kind_s == "vel" || kind_s == "padlearn" {
+        let b: Option<bool> = parse_bool(parts[2])
+        if b is .None { return .None }
+        let on: bool = b ?? false
+        let k: u8 = if kind_s == "hold" {
+            KIND_HOLD
+        } else if kind_s == "chord" {
+            KIND_CHORD
+        } else if kind_s == "drone" {
+            KIND_DRONE
+        } else if kind_s == "repeat" {
+            KIND_REPEAT
+        } else if kind_s == "clk" {
+            KIND_CLK
+        } else if kind_s == "vel" {
+            KIND_VEL
+        } else {
+            KIND_PADLEARN
+        }
+        return .Some(make_event(block, k, if on { 1i32 } else { 0i32 }, 0.0f32))
+    }
+    if kind_s == "bars" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v != 1i32 && v != 2i32 && v != 4i32 && v != 8i32 { return .None }
+        return .Some(make_event(block, KIND_BARS, v, 0.0f32))
+    }
+    if kind_s == "bed" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v < 0i32 || v > 4i32 { return .None }
+        return .Some(make_event(block, KIND_BED, v, 0.0f32))
+    }
+    if kind_s == "scale" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v < 0i32 || v > 3i32 { return .None }
+        return .Some(make_event(block, KIND_SCALE, v, 0.0f32))
+    }
+    if kind_s == "ctype" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v < 0i32 || v > 2i32 { return .None }
+        return .Some(make_event(block, KIND_CTYPE, v, 0.0f32))
+    }
+    if kind_s == "chan" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v < 0i32 || v > 16i32 { return .None }
+        return .Some(make_event(block, KIND_CHAN, v, 0.0f32))
+    }
+    if kind_s == "tune" {
+        let v: f32 = parse_float(parts[2]) ?? -999.0f32
+        if v < -100.0f32 || v > 100.0f32 { return .None }
+        return .Some(make_event(block, KIND_TUNE, 0i32, v))
     }
     .None
 }

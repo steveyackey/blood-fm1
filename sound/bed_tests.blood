@@ -1,0 +1,147 @@
+namespace sound
+
+priv fn bed_near(a: f32, b: f32, tol: f32) -> bool {
+    let d: f32 = a - b
+    (if d < 0.0f32 { -d } else { d }) <= tol
+}
+
+test "bed zero level is silent" {
+    let b: Bed = Bed.new()
+    b.configure(0.0f32, SAMPLE_RATE)
+    let _ = b.reset(1234u64, true)
+    let s: (f32, f32) = b.process()
+    assert s.0 == 0.0f32 && s.1 == 0.0f32
+    b.configure(1.0f32, SAMPLE_RATE)
+    let s2: (f32, f32) = b.process()
+    assert s2.0 != 0.0f32 || s2.1 != 0.0f32
+}
+
+test "bed kinds are finite non-silent stereo noise" {
+    for kind in 0..BED_KIND_COUNT {
+        let b: Bed = Bed.new()
+        b.set_kind(kind)
+        b.reset(20270102u64, true)
+        b.configure(0.5f32, SAMPLE_RATE)
+        let mut_energy: f32 = 0.0f32
+        let mut_diff: f32 = 0.0f32
+        let mut_peak: f32 = 0.0f32
+        for _ in 0..2000u64 {
+            let s: (f32, f32) = b.process()
+            assert std.f32.is_finite(s.0)
+            assert std.f32.is_finite(s.1)
+            let al: f32 = if s.0 < 0.0f32 { -s.0 } else { s.0 }
+            let ar: f32 = if s.1 < 0.0f32 { -s.1 } else { s.1 }
+            if al > mut_peak { mut_peak = al }
+            if ar > mut_peak { mut_peak = ar }
+            mut_energy += s.0 * s.0 + s.1 * s.1
+            mut_diff += if s.0 > s.1 { s.0 - s.1 } else { s.1 - s.0 }
+        }
+        assert mut_energy > 0.001f32
+        assert mut_peak <= 2.0f32
+        assert mut_diff > 0.0001f32
+        // Level halves amplitude linearly.
+        let b2: Bed = Bed.new()
+        b2.set_kind(kind)
+        b2.reset(20270102u64, true)
+        b2.configure(0.25f32, SAMPLE_RATE)
+        let s1: (f32, f32) = b2.process()
+        let b3: Bed = Bed.new()
+        b3.set_kind(kind)
+        b3.reset(20270102u64, true)
+        b3.configure(0.5f32, SAMPLE_RATE)
+        let s2: (f32, f32) = b3.process()
+        let l1: f32 = s1.0
+        let r1: f32 = s1.1
+        let l2: f32 = s2.0
+        let r2: f32 = s2.1
+        assert bed_near(l2, l1 * 2.0f32, 0.0001f32)
+        assert bed_near(r2, r1 * 2.0f32, 0.0001f32)
+    }
+}
+
+test "bed deterministic from seed and changes with seed or kind" {
+    let a: Bed = Bed.new()
+    a.reset(0xCAFEu64, true)
+    a.configure(0.7f32, SAMPLE_RATE)
+    let b: Bed = Bed.new()
+    b.reset(0xCAFEu64, true)
+    b.configure(0.7f32, SAMPLE_RATE)
+    let c: Bed = Bed.new()
+    c.reset(0xBEEFu64, true)
+    c.configure(0.7f32, SAMPLE_RATE)
+    let mut_same: bool = true
+    let mut_diff: bool = false
+    for _ in 0..256u64 {
+        let x: (f32, f32) = a.process()
+        let y: (f32, f32) = b.process()
+        let z: (f32, f32) = c.process()
+        if x.0 != y.0 || x.1 != y.1 { mut_same = false }
+        if x.0 != z.0 || x.1 != z.1 { mut_diff = true }
+    }
+    assert mut_same
+    assert mut_diff
+
+    let v: Bed = Bed.new()
+    v.set_kind(BED_VINYL)
+    v.reset(99u64, true)
+    v.configure(0.6f32, SAMPLE_RATE)
+    let r: Bed = Bed.new()
+    r.set_kind(BED_RAIN)
+    r.reset(99u64, true)
+    r.configure(0.6f32, SAMPLE_RATE)
+    let mut_kind_diff: bool = false
+    for _ in 0..256u64 {
+        let x: (f32, f32) = v.process()
+        let y: (f32, f32) = r.process()
+        if x.0 != y.0 { mut_kind_diff = true }
+    }
+    assert mut_kind_diff
+}
+
+test "bed restart repeats and engine bed macro changes wet render" {
+    let b: Bed = Bed.new()
+    b.set_kind(BED_RAIN)
+    b.reset(77u64, true)
+    b.configure(0.8f32, SAMPLE_RATE)
+    let first: (f32, f32) = b.process()
+    for _ in 0..100u64 { let _ = b.process() }
+    b.restart(77u64)
+    let again: (f32, f32) = b.process()
+    assert first.0 == again.0 && first.1 == again.1
+
+    let e0 = Engine.new()
+    e0.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    e0.set_dry(true)
+    e0.set_macro(MACRO_BED, 1.0f32)
+    let l0: [f32; 128] = [0.0f32; 128]
+    let r0: [f32; 128] = [0.0f32; 128]
+    let _ = e0.render(mut l0, mut r0)
+    let mut_dry_silent: bool = true
+    for i in 0..128u64 {
+        if l0[i] != 0.0f32 || r0[i] != 0.0f32 { mut_dry_silent = false }
+    }
+    assert mut_dry_silent
+
+    let e1 = Engine.new()
+    e1.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    e1.set_macro(MACRO_BED, 0.0f32)
+    let l1: [f32; 256] = [0.0f32; 256]
+    let r1: [f32; 256] = [0.0f32; 256]
+    let _ = e1.render(mut l1, mut r1)
+    let e2 = Engine.new()
+    e2.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    e2.set_macro(MACRO_BED, 1.0f32)
+    let l2: [f32; 256] = [0.0f32; 256]
+    let r2: [f32; 256] = [0.0f32; 256]
+    let _ = e2.render(mut l2, mut r2)
+    let mut_diff: f32 = 0.0f32
+    let mut_energy: f32 = 0.0f32
+    for i in 0..256u64 {
+        let d: f32 = l2[i] - l1[i]
+        mut_diff += if d < 0.0f32 { -d } else { d }
+        mut_energy += l2[i] * l2[i]
+    }
+    assert mut_diff > 0.001f32
+    assert mut_energy > 0.0001f32
+}
+

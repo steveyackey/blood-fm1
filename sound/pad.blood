@@ -132,7 +132,7 @@ pub fn PadVoice.release(mut v: PadVoice, release_macro: f32, rate: f32) {
 
 /// Render one sample from the voice and advance its oscillators, filter and
 /// envelope. Returns 0 once the envelope has finished.
-pub fn PadVoice.next(mut v: PadVoice) -> f32 {
+pub fn PadVoice.next(mut v: PadVoice, vel_scale: f32) -> f32 {
     if v.stage == ENV_OFF {
         return 0.0f32
     }
@@ -184,6 +184,6 @@ pub fn PadVoice.next(mut v: PadVoice) -> f32 {
     if v.stage == ENV_OFF {
         return 0.0f32
     }
-    let out: f32 = v2 * lvl * PAD_VOICE_GAIN * FIXED_VELOCITY
+    let out: f32 = v2 * lvl * PAD_VOICE_GAIN * FIXED_VELOCITY * vel_scale
     finite_f32(out)
 }
