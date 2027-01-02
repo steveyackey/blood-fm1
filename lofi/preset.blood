@@ -1,21 +1,25 @@
-// Built-in and user presets for the lofi pad firmware.
+// Built-in and user presets for the lofi firmware.
 //
-// Four built-in presets stay at indices 0..3. Stored user presets occupy
-// indices 4..19 (16 slots) and are loaded from/saved to `fw.store` by
-// `lofi.main`; the pure `Core` keeps the same slots so host rendering and
-// tests can exercise browsing/loading without flash. Macro values are f32 in
-// 0..1 in panel order: Tone, Movement, Attack, Release, Tape, Space, Bed.
+// Each engine (0 pad, 1 keys, 2 grain) has eight built-in presets selected by
+// `preset_index` 0..7. User presets occupy indices 8..23 (16 slots) and are
+// loaded from/saved to `fw.store` by `lofi.main`; each user preset records the
+// engine and engine variant (pad 0, keys EP/BELL/CHOIR, grain VOX/STRINGS/
+// GLASS/AIR). Macro values are f32 in 0..1 in panel order: Tone, Movement,
+// Attack, Release, Tape, Space, Bed.
 
 namespace lofi.preset
 
-pub const COUNT: u32 = 4u32
+pub const COUNT: u32 = 8u32
+pub const BUILTIN_COUNT: u32 = 8u32
 pub const USER_CAP: u32 = 16u32
-pub const TOTAL_CAP: u32 = 20u32
+pub const TOTAL_CAP: u32 = 24u32
 
 @derive(Copy)
 pub struct UserPreset {
     pub used: bool
     pub dry: bool
+    pub engine: u8
+    pub variant: u8
     pub macros: [f32; 7]
 }
 
@@ -23,40 +27,178 @@ pub fn UserPreset.empty() -> UserPreset {
     UserPreset {
         used: false
         dry: false
+        engine: 0u8
+        variant: 0u8
         macros: [0.0f32; 7]
     }
 }
 
-pub fn name_of(index: u32) -> str {
-    if index == 1u32 {
-        "TAPE PAD"
-    } else if index == 2u32 {
-        "DRY INIT"
-    } else if index == 3u32 {
-        "DEEP SPACE"
+pub fn name_of(engine: u8, index: u32) -> str {
+    if engine == 1u8 {
+        if index == 1u32 {
+            "TINE EP"
+        } else if index == 2u32 {
+            "WORN RHODES"
+        } else if index == 3u32 {
+            "BELL KEYS"
+        } else if index == 4u32 {
+            "GLASS BELL"
+        } else if index == 5u32 {
+            "MUSIC BOX"
+        } else if index == 6u32 {
+            "TAPE CHOIR"
+        } else if index == 7u32 {
+            "VOX DREAM"
+        } else {
+            "WARM EP"
+        }
+    } else if engine == 2u8 {
+        if index == 1u32 {
+            "FROZEN STRINGS"
+        } else if index == 2u32 {
+            "GLASS CLOUD"
+        } else if index == 3u32 {
+            "SMEARED CHORD"
+        } else if index == 4u32 {
+            "TAPE ANGELS"
+        } else if index == 5u32 {
+            "GRAIN HARP"
+        } else if index == 6u32 {
+            "REVERSE BELLS"
+        } else if index == 7u32 {
+            "DUST CHOIR"
+        } else {
+            "CLOUD CHOIR"
+        }
     } else {
-        "WARM PAD"
+        if index == 1u32 {
+            "TAPE PAD"
+        } else if index == 2u32 {
+            "DRY INIT"
+        } else if index == 3u32 {
+            "DEEP SPACE"
+        } else if index == 4u32 {
+            "SOFT STRINGS"
+        } else if index == 5u32 {
+            "PWM MOTION"
+        } else if index == 6u32 {
+            "TAPE STORM"
+        } else if index == 7u32 {
+            "HOLLOW DRIFT"
+        } else {
+            "WARM PAD"
+        }
     }
 }
 
-pub fn macros_of(index: u32) -> [f32; 7] {
-    if index == 1u32 {
-        // TAPE PAD: darker, moving, more tape and a little space.
-        [0.48f32, 0.72f32, 0.55f32, 0.72f32, 0.78f32, 0.35f32, 0.25f32]
-    } else if index == 2u32 {
-        // DRY INIT: clean, quick pad for sampling into the MPC.
-        [0.55f32, 0.0f32, 0.20f32, 0.50f32, 0.0f32, 0.0f32, 0.0f32]
-    } else if index == 3u32 {
-        // DEEP SPACE: slow, wide and wet.
-        [0.42f32, 0.85f32, 0.65f32, 0.85f32, 0.35f32, 0.90f32, 0.10f32]
+pub fn macros_of(engine: u8, index: u32) -> [f32; 7] {
+    if engine == 1u8 {
+        if index == 1u32 {
+            // TINE EP: bright FM tine, quick attack, clean chain.
+            [0.78f32, 0.25f32, 0.03f32, 0.35f32, 0.35f32, 0.22f32, 0.0f32]
+        } else if index == 2u32 {
+            // WORN RHODES: softer, moving, heavy tape and a little vinyl.
+            [0.50f32, 0.55f32, 0.10f32, 0.60f32, 0.78f32, 0.40f32, 0.12f32]
+        } else if index == 3u32 {
+            // BELL KEYS: inharmonic chime with a long tail.
+            [0.68f32, 0.40f32, 0.02f32, 0.78f32, 0.30f32, 0.58f32, 0.0f32]
+        } else if index == 4u32 {
+            // GLASS BELL: bright sparse partials, deep space.
+            [0.88f32, 0.62f32, 0.00f32, 0.86f32, 0.18f32, 0.74f32, 0.08f32]
+        } else if index == 5u32 {
+            // MUSIC BOX: short lullaby bell.
+            [0.60f32, 0.30f32, 0.03f32, 0.55f32, 0.45f32, 0.40f32, 0.0f32]
+        } else if index == 6u32 {
+            // TAPE CHOIR: slow vocal swell through tape.
+            [0.48f32, 0.72f32, 0.50f32, 0.72f32, 0.68f32, 0.50f32, 0.18f32]
+        } else if index == 7u32 {
+            // VOX DREAM: dark, breathing choir pad.
+            [0.35f32, 0.85f32, 0.72f32, 0.88f32, 0.52f32, 0.68f32, 0.16f32]
+        } else {
+            // WARM EP: balanced electric piano.
+            [0.42f32, 0.30f32, 0.08f32, 0.45f32, 0.50f32, 0.30f32, 0.0f32]
+        }
+    } else if engine == 2u8 {
+        if index == 1u32 {
+            // FROZEN STRINGS: nearly frozen cloud over the string loop.
+            [0.55f32, 0.15f32, 0.35f32, 0.70f32, 0.42f32, 0.52f32, 0.08f32]
+        } else if index == 2u32 {
+            // GLASS CLOUD: bright glass partials drifting.
+            [0.68f32, 0.35f32, 0.20f32, 0.75f32, 0.35f32, 0.62f32, 0.06f32]
+        } else if index == 3u32 {
+            // SMEARED CHORD: wide grain overlap, slow attack/release.
+            [0.45f32, 0.45f32, 0.45f32, 0.80f32, 0.60f32, 0.55f32, 0.12f32]
+        } else if index == 4u32 {
+            // TAPE ANGELS: breath loop washed in tape and space.
+            [0.40f32, 0.30f32, 0.55f32, 0.75f32, 0.75f32, 0.50f32, 0.20f32]
+        } else if index == 5u32 {
+            // GRAIN HARP: short plucked grains, quick release.
+            [0.62f32, 0.55f32, 0.05f32, 0.40f32, 0.28f32, 0.45f32, 0.05f32]
+        } else if index == 6u32 {
+            // REVERSE BELLS: long reverse glass cloud.
+            [0.58f32, 0.40f32, 0.15f32, 0.85f32, 0.40f32, 0.78f32, 0.10f32]
+        } else if index == 7u32 {
+            // DUST CHOIR: dark airy dust bed.
+            [0.32f32, 0.18f32, 0.40f32, 0.60f32, 0.85f32, 0.45f32, 0.30f32]
+        } else {
+            // CLOUD CHOIR: frozen vox cloud.
+            [0.50f32, 0.25f32, 0.30f32, 0.65f32, 0.50f32, 0.58f32, 0.10f32]
+        }
     } else {
-        // WARM PAD: matches sound.DEFAULT_MACROS.
-        [0.60f32, 0.60f32, 0.45f32, 0.60f32, 0.45f32, 0.48f32, 0.0f32]
+        if index == 1u32 {
+            // TAPE PAD: darker, moving, more tape and a little space.
+            [0.48f32, 0.72f32, 0.55f32, 0.72f32, 0.78f32, 0.35f32, 0.25f32]
+        } else if index == 2u32 {
+            // DRY INIT: clean, quick pad for sampling into the MPC.
+            [0.55f32, 0.0f32, 0.20f32, 0.50f32, 0.0f32, 0.0f32, 0.0f32]
+        } else if index == 3u32 {
+            // DEEP SPACE: slow, wide and wet.
+            [0.42f32, 0.85f32, 0.65f32, 0.85f32, 0.35f32, 0.90f32, 0.10f32]
+        } else if index == 4u32 {
+            // SOFT STRINGS: slow string-machine swell.
+            [0.52f32, 0.78f32, 0.70f32, 0.75f32, 0.55f32, 0.45f32, 0.08f32]
+        } else if index == 5u32 {
+            // PWM MOTION: bright moving pulse pad.
+            [0.70f32, 0.90f32, 0.35f32, 0.55f32, 0.40f32, 0.35f32, 0.0f32]
+        } else if index == 6u32 {
+            // TAPE STORM: saturated, long release, vinyl.
+            [0.38f32, 0.55f32, 0.50f32, 0.90f32, 0.90f32, 0.25f32, 0.30f32]
+        } else if index == 7u32 {
+            // HOLLOW DRIFT: slow dark drone pad.
+            [0.45f32, 0.65f32, 0.85f32, 1.0f32, 0.30f32, 0.80f32, 0.20f32]
+        } else {
+            // WARM PAD: matches sound.DEFAULT_MACROS.
+            [0.60f32, 0.60f32, 0.45f32, 0.60f32, 0.45f32, 0.48f32, 0.0f32]
+        }
     }
 }
 
-pub fn dry_of(index: u32) -> bool {
-    index == 2u32
+pub fn dry_of(engine: u8, index: u32) -> bool {
+    engine == 0u8 && index == 2u32
+}
+
+pub fn variant_of(engine: u8, index: u32) -> u8 {
+    if engine == 1u8 {
+        if index == 3u32 || index == 4u32 || index == 5u32 {
+            1u8
+        } else if index == 6u32 || index == 7u32 {
+            2u8
+        } else {
+            0u8
+        }
+    } else if engine == 2u8 {
+        if index == 1u32 || index == 5u32 {
+            1u8
+        } else if index == 2u32 || index == 6u32 {
+            2u8
+        } else if index == 4u32 || index == 7u32 {
+            3u8
+        } else {
+            0u8
+        }
+    } else {
+        0u8
+    }
 }
 
 pub fn user_name(slot: u32) -> str {
@@ -78,11 +220,11 @@ pub fn user_name(slot: u32) -> str {
     else { "USER 16" }
 }
 
-pub fn display_name(index: u32) -> str {
-    if index < COUNT {
-        name_of(index)
+pub fn display_name(engine: u8, index: u32) -> str {
+    if index < BUILTIN_COUNT {
+        name_of(engine, index)
     } else if index < TOTAL_CAP {
-        user_name(index - COUNT)
+        user_name(index - BUILTIN_COUNT)
     } else {
         "WARM PAD"
     }

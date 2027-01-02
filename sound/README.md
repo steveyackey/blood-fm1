@@ -13,6 +13,11 @@ on the host and is intended to run on the FM-1 once `fw/` exists.
 | `dsp.blood` | `clamp`, finite sanitizing, `soft_sat` / `soft_limit`, cheap LFO sine, polyBLEP saw/pulse, note-to-Hz, seeded RNG and phase derivation |
 | `pool.blood` | host-owned `VoicePool` (12 slots), deterministic allocation and oldest-voice stealing |
 | `pad.blood` | `PadVoice`: three detuned band-limited saws, resonant TPT low-pass, slow ADSR envelope |
+| `keys.blood` | `KeysVoice`: fixed-point wavetable electric piano (EP), inharmonic additive bells (BELL) and detuned formant-table tape choir (CHOIR) |
+| `keys_data.blood` | Generated flash tables: 1024-point sine/choir/EP cycles and 64-step vibrato table (from `gen_keys_waves.py`) |
+| `grain.blood` | `GrainVoice`: two overlapping windowed grains per note reading flash loops forward/reverse with seeded respawns |
+| `grain_data.blood` | Generated flash loops: four seamless 8192-sample f32 loops VOX/STRINGS/GLASS/AIR (from `gen_grain_samples.py`) |
+| `gen_grain_samples.py`, `gen_keys_waves.py` | Deterministic generators for the baked tables (`--check` verifies committed output) |
 | `effects.blood` | `Chorus` (three-phase stereo), `Tape` (drive, wow, flutter, low-pass, hiss), `Reverb` (four delay lines, 64 KiB) |
 | `engine.blood` | `Engine` interface, timestamped event queue, musical position, dry bypass, output limiter |
 | `bed.blood` | `Bed` noise/texture source: VINYL, RAIN, HISS, ROOM, WIND; seeded xorshift32, fixed state, wet-only |
@@ -22,6 +27,8 @@ on the host and is intended to run on the FM-1 once `fw/` exists.
 ```blood
 let e = sound.Engine.new()
 e.init(sound.Config { sample_rate: 44117.6f32, repeatable: false, seed: 0x9E3779B97F4A7C15u64 })
+e.set_kind(.Keys) // or .Pad (default) / .Grain
+e.set_variant(sound.KEYS_EP) // keys 0..2, grain 0..3
 let _ = e.push_event(sound.Event.note_on(sample, bar, beat, 60u8))
 let _ = e.push_event(sound.Event.macro(sample, bar, beat, sound.MACRO_TAPE, 0.6f32))
 let _ = e.push_event(sound.Event.note_off(sample, bar, beat, 60u8))
@@ -49,6 +56,13 @@ let frames = e.render(mut left_block, mut right_block) // stereo f32 slices, equ
   Direct `note_on`/`note_off`/`set_macro` act at the current sample time.
 - **Fixed velocity**: keys have no velocity sensor; `NoteOn` carries no
   velocity and voices use `FIXED_VELOCITY = 0.85`.
+- **Engine kind/variant**: `sound.EngineKind` (`Pad`, `Keys`, `Grain`) with
+  `ENGINE_PAD/KEYS/GRAIN/COUNT`, `engine_kind_index/of/name`;
+  `Engine.kind`/`Engine.variant` and `Engine.set_kind`/`set_variant` reset the
+  voice arrays/pool on switch. `Engine.note_on`/`note_off`/`render` dispatch
+  by kind; keys/grain share the same stereo effects chain and bed. Keys and
+  grain pass through the shared two-pole engine tone low-pass
+  (`Engine.tone_alpha`, updated by the Tone macro).
 - **Macros** (0..7): `Tone` (pad filter cutoff), `Movement` (chorus depth,
   rate and mix), `Attack`, `Release`, `Tape` (drive/wow/flutter/low-pass/hiss),
   `Space` (reverb mix and decay), `Bed` (bed noise level; 0 is silent/free).
@@ -73,6 +87,27 @@ let frames = e.render(mut left_block, mut right_block) // stereo f32 slices, equ
   a linear slow attack / 0.9 s decay to 0.82 sustain / release envelope.
   Attack maps to 0.04–1.84 s, release to 0.08–4.58 s. Each voice costs 64 bytes
   and up to 12 run in parallel.
+- **`keys`**: fixed 12-voice pool. `KEYS_EP` (0) crossfades a warm electric
+  piano cycle to a bright FM-like attack cycle while a 9x sine tine partial
+  decays fast (1.15 s body decay to 0.30 sustain); `KEYS_BELL` (1) sums three
+  inharmonic partials (1 / 2.753 / 5.404) with separate decays and a 2.6 s
+  main decay to zero; `KEYS_CHOIR` (2) reads a detuned 1024-point formant
+  "ah" cycle pair with integer-table vibrato and 0.40 s decay to 0.88 sustain.
+  Phases are 32-bit fixed point, table lookups avoid per-sample float->int
+  conversions, and `Tone` maps to the engine low-pass (450 Hz..~15 kHz) plus
+  EP/bell brightness; `Movement` sets choir detune/vibrato and the shared
+  chorus; Attack maps 0.002–1.0 s (choir 0.025–1.7 s), Release 0.06–4.2 s.
+  Generators build `keys_data.blood`: 1024-entry sine, 64-entry vibrato,
+  formant choir and EP warm/bright cycles (16,640 B flash).
+- **`grain`**: fixed 12-voice pool, two parabolic-window grains per voice
+  (initial forward + reverse, then seeded deterministic respawns with
+  direction/pitch/duration jitter). Reads four baked seamless f32 loops from
+  flash (`GRAIN_SAMPLES`, 4 x 8192 at 22,050 Hz, root 49 cycles, 131,072 B)
+  with 16.16 fixed-point positions, linear interpolation and no RAM sample
+  copy. `Movement` maps to scan speed (`m² * 0.30` samples/output), grain
+  length (`0.30 - 0.20 m` s) and shared chorus; `Tone` is the engine LP;
+  Attack 0.006–1.5 s, Release 0.08–4.5 s. Seed comes from the engine RNG (or
+  `mix64(seed ^ note ^ constant)` in repeatable mode).
 - **`Chorus`**: stereo three-tap (0/120/240°) dual-LFO (slow + fast) modulated
   delay with fractional linear interpolation. Fixed 2 × 1024 `f32` delay lines
   (8 KiB). `Movement` controls mix, both depths and LFO rates.
@@ -167,6 +202,11 @@ deciding.
   with linear level, seed/kind determinism, restart repeat, dry bypass and
   wet macro response.
 - `wav_tests.blood`: WAV header/PCM16 encoding and metrics.
+- `keys_grain_tests.blood`: engine kind enum, EP/bell/choir pitch (C4/C5
+  autocorrelation), variant distinctness, tone/attack/movement/release and
+  repeatable seed retakes, 12-key bounded/finite, grain loop seam/length and
+  four variant distinctness, grain movement/tone/seed/release, 12 grain
+  voices, and no overflow/NaN/clipping.
 
 ## Licenses
 
@@ -177,16 +217,30 @@ copied, so no additional notice is needed. polyBLEP, TPT state-variable
 filters and Hadamard FDN are standard techniques. The repo's own MIT license
 applies.
 
-## Remaining work for step 2 (`fw/`)
+## Step 8 measurements (host/device)
 
-- Place `Engine` in static/BSS and drive `render` from the 128-frame DMA
-  halves at 44,117.6 Hz; map MIDI/panel events to timestamped `Event`s.
-- Verify on the pi32v2 target that only single-precision float helpers are
-  linked (especially `exp2`/`exp` used on note-on/macro changes) and that no
-  heap is used.
-- Measure the worst 64-frame block in the emulator and on hardware; revisit
-  the estimate above and optimize the pad/chorus/tape/reverb hot loops if the
-  budget margin is smaller than expected.
-- Add the `lofi/` main loop, hold/chord/drone, `bed` engine, and eventually
-  real MIDI clock following; `sound` exposes fixed macro routing, a controlled
-  event queue and deterministic seed mode ready for those.
+Measured in the emulator (`compat-240`) via `lofi/emulator_step8_check.sh` on
+the linked firmware (see `lofi/README.md` and `docs/firmware/lofi.md`):
+
+- Worst 12-voice keys block (BELL + chord + bed 1 + effects): `286,578`
+  cycles = **30.87%** of a 128-frame block at 320 MHz (`324,950` limit).
+- Worst 12-voice grain block (Movement 1 + bed 1 + effects): `315,024` cycles
+  = **33.93%** (`324,950` limit).
+- Pad regression: `305,825` cycles = 32.94%.
+- Firmware `.bin` `214,260 B`, `.fwsc` `234,516 B`; baked tables `147,712 B`
+  live in flash `.rodata`, not RAM. ELF has no double/soft-float helpers and
+  no allocator symbols; `Engine`/`Core` state + stack estimate ~219 KB < 400 KB.
+- `sound.Engine` still carries the host-side `std.f32.exp`/exp2 path in
+  `Tape.configure`/`PadVoice.set_tone`; the `lofi` firmware uses its local
+  f32-only render path (`lofi.fx`, `lofi.math`, `lofi.core`) and does not link
+  those helpers.
+
+## Remaining work
+
+- Real-hardware verification of the step 8 keys/grain timing, especially
+  flash cache misses for the 128 KiB grain table; emulator cycle counts do not
+  include flash cache misses yet.
+- Remove the local `lofi.fx`/`lofi.math` workaround once `sound` exposes an
+  f32-only init/render/tape-configure path and u32 delay indices.
+- Optional: more grain source loops / per-grain stereo panning, runtime
+  variant selection UI, and hardware-verified flash sample loading.

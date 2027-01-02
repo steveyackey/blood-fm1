@@ -18,7 +18,14 @@ pub struct Engine {
     pub repeatable: bool
     pub seed: u64
     pub pool: VoicePool
+    pub kind: u8
+    pub variant: u8
     pub voices: [PadVoice; 12]
+    pub keys_voices: [KeysVoice; 12]
+    pub grain_voices: [GrainVoice; 12]
+    pub tone_alpha: f32
+    pub tone_lp1: f32
+    pub tone_lp2: f32
     pub chorus: Chorus
     pub tape: Tape
     pub reverb: Reverb
@@ -44,7 +51,14 @@ pub fn Engine.new() -> Engine {
         repeatable: false
         seed: 0x9E3779B97F4A7C15u64
         pool: VoicePool.new()
+        kind: ENGINE_PAD
+        variant: 0u8
         voices: [v; 12]
+        keys_voices: keys_voices_zero()
+        grain_voices: grain_voices_zero()
+        tone_alpha: 0.2f32
+        tone_lp1: 0.0f32
+        tone_lp2: 0.0f32
         chorus: Chorus.new()
         tape: Tape.new()
         reverb: Reverb.new()
@@ -72,10 +86,17 @@ pub fn Engine.init(mut e: Engine, cfg: Config) {
     e.seed = if cfg.seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { cfg.seed }
     e.pool.reset()
     e.bed.set_kind(BED_VINYL)
+    e.kind = ENGINE_PAD
+    e.variant = 0u8
     let v: PadVoice = PadVoice.zero()
     for i in 0..MAX_VOICES {
         e.voices[i] = v
+        e.keys_voices[i] = KeysVoice.zero()
+        e.grain_voices[i] = GrainVoice.zero()
     }
+    e.tone_lp1 = 0.0f32
+    e.tone_lp2 = 0.0f32
+    e.tone_alpha = engine_tone_alpha(DEFAULT_MACROS[MACRO_TONE.to_u64()], rate)
     e.chorus.reset()
     e.chorus.configure(DEFAULT_MACROS[MACRO_MOVEMENT.to_u64()], rate)
     e.tape.reset(e.seed)
@@ -104,6 +125,39 @@ pub fn Engine.init(mut e: Engine, cfg: Config) {
     }
 }
 
+const ENG_TAU: f32 = 6.2831853f32
+const ENG_LOG2E: f32 = 1.4426950408889634f32
+
+/// Engine tone low-pass coefficient shared by keys and grain (host side).
+pub fn engine_tone_alpha(tone: f32, rate: f32) -> f32 {
+    let t: f32 = clamp01(tone)
+    let raw: f32 = 450.0f32 * std.f32.exp2(5.2f32 * t)
+    let fc: f32 = clamp_f32(raw, 120.0f32, rate * 0.42f32)
+    let e: f32 = std.f32.exp2((-ENG_TAU * fc / rate) * ENG_LOG2E)
+    1.0f32 - e
+}
+
+pub fn Engine.set_kind(mut e: Engine, kind: EngineKind) {
+    let k: u8 = engine_kind_index(kind)
+    if e.kind == k {
+        return
+    }
+    e.kind = k
+    e.pool.reset()
+    let pv: PadVoice = PadVoice.zero()
+    for i in 0..MAX_VOICES {
+        e.voices[i] = pv
+        e.keys_voices[i] = KeysVoice.zero()
+        e.grain_voices[i] = GrainVoice.zero()
+    }
+    e.tone_lp1 = 0.0f32
+    e.tone_lp2 = 0.0f32
+}
+
+pub fn Engine.set_variant(mut e: Engine, variant: u8) {
+    e.variant = variant
+}
+
 pub fn Engine.set_macro(mut e: Engine, index: u8, value: f32) {
     let v: f32 = clamp01(finite_f32(value))
     if index == MACRO_TONE {
@@ -111,9 +165,14 @@ pub fn Engine.set_macro(mut e: Engine, index: u8, value: f32) {
         for i in 0..MAX_VOICES {
             e.voices[i].set_tone(v, e.rate)
         }
+        e.tone_alpha = engine_tone_alpha(v, e.rate)
     } else if index == MACRO_MOVEMENT {
         e.macros[MACRO_MOVEMENT.to_u64()] = v
         e.chorus.configure(v, e.rate)
+        for i in 0..MAX_VOICES {
+            e.keys_voices[i].set_movement(v, e.rate)
+            e.grain_voices[i].set_movement(v, e.rate)
+        }
     } else if index == MACRO_ATTACK {
         e.macros[MACRO_ATTACK.to_u64()] = v
     } else if index == MACRO_RELEASE {
@@ -171,7 +230,37 @@ pub fn Engine.note_on(mut e: Engine, note: u8) -> u64 {
     let slot: u64 = res.0
     let stolen: bool = res.1
     e.last_stolen = stolen
-
+    let tone: f32 = e.macros[MACRO_TONE.to_u64()]
+    let attack: f32 = e.macros[MACRO_ATTACK.to_u64()]
+    let movement: f32 = e.macros[MACRO_MOVEMENT.to_u64()]
+    if e.kind == ENGINE_KEYS {
+        let p0: f32 = if e.repeatable { phase_from_seed(e.seed, note, 0u8) } else { e.rng.unit() }
+        let p1: f32 = if e.repeatable { phase_from_seed(e.seed, note, 1u8) } else { e.rng.unit() }
+        let p2: f32 = if e.repeatable { phase_from_seed(e.seed, note, 2u8) } else { e.rng.unit() }
+        if e.repeatable {
+            e.chorus.reset_phases(e.seed)
+            e.tape.reset_mod(e.seed)
+            e.bed.reset(e.seed, true)
+        }
+        let freq: f32 = note_to_hz(note)
+        e.keys_voices[slot].start(note, e.variant, freq, e.rate, tone, movement, attack, p0, p1, p2)
+        return slot
+    }
+    if e.kind == ENGINE_GRAIN {
+        if e.repeatable {
+            e.chorus.reset_phases(e.seed)
+            e.tape.reset_mod(e.seed)
+            e.bed.reset(e.seed, true)
+        }
+        let gseed: u64 = if e.repeatable {
+            mix64(e.seed ^ (note.to_u64() << 16u64) ^ 0x47524149u64)
+        } else {
+            e.rng.next()
+        }
+        let freq: f32 = note_to_hz(note)
+        e.grain_voices[slot].start(note, e.variant, freq, e.rate, movement, attack, gseed)
+        return slot
+    }
     let p0: f32 = 0.0f32
     let p1: f32 = 0.0f32
     let p2: f32 = 0.0f32
@@ -187,8 +276,6 @@ pub fn Engine.note_on(mut e: Engine, note: u8) -> u64 {
         p1 = e.rng.unit()
         p2 = e.rng.unit()
     }
-    let tone: f32 = e.macros[MACRO_TONE.to_u64()]
-    let attack: f32 = e.macros[MACRO_ATTACK.to_u64()]
     e.voices[slot].start(note, e.rate, tone, attack, p0, p1, p2)
     slot
 }
@@ -196,16 +283,27 @@ pub fn Engine.note_on(mut e: Engine, note: u8) -> u64 {
 /// Release all held voices for `note`. Returns how many were released.
 pub fn Engine.note_off(mut e: Engine, note: u8) -> u64 {
     let count: u64 = 0u64
+    let rel: f32 = e.macros[MACRO_RELEASE.to_u64()]
     for i in 0..MAX_VOICES {
         if e.pool.slots[i].state is .Held && e.pool.slots[i].note == note {
-            if e.voices[i].stage != ENV_OFF_CODE {
-                let rel: f32 = e.macros[MACRO_RELEASE.to_u64()]
-                e.voices[i].release(rel, e.rate)
+            if e.kind == ENGINE_KEYS {
+                if e.keys_voices[i].stage != 0u8 {
+                    e.keys_voices[i].release(rel, e.rate)
+                }
+            } else if e.kind == ENGINE_GRAIN {
+                if e.grain_voices[i].stage != 0u8 {
+                    e.grain_voices[i].release(rel, e.rate)
+                }
+            } else {
+                if e.voices[i].stage != ENV_OFF_CODE {
+                    e.voices[i].release(rel, e.rate)
+                }
             }
             count += 1u64
         }
     }
     e.pool.note_off(note)
+    count
 }
 
 fn apply_event(mut e: Engine, ev: Event) {
@@ -230,16 +328,44 @@ fn apply_event(mut e: Engine, ev: Event) {
 
 fn render_pad(mut e: Engine) -> f32 {
     let sum: f32 = 0.0f32
-    for i in 0..MAX_VOICES {
-        if !(e.pool.slots[i].state is .Free) {
-            let s: f32 = e.voices[i].next(1.0f32)
-            sum += s
-            if e.voices[i].stage == ENV_OFF_CODE {
-                e.pool.finish(i)
+    if e.kind == ENGINE_KEYS {
+        for i in 0..MAX_VOICES {
+            if !(e.pool.slots[i].state is .Free) {
+                let s: f32 = e.keys_voices[i].next(1.0f32)
+                sum += s
+                if e.keys_voices[i].stage == 0u8 {
+                    e.pool.finish(i)
+                }
             }
         }
+    } else if e.kind == ENGINE_GRAIN {
+        for i in 0..MAX_VOICES {
+            if !(e.pool.slots[i].state is .Free) {
+                let s: f32 = e.grain_voices[i].next(1.0f32)
+                sum += s
+                if e.grain_voices[i].stage == 0u8 {
+                    e.pool.finish(i)
+                }
+            }
+        }
+    } else {
+        for i in 0..MAX_VOICES {
+            if !(e.pool.slots[i].state is .Free) {
+                let s: f32 = e.voices[i].next(1.0f32)
+                sum += s
+                if e.voices[i].stage == ENV_OFF_CODE {
+                    e.pool.finish(i)
+                }
+            }
+        }
+        return sum
     }
-    sum
+    let a: f32 = e.tone_alpha
+    let l1: f32 = e.tone_lp1 + a * (sum - e.tone_lp1)
+    let l2: f32 = e.tone_lp2 + a * (l1 - e.tone_lp2)
+    e.tone_lp1 = l1
+    e.tone_lp2 = l2
+    l2
 }
 
 /// Render stereo frames into `left` and `right` (equal length slices; the

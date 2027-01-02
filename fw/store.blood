@@ -24,6 +24,12 @@ namespace fw.store
 //   256..772      payload: magic "LPB1" + 16 x 32-byte preset records
 //   772..4096     erased
 //
+// Payload magic and header version stay "LPB1"/1. Preset records gained the
+// engine (flags bits 2..3, 0 pad / 1 keys / 2 grain) and engine variant
+// (byte 31, previously reserved-zero). Old records decode as engine 0,
+// variant 0, so existing banks load unchanged; unknown engine/reserved/variant
+// values are rejected and treated as empty like any other bad record.
+//
 // Save procedure: encode the whole bank into a stack buffer, erase the
 // *inactive* copy sector, program the payload pages, read them back and check
 // the payload CRC, then program the 32-byte header last (with sequence =
@@ -53,6 +59,11 @@ pub const PAYLOAD_SIZE: u64 = PAYLOAD_HEADER_SIZE + PRESET_CAP * PRESET_RECORD_S
 pub const RECORD_SIZE: u64 = COPY_PAYLOAD_OFFSET + PAYLOAD_SIZE // 772
 pub const PRESET_FLAG_USED: u8 = 0x01u8
 pub const PRESET_FLAG_DRY: u8 = 0x02u8
+pub const PRESET_FLAG_ENGINE_SHIFT: u8 = 2u8
+pub const PRESET_FLAG_ENGINE_MASK: u8 = 0x0Cu8
+pub const PRESET_FLAG_RESERVED_MASK: u8 = 0xF0u8
+pub const PRESET_ENGINE_MAX: u8 = 2u8
+pub const PRESET_VARIANT_MAX: u8 = 7u8
 
 @derive(Copy)
 pub struct Preset {
@@ -62,6 +73,10 @@ pub struct Preset {
     pub macros: [u16; 7]
     pub used: bool
     pub dry: bool
+    /// 0 pad, 1 keys, 2 grain.
+    pub engine: u8
+    /// Engine-specific character (pad 0, keys 0..2, grain 0..3).
+    pub variant: u8
 }
 
 pub fn Preset.empty() -> Preset {
@@ -70,6 +85,8 @@ pub fn Preset.empty() -> Preset {
         macros: [0u16; 7]
         used: false
         dry: false
+        engine: 0u8
+        variant: 0u8
     }
 }
 
@@ -302,10 +319,13 @@ pub fn encode_payload(bank: Bank, mut out: [u8]) -> u64 {
             put_u16_le(mut out, base + 16u64 + mi * 2u64, rec.macros[mi])
             mi += 1u64
         }
+        let eng: u8 = if rec.engine > PRESET_ENGINE_MAX { PRESET_ENGINE_MAX } else { rec.engine }
+        let var: u8 = if rec.variant > PRESET_VARIANT_MAX { PRESET_VARIANT_MAX } else { rec.variant }
         let flags: u8 = (if rec.used { PRESET_FLAG_USED } else { 0u8 })
             | (if rec.dry { PRESET_FLAG_DRY } else { 0u8 })
+            | ((eng << PRESET_FLAG_ENGINE_SHIFT) & PRESET_FLAG_ENGINE_MASK)
         out[base + 30u64] = flags
-        out[base + 31u64] = 0u8
+        out[base + 31u64] = var
         p += 1u64
     }
     PAYLOAD_SIZE
@@ -322,7 +342,9 @@ pub fn decode_payload(bytes: [u8], mut bank: Bank) -> bool {
     while p < PRESET_CAP {
         let base: u64 = PAYLOAD_HEADER_SIZE + p * PRESET_RECORD_SIZE
         let flags: u8 = bytes[base + 30u64]
-        if (flags & 0xFCu8) != 0u8 || bytes[base + 31u64] != 0u8 {
+        let eng: u8 = (flags & PRESET_FLAG_ENGINE_MASK) >> PRESET_FLAG_ENGINE_SHIFT
+        let var: u8 = bytes[base + 31u64]
+        if (flags & PRESET_FLAG_RESERVED_MASK) != 0u8 || eng > PRESET_ENGINE_MAX || var > PRESET_VARIANT_MAX {
             return false
         }
         let rec: Preset = Preset.empty()
@@ -338,6 +360,8 @@ pub fn decode_payload(bytes: [u8], mut bank: Bank) -> bool {
         }
         rec.used = (flags & PRESET_FLAG_USED) != 0u8
         rec.dry = (flags & PRESET_FLAG_DRY) != 0u8
+        rec.engine = eng
+        rec.variant = var
         bank.presets[p] = rec
         p += 1u64
     }
@@ -638,8 +662,57 @@ test "store preset payload round trip and validation" {
     let trunc: [u8; 515] = [0u8; 515]
     assert !decode_payload(trunc, mut b2)
     let badflags: [u8; 516] = buf
-    badflags[PAYLOAD_HEADER_SIZE + 30u64] = 0x04u8
+    badflags[PAYLOAD_HEADER_SIZE + 30u64] = 0x10u8
     assert !decode_payload(badflags, mut b2)
+}
+
+test "store old and new preset records engine and variant" {
+    // Old LPB1 record: flags only used/dry, byte 31 zero. Decodes as pad/0.
+    let mut_bank: Bank = Bank.empty()
+    let p: Preset = Preset.empty()
+    p.used = true
+    p.macros[0] = 1000u16
+    mut_bank.presets[3] = p
+    let old_buf: [u8; 516] = [0u8; 516]
+    let _ = encode_payload(mut_bank, mut old_buf)
+    // Force the pre-Step-8 byte layout exactly (flags 0x01, byte 31 = 0).
+    old_buf[PAYLOAD_HEADER_SIZE + 3u64 * PRESET_RECORD_SIZE + 30u64] = 0x01u8
+    old_buf[PAYLOAD_HEADER_SIZE + 3u64 * PRESET_RECORD_SIZE + 31u64] = 0x00u8
+    let decoded: Bank = Bank.empty()
+    assert decode_payload(old_buf, mut decoded)
+    assert decoded.presets[3].used && !decoded.presets[3].dry
+    assert decoded.presets[3].engine == 0u8 && decoded.presets[3].variant == 0u8
+
+    // New records keep engine in flags bits 2..3 and variant in byte 31.
+    let new_bank: Bank = Bank.empty()
+    let q: Preset = Preset.empty()
+    q.used = true
+    q.dry = true
+    q.engine = 2u8
+    q.variant = 4u8
+    q.macros[6] = 4321u16
+    new_bank.presets[5] = q
+    let new_buf: [u8; 516] = [0u8; 516]
+    let _ = encode_payload(new_bank, mut new_buf)
+    let off: u64 = PAYLOAD_HEADER_SIZE + 5u64 * PRESET_RECORD_SIZE
+    assert (new_buf[off + 30u64] & PRESET_FLAG_ENGINE_MASK) == 0x08u8
+    assert new_buf[off + 31u64] == 4u8
+    let out: Bank = Bank.empty()
+    assert decode_payload(new_buf, mut out)
+    assert out.presets[5].used && out.presets[5].dry
+    assert out.presets[5].engine == 2u8 && out.presets[5].variant == 4u8
+    assert out.presets[5].macros[6] == 4321u16
+
+    // Unknown reserved bit, engine 3 and variant >7 are rejected.
+    let bad1: [u8; 516] = new_buf
+    bad1[off + 30u64] = bad1[off + 30u64] | 0x10u8
+    assert !decode_payload(bad1, mut out)
+    let bad2: [u8; 516] = new_buf
+    bad2[off + 30u64] = (bad2[off + 30u64] & 0xF3u8) | 0x0Cu8
+    assert !decode_payload(bad2, mut out)
+    let bad3: [u8; 516] = new_buf
+    bad3[off + 31u64] = 8u8
+    assert !decode_payload(bad3, mut out)
 }
 
 test "store header copy encoding crc and fallback selection" {

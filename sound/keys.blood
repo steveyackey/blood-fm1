@@ -1,0 +1,352 @@
+// `keys` engine: worn electric piano, inharmonic bells and tape choir.
+//
+// Fixed 12-voice pool state (owned by `sound.Engine` / `lofi.core`), pure f32,
+// deterministic, no allocation. Hot tables live in flash (.rodata, generated
+// by sound/gen_keys_waves.py). Oscillators use 32-bit fixed phase accumulators
+// and table lookups so each voice costs a few loads and adds per sample:
+//   KEYS_EP    - warm EP cycle crossfaded to a bright attack cycle + tine
+//                partial at 9x with a fast decay
+//   KEYS_BELL  - three inharmonic sine partials with different decays
+//   KEYS_CHOIR - detuned formant wavetable pair with integer-table vibrato
+// Tone maps to the shared engine low-pass (and EP/bell brightness); Movement
+// sets choir detune/vibrato and drives the shared chorus; Attack/Release are
+// envelopes. Start functions take a precomputed frequency so the firmware
+// path uses lofi.math.note_hz instead of libm.
+
+namespace sound
+
+pub const KEYS_EP: u8 = 0u8
+pub const KEYS_BELL: u8 = 1u8
+pub const KEYS_CHOIR: u8 = 2u8
+pub const KEYS_VARIANT_COUNT: u8 = 3u8
+
+const K_ENV_OFF: u8 = 0u8
+const K_ENV_ATTACK: u8 = 1u8
+const K_ENV_DECAY: u8 = 2u8
+const K_ENV_SUSTAIN: u8 = 3u8
+const K_ENV_RELEASE: u8 = 4u8
+
+const KEYS_EP_GAIN: f32 = 0.185f32
+const KEYS_BELL_GAIN: f32 = 0.165f32
+const KEYS_CHOIR_GAIN: f32 = 0.205f32
+const KEYS_PHASE_SCALE: f32 = 4294967296.0f32
+
+pub struct KeysVoice {
+    pub note: u8
+    pub variant: u8
+    pub stage: u8
+    pub phase0: u32
+    pub phase1: u32
+    pub phase2: u32
+    pub inc0: u32
+    pub inc1: u32
+    pub inc2: u32
+    pub base_inc: f32
+    pub detune_ratio: f32
+    pub level: f32
+    pub attack_inc: f32
+    pub decay_inc: f32
+    pub release_inc: f32
+    pub sustain: f32
+    pub fm_env: f32
+    pub fm_decay: f32
+    pub fm_amt: f32
+    pub tine_env: f32
+    pub tine_decay: f32
+    pub tine_amt: f32
+    pub tone: f32
+    pub vib_phase: u32
+    pub vib_inc: u32
+    pub vib_depth: u32
+}
+
+pub fn keys_voices_zero() -> [KeysVoice; 12] {
+    [
+        KeysVoice.zero(), KeysVoice.zero(), KeysVoice.zero(), KeysVoice.zero(),
+        KeysVoice.zero(), KeysVoice.zero(), KeysVoice.zero(), KeysVoice.zero(),
+        KeysVoice.zero(), KeysVoice.zero(), KeysVoice.zero(), KeysVoice.zero(),
+    ]
+}
+
+pub fn KeysVoice.zero() -> KeysVoice {
+    KeysVoice {
+        note: 0u8
+        variant: KEYS_EP
+        stage: K_ENV_OFF
+        phase0: 0u32
+        phase1: 0u32
+        phase2: 0u32
+        inc0: 0u32
+        inc1: 0u32
+        inc2: 0u32
+        base_inc: 0.0f32
+        detune_ratio: 1.0f32
+        level: 0.0f32
+        attack_inc: 0.0f32
+        decay_inc: 0.0f32
+        release_inc: 0.0f32
+        sustain: 0.0f32
+        fm_env: 0.0f32
+        fm_decay: 0.0f32
+        fm_amt: 0.0f32
+        tine_env: 0.0f32
+        tine_decay: 0.0f32
+        tine_amt: 0.0f32
+        tone: 0.0f32
+        vib_phase: 0u32
+        vib_inc: 0u32
+        vib_depth: 0u32
+    }
+}
+
+@inline
+fn keys_sin(phase: u32) -> f32 {
+    KEY_SIN_TABLE[(phase >> 22u32) & 1023u32]
+}
+
+@inline
+fn keys_choir(phase: u32) -> f32 {
+    KEY_CHOIR_WAVE[(phase >> 22u32) & 1023u32]
+}
+
+@inline
+fn keys_phase_u32(p: f32) -> u32 {
+    (wrap01(p) * KEYS_PHASE_SCALE).to_u32()
+}
+
+/// Start a keys voice. `freq` is the tuned note frequency in Hz.
+pub fn KeysVoice.start(
+    mut v: KeysVoice,
+    note: u8,
+    variant_in: u8,
+    freq_in: f32,
+    rate: f32,
+    tone_in: f32,
+    movement_in: f32,
+    attack_in: f32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+) {
+    let variant: u8 = if variant_in >= KEYS_VARIANT_COUNT { KEYS_VARIANT_COUNT - 1u8 } else { variant_in }
+    let tone: f32 = clamp01(tone_in)
+    let movement: f32 = clamp01(movement_in)
+    let attack: f32 = clamp01(attack_in)
+    let r: f32 = clamp_f32(finite_f32(rate), 8000.0f32, 48000.0f32)
+    let f: f32 = clamp_f32(finite_f32(freq_in), 8.0f32, r * 0.42f32)
+    let base: f32 = f / r
+    v.note = note
+    v.variant = variant
+    v.tone = tone
+    v.base_inc = base
+    v.detune_ratio = 1.0f32
+    v.phase0 = keys_phase_u32(p0)
+    v.phase1 = keys_phase_u32(p1)
+    v.phase2 = keys_phase_u32(p2)
+    v.level = 0.0f32
+    v.release_inc = 0.0f32
+    v.stage = K_ENV_ATTACK
+    let a: f32 = attack
+    let atk_s: f32 = if variant == KEYS_CHOIR {
+        0.025f32 + 1.70f32 * a * a
+    } else {
+        0.002f32 + 1.00f32 * a * a
+    }
+    v.attack_inc = 1.0f32 / std.f32.max(atk_s * r, 1.0f32)
+    let inc0: u32 = (base * KEYS_PHASE_SCALE).to_u32()
+    v.vib_phase = 0u32
+    v.vib_inc = 0u32
+    v.vib_depth = 0u32
+    if variant == KEYS_EP {
+        v.inc0 = inc0
+        v.inc1 = (base * 9.0f32 * KEYS_PHASE_SCALE).to_u32()
+        v.inc2 = 0u32
+        let hi_scale: f32 = clamp_f32(440.0f32 / f, 0.5f32, 1.4f32)
+        v.fm_env = 1.0f32
+        v.fm_decay = 1.0f32 / std.f32.max((0.16f32 + 0.14f32 * tone) * r, 1.0f32)
+        v.fm_amt = 0.0f32
+        v.tine_env = 1.0f32
+        v.tine_decay = 1.0f32 / std.f32.max(0.055f32 * r, 1.0f32)
+        v.tine_amt = (0.14f32 + 0.42f32 * tone) * hi_scale
+        v.sustain = 0.30f32
+        v.decay_inc = (1.0f32 - v.sustain) / std.f32.max(1.15f32 * r, 1.0f32)
+    } else if variant == KEYS_BELL {
+        v.inc0 = inc0
+        v.inc1 = (base * 2.753f32 * KEYS_PHASE_SCALE).to_u32()
+        v.inc2 = (base * 5.404f32 * KEYS_PHASE_SCALE).to_u32()
+        v.fm_env = 1.0f32
+        v.fm_decay = 1.0f32 / std.f32.max(0.50f32 * r, 1.0f32)
+        v.fm_amt = 0.28f32 + 0.45f32 * tone
+        v.tine_env = 1.0f32
+        v.tine_decay = 1.0f32 / std.f32.max(0.15f32 * r, 1.0f32)
+        v.tine_amt = 0.08f32 + 0.30f32 * tone
+        v.sustain = 0.0f32
+        v.decay_inc = 1.0f32 / std.f32.max(2.60f32 * r, 1.0f32)
+    } else {
+        v.detune_ratio = 1.0035f32 + 0.0045f32 * movement
+        v.inc0 = inc0
+        v.inc1 = (base * v.detune_ratio * KEYS_PHASE_SCALE).to_u32()
+        v.inc2 = 0u32
+        v.fm_env = 0.0f32
+        v.fm_decay = 0.0f32
+        v.fm_amt = 0.0f32
+        v.tine_env = 0.0f32
+        v.tine_decay = 0.0f32
+        v.tine_amt = 0.0f32
+        v.sustain = 0.88f32
+        v.decay_inc = (1.0f32 - v.sustain) / std.f32.max(0.40f32 * r, 1.0f32)
+        v.vib_phase = keys_phase_u32(p2)
+        v.vib_inc = (((4.1f32 + 1.5f32 * movement) / r) * KEYS_PHASE_SCALE).to_u32()
+        v.vib_depth = (movement * 6.0f32).to_u32()
+    }
+}
+
+/// Update the choir detune/vibrato when Movement changes.
+pub fn KeysVoice.set_movement(mut v: KeysVoice, movement_in: f32, rate: f32) {
+    if v.variant != KEYS_CHOIR {
+        return
+    }
+    let m: f32 = clamp01(movement_in)
+    let r: f32 = clamp_f32(finite_f32(rate), 8000.0f32, 48000.0f32)
+    v.detune_ratio = 1.0035f32 + 0.0045f32 * m
+    v.inc1 = (v.base_inc * v.detune_ratio * KEYS_PHASE_SCALE).to_u32()
+    v.vib_depth = (m * 6.0f32).to_u32()
+    v.vib_inc = (((4.1f32 + 1.5f32 * m) / r) * KEYS_PHASE_SCALE).to_u32()
+}
+
+/// Retune an active voice after GLO tuning changes.
+pub fn KeysVoice.retune(mut v: KeysVoice, freq_in: f32, rate: f32) {
+    let r: f32 = clamp_f32(finite_f32(rate), 8000.0f32, 48000.0f32)
+    let f: f32 = clamp_f32(finite_f32(freq_in), 8.0f32, r * 0.42f32)
+    let base: f32 = f / r
+    v.base_inc = base
+    let inc0: u32 = (base * KEYS_PHASE_SCALE).to_u32()
+    if v.variant == KEYS_EP {
+        v.inc0 = inc0
+        v.inc1 = (base * 9.0f32 * KEYS_PHASE_SCALE).to_u32()
+    } else if v.variant == KEYS_BELL {
+        v.inc0 = inc0
+        v.inc1 = (base * 2.753f32 * KEYS_PHASE_SCALE).to_u32()
+        v.inc2 = (base * 5.404f32 * KEYS_PHASE_SCALE).to_u32()
+    } else {
+        v.inc0 = inc0
+        v.inc1 = (base * v.detune_ratio * KEYS_PHASE_SCALE).to_u32()
+    }
+}
+
+pub fn KeysVoice.release(mut v: KeysVoice, release_macro: f32, rate: f32) {
+    if v.stage == K_ENV_OFF || v.stage == K_ENV_RELEASE {
+        return
+    }
+    let rel: f32 = clamp01(release_macro)
+    let rel_s: f32 = 0.06f32 + 4.2f32 * rel * rel
+    let rel_samples: f32 = std.f32.max(rel_s * rate, 1.0f32)
+    v.release_inc = std.f32.max(v.level / rel_samples, 0.000001f32)
+    v.stage = K_ENV_RELEASE
+}
+
+/// Render one sample. Returns 0 once the envelope has finished.
+@inline(never)
+@overflow(wrap)
+pub fn KeysVoice.next(mut v: KeysVoice, vel_scale: f32) -> f32 {
+    if v.stage == K_ENV_OFF {
+        return 0.0f32
+    }
+    let raw: f32 = if v.variant == KEYS_EP {
+        let idx: u32 = (v.phase0 >> 22u32) & 1023u32
+        let warm: f32 = KEY_EP_WARM[idx]
+        let bright: f32 = KEY_EP_BRIGHT[idx]
+        let tine: f32 = keys_sin(v.phase1) * (v.tine_env * v.tine_amt)
+        let mix: f32 = v.fm_env
+        v.phase0 = v.phase0 + v.inc0
+        v.phase1 = v.phase1 + v.inc1
+        warm + (bright - warm) * mix + tine
+    } else if v.variant == KEYS_BELL {
+        let s0: f32 = keys_sin(v.phase0)
+        let s1: f32 = keys_sin(v.phase1)
+        let s2: f32 = keys_sin(v.phase2)
+        v.phase0 = v.phase0 + v.inc0
+        v.phase1 = v.phase1 + v.inc1
+        v.phase2 = v.phase2 + v.inc2
+        s0 * 0.62f32 + s1 * (v.fm_env * v.fm_amt) + s2 * (v.tine_env * v.tine_amt)
+    } else {
+        let off: i32 = if v.vib_depth > 0u32 {
+            let lfo: i32 = KEY_VIB_TABLE[(v.vib_phase >> 26u32) & 63u32]
+            v.vib_phase = v.vib_phase + v.vib_inc
+            let d: i32 = v.vib_depth.to_i32()
+            (lfo * d) >> 8i32
+        } else {
+            0i32
+        }
+        let i0: u32 = (((v.phase0 >> 22u32).to_i32() + off) & 1023i32).to_u32()
+        let i1: u32 = (((v.phase1 >> 22u32).to_i32() + off) & 1023i32).to_u32()
+        let w0: f32 = KEY_CHOIR_WAVE[i0]
+        let w1: f32 = KEY_CHOIR_WAVE[i1]
+        v.phase0 = v.phase0 + v.inc0
+        v.phase1 = v.phase1 + v.inc1
+        (w0 + w1 * 0.85f32) * 0.58f32
+    }
+
+    if v.fm_decay > 0.0f32 && v.fm_env > 0.0f32 {
+        let e: f32 = v.fm_env - v.fm_decay
+        v.fm_env = if e < 0.0f32 { 0.0f32 } else { e }
+    }
+    if v.tine_decay > 0.0f32 && v.tine_env > 0.0f32 {
+        let e: f32 = v.tine_env - v.tine_decay
+        v.tine_env = if e < 0.0f32 { 0.0f32 } else { e }
+    }
+
+    let lvl0: f32 = v.level
+    let lvl: f32 = lvl0
+    if v.stage == K_ENV_ATTACK {
+        let l: f32 = lvl0 + v.attack_inc
+        if l >= 1.0f32 {
+            lvl = 1.0f32
+            v.stage = K_ENV_DECAY
+        } else {
+            lvl = l
+        }
+    } else if v.stage == K_ENV_DECAY {
+        let l: f32 = lvl0 - v.decay_inc
+        if l <= v.sustain {
+            lvl = v.sustain
+            if v.sustain <= 0.0f32 {
+                v.stage = K_ENV_OFF
+            } else {
+                v.stage = K_ENV_SUSTAIN
+            }
+        } else {
+            lvl = l
+        }
+    } else if v.stage == K_ENV_RELEASE {
+        let l: f32 = lvl0 - v.release_inc
+        if l <= 0.0f32 {
+            lvl = 0.0f32
+            v.stage = K_ENV_OFF
+        } else {
+            lvl = l
+        }
+    }
+    v.level = lvl
+    if v.stage == K_ENV_OFF {
+        return 0.0f32
+    }
+    let gain: f32 = if v.variant == KEYS_EP {
+        KEYS_EP_GAIN
+    } else if v.variant == KEYS_BELL {
+        KEYS_BELL_GAIN
+    } else {
+        KEYS_CHOIR_GAIN
+    }
+    finite_f32(raw * lvl * gain * FIXED_VELOCITY * vel_scale)
+}
+
+pub fn keys_variant_name(variant: u8) -> str {
+    if variant == KEYS_BELL {
+        "BELL"
+    } else if variant == KEYS_CHOIR {
+        "CHOIR"
+    } else {
+        "EP"
+    }
+}

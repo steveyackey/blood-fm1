@@ -1,8 +1,10 @@
-# Step 7: `lofi` firmware with MIDI, chord, hold, drone, bed and GLO
+# Steps 5, 7 and 8: `lofi` firmware with pad, keys, grain, MIDI and bed
 
 Status: implemented and verified in the emulator (`compat-240`). Not yet run
-on hardware. Step 5 (presets, flash store, safe boot, download mode) is
-preserved. Full module/API details are in
+on hardware. Step 5 (presets, flash store, safe boot, download mode) and
+Step 7 (MIDI, chord, hold, drone, bed, GLO) are preserved; Step 8 adds the
+`keys` and `grain` engines, engine switching and eight built-in presets per
+engine. Full module/API details are in
 [`lofi/README.md`](../../lofi/README.md), [`sound/README.md`](../../sound/README.md)
 and [`fw/README.md`](../../fw/README.md).
 
@@ -11,9 +13,13 @@ and [`fw/README.md`](../../fw/README.md).
 - `lofi.main.entry` builds with the unchanged toolchain into
   `build/lofi/fw/fw.{elf,bin,fwsc}`:
   `fm1 fw build lofi.main.entry --out build/lofi/fw --fwsc`.
-- `sound` pad engine + `bed` engine (vinyl crackle, rain, hiss, room tone,
-  wind), 12-voice pool, chorus/tape/reverb, 44,117.6 Hz, 128-frame ALNK0
-  halves, single precision only, no allocation after init.
+- Three sound engines sharing the 12-voice pool, seven macros and effects
+  chain: `pad` (three detuned saws + filter), `keys` (worn electric piano,
+  inharmonic bells, tape choir through fixed-point wavetables/FM-like cycles)
+  and `grain` (two-grain frozen clouds reading four baked loops from flash),
+  plus `bed` (vinyl crackle, rain, hiss, room tone, wind), chorus/tape/reverb,
+  44,117.6 Hz, 128-frame ALNK0 halves, single precision only, no allocation
+  after init. Engine switching and presets are described below.
 - **TRS MIDI in via `fw.midi` (UART1 RX DMA)**:
   - note on/off with running status, velocity-0 note-on = note-off;
   - channel filter set in GLO (0 = OMNI, 1..16);
@@ -216,3 +222,148 @@ per-session JSON summaries (`step7_*.json`).
   (plus `sound.Bed` and `sound.PadVoice.next`) to keep the linked firmware
   free of double-precision helpers; changing `sound.Engine`/`Tape.configure`
   itself to be f32-only remains future cleanup.
+
+
+## Step 8: `keys`, `grain`, engine switching and presets
+
+### Engines
+
+- **`keys`** (`sound/keys.blood`): fixed-point table-lookup voices in
+  `sound.KeysVoice` (12 fixed slots, 96 bytes each). Three variants, stored
+  with the preset and user slot:
+  - `EP` (0): warm electric-piano cycle crossfaded to a bright attack cycle,
+    plus a 9x tine partial with fast decay and a long body sustain.
+  - `BELL` (1): three additive inharmonic partials at ratios 1 / 2.753 / 5.404
+    with independent decays.
+  - `CHOIR` (2): two detuned readings of a 1024-point "ah" formant wavetable
+    with integer-table vibrato.
+  `Tone` sets the shared engine low-pass (450 Hz .. ~15 kHz) and EP/bell
+  brightness, `Movement` sets choir detune/vibrato and drives the shared
+  chorus, Attack/Release are envelopes, and Tape/Space/Bed are the shared
+  chain. Tuning from GLO retunes active keys voices.
+- **`grain`** (`sound/grain.blood`): each note runs two overlapping
+  parabolic-window grains (initial forward + reverse, then deterministic
+  seeded respawns with direction/pitch/duration jitter and Hann-like overlap)
+  reading the flash sample table with linear interpolation. Four baked
+  variants: `VOX`, `STRINGS`, `GLASS`, `AIR`. `Movement` maps to scan speed
+  (`m² * 0.30` samples/output), grain length (`0.30 - 0.20 m` s) and shared
+  chorus; `Tone` is the shared engine low-pass; Attack/Release are envelopes;
+  Tape/Space/Bed are shared. Grains read `sound.GRAIN_SAMPLES` directly from
+  flash (.rodata); nothing is copied into RAM.
+- **Baked tables**: `sound/grain_data.blood` holds four seamless 8192-sample
+  f32 loops at 22,050 Hz (root 49 cycles = 131.8909 Hz, 8-bit quantized
+  levels): 4 x 8192 x 4 B = 131,072 B (128 KiB). `sound/keys_data.blood`
+  holds the 1024-point sine/choir/EP cycles and 64-step vibrato table:
+  16,640 B. Both are generated deterministically by
+  `sound/gen_grain_samples.py` and `sound/gen_keys_waves.py` (run with
+  `--check` to verify the committed tables).
+- **Shared engine state**: `sound.Engine` now carries `keys_voices[12]`,
+  `grain_voices[12]`, fixed kind/variant fields and the two one-pole tone
+  filter states. `lofi.core` uses the same structs through the local f32-only
+  render path (`lofi.fx`/`lofi.math`) so the linked ELF still has no
+  double/soft-float helpers. `sound.EngineKind` (`Pad`, `Keys`, `Grain`) and
+  helpers `engine_kind_index/of/name` are shared by host and device.
+- **Engine switching**: OCT-/OCT+ cycle engines; switching clears the voice
+  pool and input bits, resets the tone filter and loads built-in preset 0 of
+  the new engine. Notes never overlap across engines.
+
+### Controls and UI
+
+- Main page shows `ENGINE` + engine name + variant (`EP`/`BELL`/`CHOIR`,
+  `VOX`/`STRINGS`/`GLASS`/`AIR`) under the preset name. `P<slot>/<count>`
+  counts 8 built-ins plus matching user presets for the current engine.
+- OCT- (control 0) / OCT+ (control 1) switch engine; status shows
+  `ENGINE: PAD/KEYS/GRAIN`. EDIT still opens preset browse and steps within
+  the current engine. All existing note keys, encoders 0..6, FX/SEL/ENV/LFO/
+  GLO/HOME/SAVE/ARP/SEQ/PLAY/REC, MIDI, pad learn, hold/chord/drone behavior
+  is preserved.
+- Engine diagnostics: `DIAG_ENGINE` at `0x01C55488` (0 pad, 1 keys, 2 grain)
+  and `DIAG_VARIANT` at `0x01C5548C` (extended diagnostics to 36 words / 144
+  bytes; existing 34-word reads remain valid).
+
+### Presets and flash format
+
+- 24 built-in presets: 8 per engine, selected by `preset_index` 0..7 within
+  the current engine. Pad 0..3 keep their original names/macros/dry flags
+  (`WARM PAD`, `TAPE PAD`, `DRY INIT`, `DEEP SPACE`) plus `SOFT STRINGS`,
+  `PWM MOTION`, `TAPE STORM`, `HOLLOW DRIFT`.
+- Keys: `WARM EP`, `TINE EP`, `WORN RHODES` (EP), `BELL KEYS`, `GLASS BELL`,
+  `MUSIC BOX` (BELL), `TAPE CHOIR`, `VOX DREAM` (CHOIR).
+- Grain: `CLOUD CHOIR` (VOX), `FROZEN STRINGS` (STRINGS), `GLASS CLOUD`
+  (GLASS), `SMEARED CHORD` (VOX), `TAPE ANGELS` (AIR), `GRAIN HARP`
+  (STRINGS), `REVERSE BELLS` (GLASS), `DUST CHOIR` (AIR).
+- 16 user slots at preset indices 8..23 store macros, dry, engine and variant.
+  Per-engine browsing/counting skips user slots belonging to other engines;
+  applying a user preset from another engine switches to that engine.
+- `fw.store` keeps header version 1 and payload magic `LPB1`/32-byte records:
+  preset flags bits 2..3 now hold engine (0..2), byte 31 (previously
+  reserved-zero) holds variant (0..7). Old records decode as engine 0 (pad),
+  variant 0, so existing flash banks load unchanged; reserved bits, engine 3
+  and variant >7 are rejected. Unit tests cover old and new records and
+  corruption; `emulator_step5_check.sh` save/flash-cut checks still pass
+  (user preset index is now 8 and built-in+user count 9 instead of 4/5).
+  Step 8 check also saves a keys BELL preset to USER 01 with engine=1,
+  variant=1.
+
+### Host renderer
+
+`lofi_render` adds script events `B:engine:pad|keys|grain` (or 0|1|2),
+`B:preset:0..7` and `B:variant:0..7`; all existing events are unchanged and
+the default parity script still produces the original 105-block WAV.
+
+### Step 8 verification
+
+Run in the dev shell with release emulator `/tmp/fm1-step8`:
+
+```sh
+nix develop -c blood build emulator.main --release -o /tmp/fm1-step8
+nix develop -c env FM1=/tmp/fm1-step8 sh lofi/emulator_step8_check.sh
+nix develop -c env SKIP_BUILD=1 FM1=/tmp/fm1-step8 sh lofi/emulator_step5_check.sh
+nix develop -c env SKIP_BUILD=1 FM1=/tmp/fm1-step8 sh lofi/emulator_step7_check.sh
+python3 sound/gen_grain_samples.py --check
+python3 sound/gen_keys_waves.py --check
+```
+
+| Check | Result |
+| --- | --- |
+| Engines/presets/UI | OCT+ -> KEYS WARM EP (preset 0, count 8, status `ENGINE: KEYS`); OCT+ -> GRAIN, 4 EDITs -> preset 4 TAPE ANGELS variant 3 (AIR); screens `step8_keys_ui.png`, `step8_grain_ui.png` |
+| Saved keys preset | BELL KEYS saved to USER 01 (`status=7`, `preset=8`, `store_status=2`, `seq=1`, `count=9`, engine=1, variant=1) |
+| Keys notes (wet, C4) | EP peak `0.1673`, rms `0.0698`, stereo `0.069`, Goertzel C4 `0.1382` vs E4 `0.0002` / A3 `0.0007`; BELL peak `0.1744`, rms `0.0497`, stereo `0.140`, C4 `0.0745`; CHOIR peak `0.0790`, rms `0.0167`, stereo `0.330`, C4 `0.0216` |
+| Grain notes (wet, C4) | VOX peak `0.2284`, rms `0.0501`, stereo `0.107`, C4 `0.0644`; STRINGS peak `0.2297`, rms `0.0393`, C4 `0.0980`; GLASS peak `0.1816`, rms `0.0339`, C4 `0.0480`; AIR peak `0.0888`, rms `0.0136`, stereo `0.470`; all four WAV hashes distinct |
+| Worst block keys | BELL 12 voices + 12-key chord + bed 1 + effects: `worst_refill=286,578` cycles = **30.87%** of a 128-frame block at 320 MHz (limit `324,950`), engine `268,385`, dropouts 0, audio peak `0.6272` |
+| Worst block grain | Movement 1 + 12 voices + bed 1 + effects: `worst_refill=315,024` cycles = **33.93%** (`324,950` limit), engine `297,152`, dropouts 0, audio peak `0.6448` |
+| Worst block pad (Step 7 preserved) | Step 7 check: `worst_refill=305,825` = **32.94%**, dropouts 0, peak `0.5161` |
+| App sizes | `.bin` `214,260 B`, `.fwsc` `234,516 B` (limit 400 KiB); `.elf` text `214,244` / data `0` / bss `2,264 B` |
+| Samples in image | Grain 4 x 8192 f32 = `131,072 B` (128 KiB) + keys tables `16,640 B` = `147,712 B` in `.rodata` flash, not RAM |
+| RAM estimate | entry frame `92,076 B` + `Core.new` transient `98,356 B` = `190,432 B` stack peak, plus ~28 KiB fixed DMA/screen/MIDI/diag = ~`219,104 B` (limit 400 KB); bss `2,264 B`; Core.new runs before audio/screen init and retained safe state is at low RAM `0x01C1F000` |
+| ELF symbol check | no double/soft-float helpers (`__adddf3`, `__muldf3`, `__addsf3`, `__fixuns*`, `__floatun*`, `std.f32*`, `__extendsfdf2`, `__truncdfsf2`); no malloc/calloc/realloc/`__blood_wasm_alloc`; runtime `free`/string helper remains linked from the string ABI as in Step 7 |
+| Device/host parity | original 105 blocks `79fff44f...` (unchanged); Step 7 226 blocks `3bed1a69...` (unchanged); Step 8 keys 181 blocks `cff751b5...` and grain 181 blocks `c97f160c...`, byte-identical device/host WAVs |
+| Host/workspace tests | sound/lofi/lofi_render/fw: 91 tests pass; full workspace `blood test`: 356 passed, 0 failed (keys/grain sound tests, presets/engine switch/script tests, store old/new tests); `blood check` ok, `blood lint sound lofi lofi_render fw` -> 0 findings |
+
+Artifacts under `build/lofi/` (gitignored): `step8_keys_{ep,bell,choir}.wav`,
+`step8_grain_{vox,strings,glass,air}.wav`, `step8_worst_{keys,grain}.wav`,
+`step8_{keys,grain}_{device,host}_parity.wav`, `step8_keys_ui.png`,
+`step8_grain_ui.png`, `step8_syms.txt`, and per-session JSON summaries.
+
+### Step 8 limitations
+
+- Still emulator-verified only; nothing in Step 8 has run on a real FM-1.
+  The 128 KiB grain table is read from flash: on hardware, cache misses
+  (32 KiB flash cache, ~300 cycles/miss) will add cost beyond the emulator's
+  compat-240 instruction count, so hardware profiling is needed before
+  trusting the 35% margin (33.93% worst case here). Keys tables (16 KiB) fit
+  in cache.
+- Engine variants (EP/BELL/CHOIR, VOX/STRINGS/GLASS/AIR) are selected by
+  built-in presets and saved with user presets; there is no separate runtime
+  variant encoder on GLO/main (the main page shows the current variant).
+- Grain loops are short (0.37 s) and periodic by construction; Movement
+  controls scan speed, grain length/overlap and chorus, not per-grain
+  arpeggiation/pitch sequence. Output is mono per voice into the shared
+  stereo chorus/tape/reverb chain.
+- Old flash banks decode as pad/variant 0 and load unchanged; older firmware
+  (before Step 8) rejects payload records with non-zero engine bits/variant
+  byte, which is safe (it treats the bank as empty). No new magic/version
+  bump was needed.
+- Step 8 presets are fixed built-ins; editing macros/variant and saving goes
+  through the existing 16 user slots (engine/variant stored). Pad/keys/grain
+  presets share the same seven macro knobs.

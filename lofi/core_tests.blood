@@ -7,14 +7,24 @@ priv fn near(a: f32, b: f32, tol: f32) -> bool {
 }
 
 test "presets names macros and edit cycling" {
-    assert lofi.preset.COUNT == 4u32
-    assert lofi.preset.name_of(0u32) == "WARM PAD"
-    assert lofi.preset.name_of(1u32) == "TAPE PAD"
-    assert lofi.preset.name_of(2u32) == "DRY INIT"
-    assert lofi.preset.name_of(3u32) == "DEEP SPACE"
-    assert lofi.preset.dry_of(2u32)
-    assert !lofi.preset.dry_of(0u32)
-    let m0: [f32; 7] = lofi.preset.macros_of(0u32)
+    assert lofi.preset.COUNT == 8u32
+    assert lofi.preset.BUILTIN_COUNT == 8u32
+    assert lofi.preset.name_of(0u8, 0u32) == "WARM PAD"
+    assert lofi.preset.name_of(0u8, 1u32) == "TAPE PAD"
+    assert lofi.preset.name_of(0u8, 2u32) == "DRY INIT"
+    assert lofi.preset.name_of(0u8, 3u32) == "DEEP SPACE"
+    assert lofi.preset.name_of(0u8, 7u32) == "HOLLOW DRIFT"
+    assert lofi.preset.name_of(1u8, 0u32) == "WARM EP"
+    assert lofi.preset.name_of(1u8, 7u32) == "VOX DREAM"
+    assert lofi.preset.name_of(2u8, 0u32) == "CLOUD CHOIR"
+    assert lofi.preset.name_of(2u8, 7u32) == "DUST CHOIR"
+    assert lofi.preset.dry_of(0u8, 2u32)
+    assert !lofi.preset.dry_of(0u8, 0u32)
+    assert !lofi.preset.dry_of(1u8, 2u32)
+    assert lofi.preset.variant_of(1u8, 3u32) == 1u8
+    assert lofi.preset.variant_of(1u8, 6u32) == 2u8
+    assert lofi.preset.variant_of(2u8, 4u32) == 3u8
+    let m0: [f32; 7] = lofi.preset.macros_of(0u8, 0u32)
     for i in 0..7u64 {
         assert m0[i] == sound.DEFAULT_MACROS[i]
     }
@@ -34,10 +44,16 @@ test "presets names macros and edit cycling" {
     c.button(lofi.core.BTN_EDIT)
     assert c.preset_index == 3u32
     assert !c.dry
+    // Pad has eight built-ins now; EDIT cycles 4..7 then wraps to 0.
+    c.button(lofi.core.BTN_EDIT)
+    assert c.preset_index == 4u32 && c.preset_name() == "SOFT STRINGS"
+    c.button(lofi.core.BTN_EDIT)
+    c.button(lofi.core.BTN_EDIT)
+    c.button(lofi.core.BTN_EDIT)
+    assert c.preset_index == 7u32
     c.button(lofi.core.BTN_EDIT)
     assert c.preset_index == 0u32
-    // Unknown button is ignored.
-    c.button(5u8)
+    c.button(lofi.core.BTN_HOME)
     assert c.preset_index == 0u32
 }
 
@@ -249,9 +265,11 @@ test "preset macro names in panel order" {
 test "user preset slots browsing and save target" {
     let c = lofi.core.Core.new()
     c.init(lofi.core.firmware_config())
-    assert c.preset_count() == 4u32
-    assert lofi.preset.display_name(0u32) == "WARM PAD"
-    assert lofi.preset.display_name(7u32) == "USER 04"
+    assert c.preset_count() == 8u32
+    assert lofi.preset.display_name(0u8, 0u32) == "WARM PAD"
+    assert lofi.preset.display_name(0u8, 8u32) == "USER 01"
+    assert lofi.preset.display_name(1u8, 0u32) == "WARM EP"
+    assert lofi.preset.display_name(2u8, 4u32) == "TAPE ANGELS"
     let full: [u8; 16] = [0u8; 16]
     lofi.preset.fill_user_name(mut full, 3u32)
     assert full[0] == 85u8 && full[4] == 32u8 && full[5] == 48u8 && full[6] == 52u8
@@ -261,22 +279,22 @@ test "user preset slots browsing and save target" {
     let custom: [f32; 7] = [0.10f32, 0.20f32, 0.30f32, 0.40f32, 0.50f32, 0.60f32, 0.70f32]
     c.set_user(0u32, true, custom)
     assert c.user_used(0u32)
-    assert c.preset_count() == 5u32
+    assert c.preset_count() == 9u32
     // Built-in selected -> next free user slot.
     c.apply_preset(0u32)
     assert c.save_target() == 1u32
-    // Load user preset 4.
-    c.apply_preset(4u32)
-    assert c.preset_index == 4u32
+    // Load user preset 8 (slot 0).
+    c.apply_preset(8u32)
+    assert c.preset_index == 8u32
     assert c.dry
     assert near(c.macro_value(0u8), 0.10f32, 0.0001f32)
     assert near(c.macro_value(6u8), 0.70f32, 0.0001f32)
     assert c.save_target() == 0u32
-    // Cycling skips unused slots: 4 -> 0 -> ... -> 4.
+    // Cycling skips unused slots: 8 -> 0 -> ... -> 8.
     c.next_preset()
     assert c.preset_index == 0u32
     c.step_preset(-1i32)
-    assert c.preset_index == 4u32
+    assert c.preset_index == 8u32
     c.next_preset()
     assert c.preset_index == 0u32
 
@@ -301,10 +319,10 @@ test "user preset slots browsing and save target" {
         c.set_user(i, false, custom)
         i += 1u32
     }
-    assert c.preset_count() == 20u32
+    assert c.preset_count() == 24u32
     c.apply_preset(1u32)
     assert c.save_target() == 0xFFFFFFFFu32
-    c.apply_preset(5u32)
+    c.apply_preset(9u32)
     assert c.save_target() == 1u32
 
     // Save readiness requires silence and no held/active voices.
@@ -317,7 +335,7 @@ test "user preset slots browsing and save target" {
     let r: [f32; 128] = [0.0f32; 128]
     let _ = idle.render_block(mut l, mut r)
     idle.commit_saved(0u32, true)
-    assert idle.preset_index == 4u32
+    assert idle.preset_index == 8u32
     assert idle.status == lofi.core.STATUS_SAVE_OK
     assert idle.status_text() == "SAVE: OK"
     assert idle.user_used(0u32)

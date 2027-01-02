@@ -68,3 +68,26 @@ test "bad step7 scripts are rejected" {
     assert lofi_render.script.parse_script("0:hold:2").is_none()
     assert lofi_render.script.parse_script("0:chan:17").is_none()
 }
+
+test "script parses step8 engine preset and variant events" {
+    let parsed = lofi_render.script.parse_script("0:engine:keys;4:preset:3;8:variant:2;12:engine:grain;16:engine:pad;20:engine:0;24:engine:1;28:engine:2")
+    assert parsed is .Some
+    let events: Vec<lofi_render.script.Event> = parsed.unwrap_or(Vec.new<lofi_render.script.Event>())
+    assert events.len() == 8u64
+    assert events[0].kind == lofi_render.script.KIND_ENGINE && events[0].a == 1i32
+    assert events[1].kind == lofi_render.script.KIND_PRESET && events[1].a == 3i32
+    assert events[2].kind == lofi_render.script.KIND_VARIANT && events[2].a == 2i32
+    assert events[3].kind == lofi_render.script.KIND_ENGINE && events[3].a == 2i32
+    assert events[4].kind == lofi_render.script.KIND_ENGINE && events[4].a == 0i32
+    assert events[5].kind == lofi_render.script.KIND_ENGINE && events[5].a == 0i32
+    assert events[6].kind == lofi_render.script.KIND_ENGINE && events[6].a == 1i32
+    assert events[7].kind == lofi_render.script.KIND_ENGINE && events[7].a == 2i32
+}
+
+test "bad step8 engine preset and variant scripts are rejected" {
+    assert lofi_render.script.parse_script("0:engine:bells").is_none()
+    assert lofi_render.script.parse_script("0:engine:3").is_none()
+    assert lofi_render.script.parse_script("0:preset:8").is_none()
+    assert lofi_render.script.parse_script("0:preset:-1").is_none()
+    assert lofi_render.script.parse_script("0:variant:8").is_none()
+}

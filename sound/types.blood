@@ -26,6 +26,47 @@ pub const MACRO_TAPE: u8 = 4u8
 pub const MACRO_SPACE: u8 = 5u8
 pub const MACRO_BED: u8 = 6u8
 
+/// Sound engine selected in the shared core/host/device path.
+@derive(Copy, Eq, Show)
+pub enum EngineKind {
+    Pad
+    Keys
+    Grain
+}
+
+pub const ENGINE_PAD: u8 = 0u8
+pub const ENGINE_KEYS: u8 = 1u8
+pub const ENGINE_GRAIN: u8 = 2u8
+pub const ENGINE_COUNT: u8 = 3u8
+
+pub fn engine_kind_index(kind: EngineKind) -> u8 {
+    match kind {
+        .Pad => ENGINE_PAD,
+        .Keys => ENGINE_KEYS,
+        .Grain => ENGINE_GRAIN,
+    }
+}
+
+pub fn engine_kind_of(index_in: u8) -> EngineKind {
+    if index_in == ENGINE_KEYS {
+        .Keys
+    } else if index_in == ENGINE_GRAIN {
+        .Grain
+    } else {
+        .Pad
+    }
+}
+
+pub fn engine_kind_name(index: u8) -> str {
+    if index == ENGINE_KEYS {
+        "KEYS"
+    } else if index == ENGINE_GRAIN {
+        "GRAIN"
+    } else {
+        "PAD"
+    }
+}
+
 /// A timestamped control event. `sample` is the sample clock, while `bar`
 /// (0-based, 4/4) and `beat` (0..4) carry the musical position beside it.
 @derive(Copy, Show)

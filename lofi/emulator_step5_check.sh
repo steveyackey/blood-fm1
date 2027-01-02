@@ -87,8 +87,8 @@ rm -rf .fm1/lf
 "$FM1" input --session lf 120:SAVE 200:SAVE^ 320:SAVE 400:SAVE^ --json >/dev/null
 FM1_FLASH_CUT=6 "$FM1" run --session lf --ms 500 --json >/dev/null
 DIAG=$(u32_at lf 0x01C55400 88)
-# status=9 (SAVE: FAIL), preset=4 (USER 01), store_status=3, store_seq=1, count=5
-echo "$DIAG" | grep -q '^[0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 0 900 0 9 4 0 0 60 60 45 60 45 48 0 3 1 5$' || { echo "FAIL lofi save/second cut: $DIAG"; exit 1; }
+# status=9 (SAVE: FAIL), preset=8 (USER 01), store_status=3, store_seq=1, count=9
+echo "$DIAG" | grep -q '^[0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 0 900 0 9 8 0 0 60 60 45 60 45 48 0 3 1 9$' || { echo "FAIL lofi save/second cut: $DIAG"; exit 1; }
 echo "PASS lofi SAVE -> USER 01, second save cut keeps old seq=1"
 
 rm -rf .fm1/lfs
@@ -96,9 +96,9 @@ rm -rf .fm1/lfs
 "$FM1" input --session lfs 120:SAVE 200:SAVE^ 320:SAVE 400:SAVE^ --json >/dev/null
 "$FM1" run --session lfs --ms 500 --json >/dev/null || true
 DIAG=$(u32_at lfs 0x01C55400 88)
-# status=7 (SAVE: OK), preset=4, store_status=2, store_seq=2, count=5
-echo "$DIAG" | grep -q '^[0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 0 900 0 7 4 0 0 60 60 45 60 45 48 0 2 2 5$' || { echo "FAIL lofi two saves: $DIAG"; exit 1; }
-echo "PASS lofi SAVE twice -> seq=2 USER 01 count=5"
+# status=7 (SAVE: OK), preset=8, store_status=2, store_seq=2, count=9
+echo "$DIAG" | grep -q '^[0-9]* [0-9]* [0-9]* [0-9]* [0-9]* 0 900 0 7 8 0 0 60 60 45 60 45 48 0 2 2 9$' || { echo "FAIL lofi two saves: $DIAG"; exit 1; }
+echo "PASS lofi SAVE twice -> seq=2 USER 01 count=9"
 
 # ---------------------------------------------------------------------------
 # 3. fw.safe boot counter: two failed starts then SAFE MODE screen (audio off)

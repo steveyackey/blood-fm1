@@ -1,20 +1,21 @@
-# `lofi`: Step 7 FM-1 pad firmware (MIDI, chord, hold, drone, bed)
+# `lofi`: FM-1 firmware (pad, keys, grain, MIDI, chord, hold, drone, bed)
 
-Steps 5 and 7 of the custom firmware plan
+Steps 5, 7 and 8 of the custom firmware plan
 ([`docs/firmware/README.md`](../docs/firmware/README.md)).
-This workspace member joins `sound` and `fw` into a playable pad: 27 note
-keys, seven encoders, panel buttons, main + GLO pages, TRS MIDI input with
+This workspace member joins `sound` and `fw` into a playable instrument: 27
+note keys, seven encoders, panel buttons, main + GLO pages, three engines
+(`pad`, `keys`, `grain`) with eight built-in presets each, TRS MIDI input with
 clock follow, Hold/Chord/Drone modes, the Bed noise engine, MIDI-learned pad
-notes, flash-stored user presets, safe boot/watchdog and safe/download screens. All audio and control
-logic is single-precision `f32`, allocates nothing after startup, and runs
-the same code on the host and the FM-1.
+notes, flash-stored user presets, safe boot/watchdog and safe/download screens.
+All audio and control logic is single-precision `f32`, allocates nothing after
+startup, and runs the same code on the host and the FM-1.
 
 ## Modules
 
 | File | Holds |
 | --- | --- |
-| `preset.blood` | Four built-in presets (`WARM PAD`, `TAPE PAD`, `DRY INIT`, `DEEP SPACE`), 16 user slots (`USER 01`..`USER 16`), macro names, fixed ASCII name helper |
-| `core.blood` | Pure `Core`: `sound.Engine` + Bed state, init/reset, macros, presets, note/chord/hold/drone routing, MIDI byte parser and clock follow, pad map/learn, GLO settings/tuning, save request, event queue, block render, scope/peak/diagnostics values |
+| `preset.blood` | Eight built-in presets per engine (24 total: pad, keys, grain), variant mapping, 16 user slots (`USER 01`..`USER 16`) storing engine/variant/macros/dry, macro names, fixed ASCII name helper |
+| `core.blood` | Pure `Core`: `sound.Engine` + Bed/keys/grain state, engine switch/variant, init/reset, macros, presets, note/chord/hold/drone routing, MIDI byte parser and clock follow, pad map/learn, GLO settings/tuning, save request, event queue, block render, scope/peak/diagnostics values |
 | `fx.blood` | Local f32-only chorus/tape processing and tape configure over `sound` effect structs with u32 delay indices |
 | `math.blood` | Deterministic single-precision `exp2`, `note_hz` (65-entry table + interpolation) |
 | `pcm.blood` | Sign-extended 24-bit ALNK word conversion and 16-bit WAV sample conversion shared with `lofi_render` |
@@ -27,6 +28,9 @@ the same code on the host and the FM-1.
 | `step7_parity_check.sh` | Step 7 device/host parity script (progression + MIDI + clock + GLO repeatable) |
 | `emulator_step7_check.sh` | Step 7 emulator verification: MIDI note/chord, hold, drone loop, bed, pad learn, clock, GLO, worst block |
 | `emulator_step5_check.sh` | Builds lofi + probes and verifies flash-cut old/new survival, reboot load, lofi SAVE, two-failed-start safe mode, safe/download screens |
+| `step8_tests.blood` | Host tests for 24 presets, engine switch buttons/API, user preset engine/variant switching, keys/grain rendering, pitch/tuning/macros/release, 12 voices, scripted determinism |
+| `step8_parity_check.sh` | Step 8 device/host parity scripts for keys and grain (181 blocks each) |
+| `emulator_step8_check.sh` | Step 8 emulator verification: engine/UI controls, all keys/grain variants, sonic checks, user preset save, worst blocks, sizes, RAM, ELF symbols, parity |
 
 `lofi_render/` is a separate host-only workspace member that renders a block
 script with the same `lofi.core.Core` and writes a WAV byte-compatible with
@@ -38,9 +42,10 @@ script with the same `lofi.core.Core` and writes a WAV byte-compatible with
 | --- | --- |
 | Note keys (controls 14..40, F3..G5, MIDI 53..79) | Note on/off through `sound.Engine` fixed velocity (`0.85`), 12-voice pool; also leaves preset-browse mode |
 | Encoders 0..6 | Macros 0..6 directly: Tone, Movement, Attack, Release, Tape, Space, Bed. One detent = `0.0625` (1/16), clamped 0..1 |
-| Encoder 1 after EDIT | Preset browser (`PRESETS` encoder on the panel): turns step through built-ins + used user presets; wrap around |
+| Encoder 1 after EDIT | Preset browser (`PRESETS` encoder on the panel): steps through the current engine's 8 built-ins + matching user presets; wrap around |
+| OCT- / OCT+ (controls 0/1) | Previous / next engine: `PAD` -> `KEYS` -> `GRAIN` -> `PAD`; stops voices and loads that engine's preset 0 (`ENGINE: PAD/KEYS/GRAIN`) |
 | PLAY (control 12) | Panic: release all held notes (`status = PLAY: ALL OFF`) |
-| EDIT (control 6) | Enter preset browse and advance to the next available preset (built-ins + user presets) |
+| EDIT (control 6) | Enter preset browse and advance to the next available preset for the current engine |
 | FX (control 2) | Toggle dry bypass, reflected on screen (`DRY`/`WET`) |
 | SAVE (control 9) | Request a flash save: `SAVE: WAIT` until no held/active voices, then save to the selected user slot or next free slot (`SAVE: OK`), `SAVE: FULL` if 16 slots are used, `SAVE: FAIL` on flash/JEDEC/verify error |
 | HOME (control 8) | Clear status to `HOME` and leave preset browse |
@@ -63,10 +68,26 @@ engine block indices deterministically.
 
 ### Presets and saving
 
-- Presets 0..3 are built-ins; slots 0..15 are user presets loaded at boot from
+- Each engine has 8 built-in presets selected by `preset_index` 0..7:
+  - pad: `WARM PAD`, `TAPE PAD`, `DRY INIT`, `DEEP SPACE`, `SOFT STRINGS`,
+    `PWM MOTION`, `TAPE STORM`, `HOLLOW DRIFT` (first four unchanged);
+  - keys: `WARM EP`, `TINE EP`, `WORN RHODES`, `BELL KEYS`, `GLASS BELL`,
+    `MUSIC BOX`, `TAPE CHOIR`, `VOX DREAM` (variants EP/EP/EP/BELL/BELL/
+    BELL/CHOIR/CHOIR);
+  - grain: `CLOUD CHOIR`, `FROZEN STRINGS`, `GLASS CLOUD`, `SMEARED CHORD`,
+    `TAPE ANGELS`, `GRAIN HARP`, `REVERSE BELLS`, `DUST CHOIR` (variants
+    VOX/STRINGS/GLASS/VOX/AIR/STRINGS/GLASS/AIR).
+- Slots 0..15 are user presets at preset indices 8..23, loaded at boot from
   `fw.store` (`0x93000`/`0x94000` alternating copies, 16 KiB gap outside app
-  and stock areas). Names are `USER 01`..`USER 16`, with seven macros
-  quantised to u16 fixed point in flash.
+  and stock areas). Each user preset stores seven quantised macros, dry, the
+  engine (0..2) and variant (pad 0, keys 0..2, grain 0..3). Names are
+  `USER 01`..`USER 16`. Per-engine browsing/counting skips user presets of
+  other engines; applying one switches engine if needed.
+- `fw.store` keeps header version 1 and payload magic `LPB1`/516-byte payload
+  with 32-byte records: flags bits 2..3 hold engine, byte 31 (formerly
+  reserved zero) holds variant. Old records decode as pad/variant 0 so
+  existing banks remain readable; reserved bits, engine 3 and variant >7 are
+  rejected (treated as bad/empty). `fw.store` tests cover old and new records.
 - SAVE overwrites the selected user preset if one is active, otherwise fills
   the first free slot and selects it. Saving does not happen automatically at
   boot and never touches stock areas. Flash JEDEC id must be one of
@@ -81,10 +102,9 @@ engine block indices deterministically.
 
 ### Main page
 
-- Top bar: preset name (scale 2) and `P<index>/<count>` (`count` = 4 +
-  used user presets). The original single-digit `P1/4` layout is kept for
-  small counts so the built-in screen hash is unchanged; two-digit layout
-  appears once user presets exist.
+- Top bar: preset name (scale 2), `ENGINE <name> <variant>` underneath, and
+  `P<slot+1>/<count>` (`count` = 8 built-ins + matching user presets for the
+  current engine). Single-digit layout for counts <=9, two-digit otherwise.
 - Seven rows: macro name, bar 0..1, percent value.
 - Scope (128 samples of the last rendered block, ±14 px), `VOX nn`, `WET`/`DRY`,
   level bar, and `POT nnn`.
@@ -179,9 +199,12 @@ buffer, before the MIDI ring):
 | `0x30..0x48` | seven macro percentages (0..100) |
 | `0x4C` | store status (`0` none, `1` loaded bank, `2` saved, `3` failed/full) |
 | `0x50` | last loaded/saved active sequence number |
-| `0x54` | preset count (built-ins + used user slots) |
+| `0x54` | preset count (8 built-ins + matching used user slots) |
+| `0x58..0x84` | Step 7 mode flags, chord/drone/MIDI/tune/bed/page/bar/beat |
+| `0x88` | engine kind (0 pad, 1 keys, 2 grain) |
+| `0x8C` | engine variant (keys 0..2, grain 0..3) |
 
-Read with `fm1 memory --session S --addr 0x01C55400 --len 88 --json`.
+Read with `fm1 memory --session S --addr 0x01C55400 --len 144 --json`.
 
 Retained safe state is at `0x01C1F000` (48 bytes, magic `SAFE`), separate
 from the diagnostics and DMA window.
@@ -224,10 +247,17 @@ render boundaries (`ms = (enable + (b - 1.5) * 696320) / 240000` at the
 emulator's compat-240 clock, where 128 frames = 696,320 cycles), runs 300 ms,
 renders the host WAV with the captured block count, and `cmp`s them.
 
-Observed after Step 7: 105 blocks, `79fff44f24bb39d7c128ff3435b6693f8967e363eb30f7d00dc2a96b8b41eb02`
-for both `build/lofi/lofi_device_parity.wav` and
-`build/lofi/lofi_host_parity.wav` (identical). The Step 7 parity script adds
-the new features and reports `3bed1a6915a66df0e9db04b5fa28030527843c9eb695dd50562636ac7d6af8fb`.
+Observed after Step 8: 105 blocks,
+`79fff44f24bb39d7c128ff3435b6693f8967e363eb30f7d00dc2a96b8b41eb02` for both
+`build/lofi/lofi_device_parity.wav` and
+`build/lofi/lofi_host_parity.wav` (identical, unchanged from Step 5).
+Step 7 parity reports 226 blocks,
+`3bed1a6915a66df0e9db04b5fa28030527843c9eb695dd50562636ac7d6af8fb`
+(unchanged). Step 8 parity (`step8_parity_check.sh`) reports 181 blocks for
+keys (`cff751b590c1f227823c6aca08a69d982962d7170285a1bc8f6d7752b52fab1e`)
+and 181 blocks for grain
+(`c97f160c756b5599176ef57f5dd1b1df05d19d0ac4187030c9363058e4943e3c`).
+
 
 ## Budgets and measurements
 
@@ -348,3 +378,98 @@ Commands and results from the final build (`/tmp/fm1-lofi`, `/tmp/fm1-step5`):
   exposes an f32-only init/render/tape-configure path and u32 delay indices.
 - Nothing here has run on a real FM-1; cycle estimates are from the emulator's
   compat-240 instruction count, not hardware.
+
+## Step 8 features and verification
+
+### Engines and baked tables
+
+- **keys** (`sound/keys.blood`): fixed 12-voice `sound.KeysVoice` (96 B each)
+  with 32-bit fixed phase accumulators and flash wavetable lookups:
+  EP (warm/bright cycle crossfade + 9x tine partial), BELL (3 inharmonic
+  partials 1 / 2.753 / 5.404), CHOIR (detuned 1024-point formant cycle pair +
+  integer vibrato table). Tone drives the shared engine one-pole low-pass pair
+  and EP/bell brightness; Movement drives choir detune/vibrato and the shared
+  chorus; Attack/Release envelopes; Tape/Space/Bed shared. GLO tuning retunes
+  active voices.
+- **grain** (`sound/grain.blood`): fixed 12-voice `sound.GrainVoice` (76 B
+  each, two 16 B grains per voice) reading flash loops (`sound.GRAIN_SAMPLES`)
+  with linear interpolation and parabolic windows: forward/reverse initial
+  grains, deterministic seeded respawns with jitter/direction/detune,
+  Movement -> scan speed + grain size + chorus, Tone -> shared LP, Attack/
+  Release envelopes, Tape/Space/Bed shared. No sample copy into RAM.
+- **Baked in flash**: grain 4 x 8192 f32 = `131,072 B` (128 KiB);
+  keys tables `16,640 B`; generated by `sound/gen_grain_samples.py` and
+  `sound/gen_keys_waves.py` (both support `--check`; verified in the emulator
+  check). Total `.rodata` additions `147,712 B`.
+- **EngineKind**: `sound.EngineKind { Pad, Keys, Grain }`,
+  `ENGINE_PAD/KEYS/GRAIN/COUNT`, `engine_kind_index/of/name`; shared by
+  `sound.Engine`, `lofi.core`, UI diagnostics and host renderer.
+- **Engine switch**: `Core.set_engine(.Keys|.Grain|.Pad)`, `set_engine_index`,
+  `cycle_engine`, `set_variant`; OCT-/OCT+ buttons cycle engines, stop voices,
+  clear input bits/LP and load preset 0 of the target engine. `Core.variant`
+  and `Core.engine_kind` are exposed to UI/diagnostics.
+
+### Presets and store compatibility
+
+- 8 built-ins per engine (24 total) with per-engine `preset_index` 0..7;
+  names/variants listed above. Pad 0..3 and all macros/dry flags preserved.
+- User slots 0..15 are preset indices 8..23; `UserPreset`/`fw.store.Preset`
+  carry `engine: u8` and `variant: u8`. Record layout stays 32 bytes/version 1:
+  flags bits 2..3 = engine, byte 31 = variant (old banks = engine 0/variant 0).
+  `Core.set_user_full`, `commit_saved`, main load/save and diagnostics updated;
+  `fw.store` unit tests cover old/new record layouts and invalid values.
+- `Step 5` save/flash check updated for new indices (USER 01 = preset index 8,
+  count 9 for pad) and passes; Step 8 check saves a keys BELL preset to USER 01
+  and confirms `engine=1`, `variant=1`, `store_seq=1`.
+
+### Step 8 budgets and evidence (emulator compat-240)
+
+| Item | Measured | Budget |
+| --- | ---: | ---: |
+| Worst block keys: 12 voices (BELL) + chord + bed 1 + effects | refill `286,578` cycles = **30.87%**, engine `268,385`; dropouts 0; peak `0.6272` | 35% = `324,950` |
+| Worst block grain: Movement 1 + 12 voices + bed 1 + effects | refill `315,024` cycles = **33.93%**, engine `297,152`; dropouts 0; peak `0.6448` | 35% = `324,950` |
+| Worst block pad (Step 7 regression) | refill `305,825` cycles = **32.94%**, dropouts 0 | 35% = `324,950` |
+| App `.bin` | `214,260 B` | 400 KiB |
+| `.fwsc` package | `234,516 B` | 400 KiB |
+| `.elf` text / data / bss | `214,244 / 0 / 2,264 B` | — |
+| Flash tables | grain `131,072 B` + keys `16,640 B` = `147,712 B` in `.rodata` (not RAM) | image <=400 KiB |
+| Stack / RAM estimate | entry `92,076 B` + `Core.new` `98,356 B` = `190,432 B` stack peak + ~28 KiB fixed DMA/screen/MIDI/diag ~= `219,104 B`; bss `2,264 B`; Core.new transient overlaps fixed buffers before init; safe state low RAM `0x01C1F000` | 400 KB |
+| Double/soft-float helpers | none (`pi32v2-nm` finds no `__adddf3`, `__muldf3`, `__addsf3`, `__fixuns*`, `__floatun*`, `std.f32*`, `__extendsfdf2`, `__truncdfsf2`) | none |
+| Allocation after startup | none (no `malloc`/`calloc`/`realloc`/`__blood_wasm_alloc`; runtime `free`/string helper remains linked from string ABI as before) | none |
+
+Sonic checks in `emulator_step8_check.sh` (wet, C4, 16-bit WAV from emulator):
+EP peak `0.1673` / rms `0.0698` / stereo `0.069` / Goertzel C4 `0.1382` vs
+E4 `0.0002` / A3 `0.0007`; BELL peak `0.1744` / rms `0.0497` / stereo `0.140`
+/ C4 `0.0745`; CHOIR peak `0.0790` / rms `0.0167` / stereo `0.330` / C4
+`0.0216`; grain VOX/STRINGS/GLASS/AIR peak `0.2284/0.2297/0.1816/0.0888`,
+rms `0.0501/0.0393/0.0339/0.0136`, stereo `0.107/0.107/0.127/0.470`, all four
+WAV hashes distinct. Worst-block WAVs saved at `build/lofi/step8_worst_keys.wav`
+and `build/lofi/step8_worst_grain.wav`; note WAVs at
+`build/lofi/step8_keys_{ep,bell,choir}.wav` and
+`build/lofi/step8_grain_{vox,strings,glass,air}.wav`.
+
+Host tests added: `sound/keys_grain_tests.blood` (EngineKind, keys EP/bell/
+choir periodicity/distinctness, attack/tone/movement/release/repeatable seed,
+12 voices, grain tables/seams/four variants/movement/tone/seed/12 voices),
+`lofi/step8_tests.blood` (24 preset names/macros/variants, OCT+/OCT- engine
+switch/presets/user slots, switch clears voices, keys/grain Core rendering/
+pitch/tuning/macros/12 voices, deterministic scripted sequences),
+`lofi_render/render_tests.blood` (engine/preset/variant script parsing and
+rejection), `fw/store.blood` old/new record tests. `blood test sound lofi
+lofi_render fw` -> 91 passed; full workspace `blood test` -> 356 passed;
+`blood check` ok; `blood lint sound lofi lofi_render fw` -> 0 findings.
+
+### Step 8 limitations
+
+- Emulator-only verification; real-hardware validation of timing (especially
+  128 KiB flash grain reads hitting the 32 KiB flash cache), panel timing,
+  MIDI, watchdog, flash erase/program and retained RAM is still pending.
+- Variant selection is preset-driven (saved with user presets); there is no
+  dedicated variant encoder — switch presets or use OCT-/+ for engines.
+- Grain uses short (0.37 s) periodic loops; Movement changes scan/density/
+  chorus, not a pitched grain arpeggio. Grain output is mono per voice into
+  the shared stereo effects chain.
+- Old flash banks load as pad/variant 0; older pre-Step-8 firmware rejects
+  banks containing engine/variant bits by treating them as invalid/empty.
+- Step 8 does not add a sequencer, drums, per-voice layers/splits, or a
+  separate sample-import path; the baked loops live in source/flash.

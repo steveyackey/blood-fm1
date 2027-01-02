@@ -1,0 +1,337 @@
+namespace sound
+
+priv fn kg_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn kg_finite_bounded(x: f32) -> bool {
+    std.f32.is_finite(x) && x >= -1.0f32 && x <= 1.0f32
+}
+
+priv fn kg_energy(xs: [f32]) -> f32 {
+    let e: f32 = 0.0f32
+    for i in 0..xs.len() {
+        e += xs[i] * xs[i]
+    }
+    e
+}
+
+/// Autocorrelation lag in [lo, hi] with the largest normalized value.
+priv fn kg_best_lag(xs: [f32], lo: u64, hi: u64) -> u64 {
+    let best: u64 = lo
+    let best_v: f32 = -2.0f32
+    let n: u64 = xs.len()
+    let lag: u64 = lo
+    while lag <= hi && lag < n {
+        let mut_s: f32 = 0.0f32
+        let mut_a: f32 = 0.0f32
+        let mut_b: f32 = 0.0f32
+        let limit: u64 = n - lag
+        for i in 0..limit {
+            let a: f32 = xs[i]
+            let b: f32 = xs[i + lag]
+            mut_s += a * b
+            mut_a += a * a
+            mut_b += b * b
+        }
+        let denom: f32 = std.f32.sqrt(mut_a * mut_b) + 0.000001f32
+        let v: f32 = mut_s / denom
+        if v > best_v {
+            best_v = v
+            best = lag
+        }
+        lag += 1u64
+    }
+    best
+}
+
+priv fn kg_render_keys(variant: u8, note: u8, tone: f32, attack: f32, release: f32, seed: u64) -> [f32; 512] {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: seed })
+    e.set_dry(true)
+    e.set_kind(.Keys)
+    e.set_variant(variant)
+    e.set_macro(MACRO_TONE, tone)
+    e.set_macro(MACRO_ATTACK, attack)
+    e.set_macro(MACRO_RELEASE, release)
+    let _ = e.note_on(note)
+    let l: [f32; 512] = [0.0f32; 512]
+    let r: [f32; 512] = [0.0f32; 512]
+    let _ = e.render(mut l, mut r)
+    l
+}
+
+priv fn kg_render_grain(variant: u8, note: u8, movement: f32, tone: f32, seed: u64) -> [f32; 512] {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: seed })
+    e.set_dry(true)
+    e.set_kind(.Grain)
+    e.set_variant(variant)
+    e.set_macro(MACRO_MOVEMENT, movement)
+    e.set_macro(MACRO_TONE, tone)
+    e.set_macro(MACRO_ATTACK, 0.0f32)
+    let _ = e.note_on(note)
+    let l: [f32; 512] = [0.0f32; 512]
+    let r: [f32; 512] = [0.0f32; 512]
+    let _ = e.render(mut l, mut r)
+    l
+}
+
+test "engine kind enum names and indices" {
+    assert engine_kind_index(.Pad) == ENGINE_PAD
+    assert engine_kind_index(.Keys) == ENGINE_KEYS
+    assert engine_kind_index(.Grain) == ENGINE_GRAIN
+    assert engine_kind_of(1u8) is .Keys
+    assert engine_kind_of(2u8) is .Grain
+    assert engine_kind_of(9u8) is .Pad
+    assert engine_kind_name(ENGINE_PAD) == "PAD"
+    assert engine_kind_name(ENGINE_KEYS) == "KEYS"
+    assert engine_kind_name(ENGINE_GRAIN) == "GRAIN"
+    assert keys_variant_name(KEYS_EP) == "EP"
+    assert keys_variant_name(KEYS_BELL) == "BELL"
+    assert keys_variant_name(KEYS_CHOIR) == "CHOIR"
+    assert grain_variant_name(GRAIN_STRINGS) == "STRINGS"
+    assert grain_variant_name(GRAIN_AIR) == "AIR"
+}
+
+test "keys ep bell and choir are pitched finite and distinct" {
+    let ep: [f32; 512] = kg_render_keys(KEYS_EP, 60u8, 0.5f32, 0.0f32, 0.5f32, 7u64)
+    let bell: [f32; 512] = kg_render_keys(KEYS_BELL, 60u8, 0.6f32, 0.0f32, 0.5f32, 7u64)
+    let choir: [f32; 512] = kg_render_keys(KEYS_CHOIR, 60u8, 0.5f32, 0.0f32, 0.5f32, 7u64)
+    assert kg_energy(ep) > 0.01f32
+    assert kg_energy(bell) > 0.01f32
+    assert kg_energy(choir) > 0.01f32
+    let mut_ok: bool = true
+    for i in 0..512u64 {
+        if !kg_finite_bounded(ep[i]) || !kg_finite_bounded(bell[i]) || !kg_finite_bounded(choir[i]) {
+            mut_ok = false
+        }
+    }
+    assert mut_ok
+    let mut_diff_eb: f32 = 0.0f32
+    let mut_diff_ec: f32 = 0.0f32
+    let mut_diff_bc: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_diff_eb += kg_abs(ep[i] - bell[i])
+        mut_diff_ec += kg_abs(ep[i] - choir[i])
+        mut_diff_bc += kg_abs(bell[i] - choir[i])
+    }
+    assert mut_diff_eb > 1.0f32
+    assert mut_diff_ec > 1.0f32
+    assert mut_diff_bc > 1.0f32
+    // C4 = 261.63 Hz at 44117.6 Hz -> period ~168.65 samples.
+    let l_ep: u64 = kg_best_lag(ep, 150u64, 190u64)
+    let l_bell: u64 = kg_best_lag(bell, 150u64, 190u64)
+    let l_choir: u64 = kg_best_lag(choir, 150u64, 190u64)
+    assert l_ep >= 165u64 && l_ep <= 173u64
+    // Inharmonic bell partials shift its composite autocorrelation peak.
+    assert l_bell >= 150u64 && l_bell <= 200u64
+    assert l_choir >= 164u64 && l_choir <= 174u64
+    // Higher note doubles frequency (half period ~84 samples).
+    let hi: [f32; 512] = kg_render_keys(KEYS_EP, 72u8, 0.5f32, 0.0f32, 0.5f32, 7u64)
+    let l_hi: u64 = kg_best_lag(hi, 70u64, 100u64)
+    assert l_hi >= 80u64 && l_hi <= 88u64
+}
+
+test "keys tone attack movement release and repeatable seed" {
+    let dark: [f32; 512] = kg_render_keys(KEYS_EP, 60u8, 0.0f32, 0.0f32, 0.5f32, 11u64)
+    let bright: [f32; 512] = kg_render_keys(KEYS_EP, 60u8, 1.0f32, 0.0f32, 0.5f32, 11u64)
+    let mut_tone_diff: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_tone_diff += kg_abs(dark[i] - bright[i])
+    }
+    assert mut_tone_diff > 0.1f32
+    let slow: [f32; 512] = kg_render_keys(KEYS_CHOIR, 60u8, 0.5f32, 1.0f32, 0.5f32, 11u64)
+    let fast: [f32; 512] = kg_render_keys(KEYS_CHOIR, 60u8, 0.5f32, 0.0f32, 0.5f32, 11u64)
+    let mut_e_slow: f32 = 0.0f32
+    let mut_e_fast: f32 = 0.0f32
+    for i in 0..64u64 {
+        mut_e_slow += slow[i] * slow[i]
+        mut_e_fast += fast[i] * fast[i]
+    }
+    assert mut_e_fast > mut_e_slow
+    // Choir movement changes detune/vibrato in the dry path.
+    let e1 = Engine.new()
+    e1.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: 3u64 })
+    e1.set_dry(true)
+    e1.set_kind(.Keys)
+    e1.set_variant(KEYS_CHOIR)
+    e1.set_macro(MACRO_ATTACK, 0.0f32)
+    e1.set_macro(MACRO_MOVEMENT, 0.0f32)
+    let _ = e1.note_on(60u8)
+    let l1: [f32; 512] = [0.0f32; 512]
+    let r1: [f32; 512] = [0.0f32; 512]
+    let _ = e1.render(mut l1, mut r1)
+    let e2 = Engine.new()
+    e2.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: 3u64 })
+    e2.set_dry(true)
+    e2.set_kind(.Keys)
+    e2.set_variant(KEYS_CHOIR)
+    e2.set_macro(MACRO_ATTACK, 0.0f32)
+    e2.set_macro(MACRO_MOVEMENT, 1.0f32)
+    let _ = e2.note_on(60u8)
+    let l2: [f32; 512] = [0.0f32; 512]
+    let r2: [f32; 512] = [0.0f32; 512]
+    let _ = e2.render(mut l2, mut r2)
+    let mut_move_diff: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_move_diff += kg_abs(l1[i] - l2[i])
+    }
+    assert mut_move_diff > 0.1f32
+    // Repeatable retakes match; a different seed differs.
+    let a: [f32; 512] = kg_render_keys(KEYS_BELL, 64u8, 0.5f32, 0.0f32, 0.5f32, 99u64)
+    let b: [f32; 512] = kg_render_keys(KEYS_BELL, 64u8, 0.5f32, 0.0f32, 0.5f32, 99u64)
+    let c: [f32; 512] = kg_render_keys(KEYS_BELL, 64u8, 0.5f32, 0.0f32, 0.5f32, 100u64)
+    let mut_same: bool = true
+    let mut_diff_seed: bool = false
+    for i in 0..512u64 {
+        if a[i] != b[i] { mut_same = false }
+        if a[i] != c[i] { mut_diff_seed = true }
+    }
+    assert mut_same && mut_diff_seed
+    // Release fades a held keys voice to free.
+    let e3 = Engine.new()
+    e3.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: 4u64 })
+    e3.set_dry(true)
+    e3.set_kind(.Keys)
+    e3.set_variant(KEYS_EP)
+    e3.set_macro(MACRO_RELEASE, 0.0f32)
+    let _ = e3.note_on(60u8)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    for _ in 0..4u64 { let _ = e3.render(mut l, mut r) }
+    let _ = e3.note_off(60u8)
+    for _ in 0..30u64 { let _ = e3.render(mut l, mut r) }
+    assert e3.voice_count() == 0u64
+}
+
+test "keys twelve voices stay finite and bounded" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: 5u64 })
+    e.set_dry(true)
+    e.set_kind(.Keys)
+    e.set_variant(KEYS_EP)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    for i in 0..12u64 {
+        let _ = e.note_on((53u8 + i.to_u8()))
+    }
+    assert e.voice_count() == 12u64
+    let mut_peak: f32 = 0.0f32
+    for _ in 0..8u64 {
+        let _ = e.render(mut l, mut r)
+        for i in 0..128u64 {
+            assert kg_finite_bounded(l[i]) && kg_finite_bounded(r[i])
+            let a: f32 = kg_abs(l[i])
+            if a > mut_peak { mut_peak = a }
+        }
+    }
+    assert mut_peak > 0.02f32
+}
+
+test "grain table and four variants are seamless finite and distinct" {
+    assert GRAIN_SAMPLE_LEN == 8192u64
+    assert GRAIN_SAMPLE_COUNT == 4u64
+    assert GRAIN_SAMPLES.len() == 32768u64
+    assert KEY_SIN_TABLE.len() == 1024u64
+    assert KEY_CHOIR_WAVE.len() == 1024u64
+    assert KEY_EP_WARM.len() == 1024u64
+    assert KEY_EP_BRIGHT.len() == 1024u64
+    let mut_energy: f32 = 0.0f32
+    for i in 0..GRAIN_SAMPLES.len() {
+        assert std.f32.is_finite(GRAIN_SAMPLES[i])
+        assert kg_abs(GRAIN_SAMPLES[i]) <= 0.95f32
+        mut_energy += GRAIN_SAMPLES[i] * GRAIN_SAMPLES[i]
+    }
+    assert mut_energy > 100.0f32
+    // Periodic loops: adjacent samples across the wrap are close.
+    for s in 0..4u64 {
+        let base: u64 = s * GRAIN_SAMPLE_LEN
+        let first: f32 = GRAIN_SAMPLES[base]
+        let last: f32 = GRAIN_SAMPLES[base + GRAIN_SAMPLE_LEN - 1u64]
+        assert kg_abs(first - last) < 0.25f32
+    }
+    let v0: [f32; 512] = kg_render_grain(GRAIN_VOX, 60u8, 0.25f32, 0.5f32, 21u64)
+    let v1: [f32; 512] = kg_render_grain(GRAIN_STRINGS, 60u8, 0.25f32, 0.5f32, 21u64)
+    let v2: [f32; 512] = kg_render_grain(GRAIN_GLASS, 60u8, 0.25f32, 0.5f32, 21u64)
+    let v3: [f32; 512] = kg_render_grain(GRAIN_AIR, 60u8, 0.25f32, 0.5f32, 21u64)
+    assert kg_energy(v0) > 0.01f32
+    assert kg_energy(v1) > 0.01f32
+    assert kg_energy(v2) > 0.01f32
+    assert kg_energy(v3) > 0.01f32
+    let mut_ok: bool = true
+    for i in 0..512u64 {
+        if !kg_finite_bounded(v0[i]) || !kg_finite_bounded(v1[i]) || !kg_finite_bounded(v2[i]) || !kg_finite_bounded(v3[i]) {
+            mut_ok = false
+        }
+    }
+    assert mut_ok
+    let mut_d01: f32 = 0.0f32
+    let mut_d23: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_d01 += kg_abs(v0[i] - v1[i])
+        mut_d23 += kg_abs(v2[i] - v3[i])
+    }
+    assert mut_d01 > 0.2f32
+    assert mut_d23 > 0.2f32
+}
+
+test "grain movement tone seeds and twelve voices" {
+    let slow: [f32; 512] = kg_render_grain(GRAIN_VOX, 60u8, 0.0f32, 0.5f32, 33u64)
+    let fast: [f32; 512] = kg_render_grain(GRAIN_VOX, 60u8, 1.0f32, 0.5f32, 33u64)
+    let mut_m: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_m += kg_abs(slow[i] - fast[i])
+    }
+    assert mut_m > 0.1f32
+    let dark: [f32; 512] = kg_render_grain(GRAIN_STRINGS, 60u8, 0.3f32, 0.0f32, 34u64)
+    let bright: [f32; 512] = kg_render_grain(GRAIN_STRINGS, 60u8, 0.3f32, 1.0f32, 34u64)
+    let mut_t: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_t += kg_abs(dark[i] - bright[i])
+    }
+    assert mut_t > 0.05f32
+    let a: [f32; 512] = kg_render_grain(GRAIN_GLASS, 67u8, 0.4f32, 0.5f32, 55u64)
+    let b: [f32; 512] = kg_render_grain(GRAIN_GLASS, 67u8, 0.4f32, 0.5f32, 55u64)
+    let c: [f32; 512] = kg_render_grain(GRAIN_GLASS, 67u8, 0.4f32, 0.5f32, 56u64)
+    let mut_same: bool = true
+    let mut_diff_seed: bool = false
+    for i in 0..512u64 {
+        if a[i] != b[i] { mut_same = false }
+        if a[i] != c[i] { mut_diff_seed = true }
+    }
+    assert mut_same && mut_diff_seed
+
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: 6u64 })
+    e.set_dry(true)
+    e.set_kind(.Grain)
+    e.set_variant(GRAIN_VOX)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    for i in 0..12u64 {
+        let _ = e.note_on((53u8 + i.to_u8()))
+    }
+    assert e.voice_count() == 12u64
+    let mut_peak: f32 = 0.0f32
+    for _ in 0..8u64 {
+        let _ = e.render(mut l, mut r)
+        for i in 0..128u64 {
+            assert kg_finite_bounded(l[i]) && kg_finite_bounded(r[i])
+            let v: f32 = kg_abs(l[i])
+            if v > mut_peak { mut_peak = v }
+        }
+    }
+    assert mut_peak > 0.02f32
+    // Release fades to free.
+    let e2 = Engine.new()
+    e2.init(Config { sample_rate: 44117.6f32, repeatable: true, seed: 6u64 })
+    e2.set_dry(true)
+    e2.set_kind(.Grain)
+    e2.set_macro(MACRO_RELEASE, 0.0f32)
+    let _ = e2.note_on(60u8)
+    for _ in 0..4u64 { let _ = e2.render(mut l, mut r) }
+    let _ = e2.note_off(60u8)
+    for _ in 0..40u64 { let _ = e2.render(mut l, mut r) }
+    assert e2.voice_count() == 0u64
+}

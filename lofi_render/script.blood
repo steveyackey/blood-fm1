@@ -23,6 +23,9 @@
 //   BLOCK:vel:0|1                (0 fixed, 1 follow MIDI velocity)
 //   BLOCK:padlearn:0|1           (arm one-shot pad map learn)
 //   BLOCK:clock / BLOCK:start / BLOCK:stop (MIDI transport shortcuts)
+//   BLOCK:engine:pad|keys|grain (or 0|1|2; switches engine + first preset)
+//   BLOCK:preset:0..7            (built-in preset slot for current engine)
+//   BLOCK:variant:0..7           (keys EP/BELL/CHOIR, grain VOX/STRINGS/GLASS/AIR)
 
 namespace lofi_render.script
 
@@ -50,6 +53,9 @@ pub const KIND_PADLEARN: u8 = 21u8
 pub const KIND_CLOCK: u8 = 22u8
 pub const KIND_START: u8 = 23u8
 pub const KIND_STOP: u8 = 24u8
+pub const KIND_ENGINE: u8 = 25u8
+pub const KIND_PRESET: u8 = 26u8
+pub const KIND_VARIANT: u8 = 27u8
 
 pub const PARITY_SCRIPT: str = "0:on:60;24:on:53;48:off:60;56:off:53;64:on:64;80:off:64"
 
@@ -257,6 +263,30 @@ pub fn parse_event(piece: str) -> Option<Event> {
         let v: f32 = parse_float(parts[2]) ?? -999.0f32
         if v < -100.0f32 || v > 100.0f32 { return .None }
         return .Some(make_event(block, KIND_TUNE, 0i32, v))
+    }
+    if kind_s == "engine" {
+        let e: str = parts[2].trim()
+        let idx: i32 = if e == "pad" || e == "0" {
+            0i32
+        } else if e == "keys" || e == "1" {
+            1i32
+        } else if e == "grain" || e == "2" {
+            2i32
+        } else {
+            -1i32
+        }
+        if idx < 0i32 { return .None }
+        return .Some(make_event(block, KIND_ENGINE, idx, 0.0f32))
+    }
+    if kind_s == "preset" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v < 0i32 || v > 7i32 { return .None }
+        return .Some(make_event(block, KIND_PRESET, v, 0.0f32))
+    }
+    if kind_s == "variant" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v < 0i32 || v > 7i32 { return .None }
+        return .Some(make_event(block, KIND_VARIANT, v, 0.0f32))
     }
     .None
 }

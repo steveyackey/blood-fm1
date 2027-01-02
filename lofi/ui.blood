@@ -453,15 +453,18 @@ pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio
         draw_text(addr, top, 8u32, 232u32, "ENCODER 0-6", 1u32, DIM)
         return
     }
-    draw_text(addr, top, 8u32, 7u32, lofi.preset.display_name(c.preset_index), 2u32, ACCENT)
-    // Top-right page/preset indicator P<index>/<count>. Keep the original
-    // layout for the four built-ins so existing screen hashes stay stable.
+    draw_text(addr, top, 8u32, 7u32, c.preset_name(), 2u32, ACCENT)
+    draw_text(addr, top, 8u32, 22u32, "ENGINE", 1u32, DIM)
+    draw_text(addr, top, 50u32, 22u32, c.engine_name(), 1u32, TEXT)
+    draw_text(addr, top, 94u32, 22u32, c.variant_name(), 1u32, ACCENT)
+    // Top-right page/preset indicator P<index>/<count> within the current
+    // engine (8 built-ins plus matching user presets).
     let total: u32 = c.preset_count()
     if total <= 9u32 && c.preset_index < 9u32 {
         draw_glyph(addr, top, 206u32, 11u32, lofi.font.glyph_index(80u8), 1u32, DIM)
         draw_number(addr, top, 212u32, 11u32, c.preset_index + 1u32, 1u32, 1u32, TEXT)
         draw_glyph(addr, top, 218u32, 11u32, lofi.font.glyph_index(47u8), 1u32, DIM)
-        draw_glyph(addr, top, 224u32, 11u32, lofi.font.glyph_index(52u8), 1u32, DIM)
+        draw_number(addr, top, 224u32, 11u32, total, 1u32, 1u32, TEXT)
     } else {
         draw_glyph(addr, top, 188u32, 11u32, lofi.font.glyph_index(80u8), 1u32, DIM)
         draw_number(addr, top, 194u32, 11u32, c.preset_index + 1u32, 2u32, 1u32, TEXT)

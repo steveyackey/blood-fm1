@@ -1,0 +1,306 @@
+// `grain` engine: frozen clouds and smeared chords.
+//
+// Each note runs a two-grain cloud (one forward, one reverse) reading
+// 8-bit periodic samples directly from flash (.rodata) through linear
+// interpolation and parabolic windows. Fixed state only: no allocation, no
+// sample copies in RAM, pure f32, deterministic seeded grain spawns.
+//
+// Macro mapping:
+//   Tone      engine low-pass brightness (shared in lofi.core/sound.Engine)
+//   Movement  scan speed through the loop, grain size/density and chorus
+//   Attack    voice fade-in (0.006..1.5 s)
+//   Release   voice fade-out (0.08..4.5 s)
+//   Tape/Space/Bed shared effects chain
+// Variant selects the baked flash loop: 0 VOX, 1 STRINGS, 2 GLASS, 3 AIR.
+
+namespace sound
+
+pub const GRAIN_VOX: u8 = 0u8
+pub const GRAIN_STRINGS: u8 = 1u8
+pub const GRAIN_GLASS: u8 = 2u8
+pub const GRAIN_AIR: u8 = 3u8
+pub const GRAIN_VARIANT_COUNT: u8 = 4u8
+
+pub const GRAIN_TABLE_RATE: f32 = 22050.0f32
+/// 49 cycles over 8192 samples at 22050 Hz (C3, +14 cents; resampling tunes it).
+pub const GRAIN_ROOT_HZ: f32 = 131.89087f32
+const GRAIN_POS_MASK: u32 = 0x3FFFFFFFu32
+const GRAIN_SAMPLE_MASK: u32 = 0x1FFFu32
+const GRAIN_GAIN: f32 = 0.24f32
+
+const G_ENV_OFF: u8 = 0u8
+const G_ENV_ATTACK: u8 = 1u8
+const G_ENV_SUSTAIN: u8 = 3u8
+const G_ENV_RELEASE: u8 = 4u8
+
+@derive(Copy)
+pub struct GrainSlot {
+    pub phase: f32
+    pub winc: f32
+    pub pos: u32
+    pub inc: u32
+}
+
+pub struct GrainVoice {
+    pub note: u8
+    pub variant: u8
+    pub stage: u8
+    pub level: f32
+    pub attack_inc: f32
+    pub release_inc: f32
+    pub movement: f32
+    pub scan_pos: u32
+    pub scan_inc: u32
+    pub dur_inc: f32
+    pub pitch: f32
+    pub rng: u32
+    pub base: u32
+    pub g0: GrainSlot
+    pub g1: GrainSlot
+}
+
+pub fn GrainSlot.empty() -> GrainSlot {
+    GrainSlot { phase: 0.0f32, winc: 0.0f32, pos: 0u32, inc: 0u32 }
+}
+
+pub fn grain_voices_zero() -> [GrainVoice; 12] {
+    [
+        GrainVoice.zero(), GrainVoice.zero(), GrainVoice.zero(), GrainVoice.zero(),
+        GrainVoice.zero(), GrainVoice.zero(), GrainVoice.zero(), GrainVoice.zero(),
+        GrainVoice.zero(), GrainVoice.zero(), GrainVoice.zero(), GrainVoice.zero(),
+    ]
+}
+
+pub fn GrainVoice.zero() -> GrainVoice {
+    GrainVoice {
+        note: 0u8
+        variant: GRAIN_VOX
+        stage: G_ENV_OFF
+        level: 0.0f32
+        attack_inc: 0.0f32
+        release_inc: 0.0f32
+        movement: 0.0f32
+        scan_pos: 0u32
+        scan_inc: 0u32
+        dur_inc: 0.0f32
+        pitch: 0.0f32
+        rng: 1u32
+        base: 0u32
+        g0: GrainSlot.empty()
+        g1: GrainSlot.empty()
+    }
+}
+
+@overflow(wrap)
+fn grain_xor32(x: u32) -> u32 {
+    let y: u32 = x ^ (x << 13u32)
+    let z: u32 = y ^ (y >> 17u32)
+    z ^ (z << 5u32)
+}
+
+@overflow(wrap)
+fn grain_add_mask(pos: u32, inc: u32) -> u32 {
+    (pos + inc) & GRAIN_POS_MASK
+}
+
+@overflow(wrap)
+fn grain_neg(x: u32) -> u32 {
+    0u32 - x
+}
+
+@inline
+fn grain_read(base: u32, pos: u32) -> f32 {
+    let idx: u32 = (pos >> 16u32) & GRAIN_SAMPLE_MASK
+    let next: u32 = (idx + 1u32) & GRAIN_SAMPLE_MASK
+    let frac: f32 = (pos & 0xFFFFu32).to_f32() * (1.0f32 / 65536.0f32)
+    let a: f32 = GRAIN_SAMPLES[base + idx]
+    let b: f32 = GRAIN_SAMPLES[base + next]
+    a + (b - a) * frac
+}
+
+@inline
+fn grain_window(p: f32) -> f32 {
+    4.0f32 * p * (1.0f32 - p)
+}
+
+/// Start a grain cloud voice. `freq` is the tuned note frequency in Hz and
+/// `seed` selects deterministic scan/grain parameters.
+pub fn GrainVoice.start(
+    mut v: GrainVoice,
+    note: u8,
+    variant_in: u8,
+    freq_in: f32,
+    rate_in: f32,
+    movement_in: f32,
+    attack_in: f32,
+    seed: u64,
+) {
+    let variant: u8 = variant_in & 3u8
+    let r: f32 = clamp_f32(finite_f32(rate_in), 8000.0f32, 48000.0f32)
+    let f: f32 = clamp_f32(finite_f32(freq_in), 8.0f32, r * 0.42f32)
+    let movement: f32 = clamp01(movement_in)
+    let attack: f32 = clamp01(attack_in)
+    v.note = note
+    v.variant = variant
+    v.movement = movement
+    v.base = variant.to_u32() * GRAIN_SAMPLE_LEN.to_u32()
+    v.level = 0.0f32
+    v.release_inc = 0.0f32
+    v.stage = G_ENV_ATTACK
+    let atk_s: f32 = 0.006f32 + 1.50f32 * attack * attack
+    v.attack_inc = 1.0f32 / std.f32.max(atk_s * r, 1.0f32)
+    let ratio: f32 = f / GRAIN_ROOT_HZ
+    let pitch_raw: f32 = ratio * (GRAIN_TABLE_RATE / r)
+    v.pitch = clamp_f32(pitch_raw, 0.01f32, 16.0f32)
+    let scan_f: f32 = movement * movement * 0.30f32
+    v.scan_inc = (scan_f * 65536.0f32).to_u32()
+    let dur_s: f32 = 0.30f32 - 0.20f32 * movement
+    v.dur_inc = 1.0f32 / std.f32.max(dur_s * r, 1.0f32)
+    let h: u64 = mix64(seed ^ 0x6A09E667F3BCC909u64)
+    let h2: u64 = mix64(seed ^ 0xBB67AE8584CAA73Bu64)
+    v.scan_pos = (h >> 34u64).to_u32() & GRAIN_POS_MASK
+    v.rng = ((h2 >> 17u64).to_u32()) | 1u32
+    let inc_u: u32 = (v.pitch * 65536.0f32).to_u32()
+    let half: u32 = (GRAIN_SAMPLE_LEN.to_u32() / 2u32) << 16u32
+    v.g0 = GrainSlot {
+        phase: 0.0f32
+        winc: v.dur_inc
+        pos: v.scan_pos
+        inc: inc_u
+    }
+    v.g1 = GrainSlot {
+        phase: 0.5f32
+        winc: v.dur_inc
+        pos: grain_add_mask(v.scan_pos, half)
+        inc: grain_neg(inc_u)
+    }
+}
+
+/// Retune an active cloud after GLO tuning changes.
+pub fn GrainVoice.retune(mut v: GrainVoice, freq_in: f32, rate_in: f32) {
+    let r: f32 = clamp_f32(finite_f32(rate_in), 8000.0f32, 48000.0f32)
+    let f: f32 = clamp_f32(finite_f32(freq_in), 8.0f32, r * 0.42f32)
+    let ratio: f32 = f / GRAIN_ROOT_HZ
+    v.pitch = clamp_f32(ratio * (GRAIN_TABLE_RATE / r), 0.01f32, 16.0f32)
+    let inc_u: u32 = (v.pitch * 65536.0f32).to_u32()
+    if (v.g0.inc & 0x80000000u32) != 0u32 {
+        v.g0.inc = grain_neg(inc_u)
+    } else {
+        v.g0.inc = inc_u
+    }
+    if (v.g1.inc & 0x80000000u32) != 0u32 {
+        v.g1.inc = grain_neg(inc_u)
+    } else {
+        v.g1.inc = inc_u
+    }
+}
+
+/// Update scan speed and grain size when Movement changes.
+pub fn GrainVoice.set_movement(mut v: GrainVoice, movement_in: f32, rate_in: f32) {
+    let movement: f32 = clamp01(movement_in)
+    let r: f32 = clamp_f32(finite_f32(rate_in), 8000.0f32, 48000.0f32)
+    v.movement = movement
+    v.scan_inc = ((movement * movement * 0.30f32) * 65536.0f32).to_u32()
+    let dur_s: f32 = 0.30f32 - 0.20f32 * movement
+    v.dur_inc = 1.0f32 / std.f32.max(dur_s * r, 1.0f32)
+}
+
+pub fn GrainVoice.release(mut v: GrainVoice, release_macro: f32, rate: f32) {
+    if v.stage == G_ENV_OFF || v.stage == G_ENV_RELEASE {
+        return
+    }
+    let rel: f32 = clamp01(release_macro)
+    let rel_s: f32 = 0.08f32 + 4.5f32 * rel * rel
+    let rel_samples: f32 = std.f32.max(rel_s * rate, 1.0f32)
+    v.release_inc = std.f32.max(v.level / rel_samples, 0.000001f32)
+    v.stage = G_ENV_RELEASE
+}
+
+/// Render one sample of the two-grain cloud. Returns 0 when released out.
+@inline(never)
+pub fn GrainVoice.next(mut v: GrainVoice, vel_scale: f32) -> f32 {
+    if v.stage == G_ENV_OFF {
+        return 0.0f32
+    }
+    v.scan_pos = grain_add_mask(v.scan_pos, v.scan_inc)
+
+    if v.g0.phase >= 1.0f32 {
+        let r1: u32 = grain_xor32(v.rng)
+        v.rng = r1
+        let u1: f32 = (r1 & 0xFFFFu32).to_f32() * (1.0f32 / 65536.0f32)
+        v.g0.winc = v.dur_inc * (0.80f32 + 0.40f32 * u1)
+        v.g0.phase = 0.0f32
+        let r2: u32 = grain_xor32(v.rng)
+        v.rng = r2
+        let jitter: u32 = (r2 & 0x3FFu32) << 16u32
+        v.g0.pos = grain_add_mask(v.scan_pos, jitter)
+        let u2: f32 = ((r2 >> 12u32) & 0xFFFFu32).to_f32() * (1.0f32 / 65536.0f32)
+        let det: f32 = 0.991f32 + 0.018f32 * u2
+        let inc_u: u32 = (v.pitch * det * 65536.0f32).to_u32()
+        v.g0.inc = if (r1 & 2u32) != 0u32 { grain_neg(inc_u) } else { inc_u }
+    }
+    if v.g1.phase >= 1.0f32 {
+        let r1: u32 = grain_xor32(v.rng)
+        v.rng = r1
+        let u1: f32 = (r1 & 0xFFFFu32).to_f32() * (1.0f32 / 65536.0f32)
+        v.g1.winc = v.dur_inc * (0.80f32 + 0.40f32 * u1)
+        v.g1.phase = 0.0f32
+        let r2: u32 = grain_xor32(v.rng)
+        v.rng = r2
+        let jitter: u32 = (r2 & 0x3FFu32) << 16u32
+        v.g1.pos = grain_add_mask(v.scan_pos, jitter)
+        let u2: f32 = ((r2 >> 12u32) & 0xFFFFu32).to_f32() * (1.0f32 / 65536.0f32)
+        let det: f32 = 0.991f32 + 0.018f32 * u2
+        let inc_u: u32 = (v.pitch * det * 65536.0f32).to_u32()
+        v.g1.inc = if (r1 & 2u32) != 0u32 { grain_neg(inc_u) } else { inc_u }
+    }
+
+    let w0: f32 = grain_window(v.g0.phase)
+    let s0: f32 = grain_read(v.base, v.g0.pos)
+    v.g0.phase += v.g0.winc
+    v.g0.pos = grain_add_mask(v.g0.pos, v.g0.inc)
+
+    let w1: f32 = grain_window(v.g1.phase)
+    let s1: f32 = grain_read(v.base, v.g1.pos)
+    v.g1.phase += v.g1.winc
+    v.g1.pos = grain_add_mask(v.g1.pos, v.g1.inc)
+
+    let sum: f32 = s0 * w0 + s1 * w1
+
+    let lvl0: f32 = v.level
+    let lvl: f32 = lvl0
+    if v.stage == G_ENV_ATTACK {
+        let l: f32 = lvl0 + v.attack_inc
+        if l >= 1.0f32 {
+            lvl = 1.0f32
+            v.stage = G_ENV_SUSTAIN
+        } else {
+            lvl = l
+        }
+    } else if v.stage == G_ENV_RELEASE {
+        let l: f32 = lvl0 - v.release_inc
+        if l <= 0.0f32 {
+            lvl = 0.0f32
+            v.stage = G_ENV_OFF
+        } else {
+            lvl = l
+        }
+    }
+    v.level = lvl
+    if v.stage == G_ENV_OFF {
+        return 0.0f32
+    }
+    finite_f32(sum * lvl * GRAIN_GAIN * FIXED_VELOCITY * vel_scale)
+}
+
+pub fn grain_variant_name(variant: u8) -> str {
+    if variant == GRAIN_STRINGS {
+        "STRINGS"
+    } else if variant == GRAIN_GLASS {
+        "GLASS"
+    } else if variant == GRAIN_AIR {
+        "AIR"
+    } else {
+        "VOX"
+    }
+}

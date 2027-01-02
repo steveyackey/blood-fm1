@@ -1,0 +1,399 @@
+namespace lofi.step8_tests
+
+priv fn s8_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn s8_near(a: f32, b: f32, tol: f32) -> bool {
+    s8_abs(a - b) <= tol
+}
+
+priv fn s8_energy(xs: [f32]) -> f32 {
+    let e: f32 = 0.0f32
+    for i in 0..xs.len() {
+        e += xs[i] * xs[i]
+    }
+    e
+}
+
+priv fn s8_best_lag(xs: [f32], lo: u64, hi: u64) -> u64 {
+    let best: u64 = lo
+    let best_v: f32 = -2.0f32
+    let n: u64 = xs.len()
+    let lag: u64 = lo
+    while lag <= hi && lag < n {
+        let mut_s: f32 = 0.0f32
+        let mut_a: f32 = 0.0f32
+        let mut_b: f32 = 0.0f32
+        let limit: u64 = n - lag
+        for i in 0..limit {
+            let a: f32 = xs[i]
+            let b: f32 = xs[i + lag]
+            mut_s += a * b
+            mut_a += a * a
+            mut_b += b * b
+        }
+        let v: f32 = mut_s / (std.f32.sqrt(mut_a * mut_b) + 0.000001f32)
+        if v > best_v {
+            best_v = v
+            best = lag
+        }
+        lag += 1u64
+    }
+    best
+}
+
+priv fn s8_render_dry(mut c: lofi.core.Core, block_count: u64, mut out: [f32]) -> u64 {
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    let mut_n: u64 = 0u64
+    let b: u64 = 0u64
+    while b < block_count {
+        let _ = c.render_block(mut l, mut r)
+        let i: u64 = 0u64
+        while i < 128u64 {
+            if mut_n + i < out.len() {
+                out[mut_n + i] = l[i]
+            }
+            i += 1u64
+        }
+        mut_n += 128u64
+        b += 1u64
+    }
+    mut_n
+}
+
+priv fn s8_fresh_engine(kind: sound.EngineKind, dry: bool) -> lofi.core.Core {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.set_engine(kind)
+    c.set_dry(dry)
+    c
+}
+
+test "presets eight per engine names macros variants" {
+    for e_i in 0..3u64 {
+        let e: u8 = e_i.to_u8()
+        for i in 0..8u32 {
+            let nm: str = lofi.preset.name_of(e, i)
+            let m: [f32; 7] = lofi.preset.macros_of(e, i)
+            let v: u8 = lofi.preset.variant_of(e, i)
+            assert !nm.is_empty()
+            for j in 0..7u64 {
+                assert m[j] >= 0.0f32 && m[j] <= 1.0f32
+            }
+            if e == 0u8 {
+                assert v == 0u8
+            } else if e == 1u8 {
+                assert v <= 2u8
+            } else {
+                assert v <= 3u8
+            }
+            for k in 0..i {
+                assert lofi.preset.name_of(e, k) != nm
+                let mk: [f32; 7] = lofi.preset.macros_of(e, k)
+                let same: bool = mk[0] == m[0] && mk[1] == m[1] && mk[2] == m[2]
+                    && mk[3] == m[3] && mk[4] == m[4] && mk[5] == m[5] && mk[6] == m[6]
+                let _ = same
+                if mk[0] == m[0] && mk[1] == m[1] && mk[2] == m[2]
+                    && mk[3] == m[3] && mk[4] == m[4] && mk[5] == m[5] && mk[6] == m[6] {
+                    // Same macro picture is allowed only if the variant differs.
+                    assert lofi.preset.variant_of(e, k) != v
+                }
+            }
+        }
+    }
+    // All three keys variants and all four grain samples are represented.
+    let mut_kv: [u8; 8] = [0u8; 8]
+    let mut_gv: [u8; 8] = [0u8; 8]
+    for i in 0..8u32 {
+        mut_kv[lofi.preset.variant_of(1u8, i).to_u64()] = 1u8
+        mut_gv[lofi.preset.variant_of(2u8, i).to_u64()] = 1u8
+    }
+    assert mut_kv[0] == 1u8 && mut_kv[1] == 1u8 && mut_kv[2] == 1u8
+    assert mut_gv[0] == 1u8 && mut_gv[1] == 1u8 && mut_gv[2] == 1u8 && mut_gv[3] == 1u8
+    // Pad keeps the original first four presets and dry init.
+    assert lofi.preset.name_of(0u8, 0u32) == "WARM PAD"
+    assert lofi.preset.name_of(0u8, 1u32) == "TAPE PAD"
+    assert lofi.preset.name_of(0u8, 2u32) == "DRY INIT"
+    assert lofi.preset.name_of(0u8, 3u32) == "DEEP SPACE"
+    assert lofi.preset.dry_of(0u8, 2u32)
+    assert !lofi.preset.dry_of(0u8, 0u32)
+}
+
+test "engine switching buttons presets and user slots" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    assert c.engine_name() == "PAD"
+    assert c.preset_name() == "WARM PAD"
+    // OCT+ cycles pad -> keys -> grain -> pad, loading each engine preset 0.
+    c.button(lofi.core.BTN_ENGINE_NEXT)
+    assert c.engine_kind_index() == sound.ENGINE_KEYS
+    assert c.engine_name() == "KEYS"
+    assert c.variant_name() == "EP"
+    assert c.preset_index == 0u32
+    assert c.status_text() == "ENGINE: KEYS"
+    assert c.preset_name() == "WARM EP"
+    assert s8_near(c.macro_value(0u8), lofi.preset.macros_of(1u8, 0u32)[0], 0.0001f32)
+    c.button(lofi.core.BTN_ENGINE_NEXT)
+    assert c.engine_kind_index() == sound.ENGINE_GRAIN
+    assert c.engine_name() == "GRAIN"
+    assert c.variant_name() == "VOX"
+    assert c.status_text() == "ENGINE: GRAIN"
+    assert c.preset_name() == "CLOUD CHOIR"
+    c.button(lofi.core.BTN_ENGINE_NEXT)
+    assert c.engine_kind_index() == sound.ENGINE_PAD
+    assert c.preset_name() == "WARM PAD"
+    c.button(lofi.core.BTN_ENGINE_PREV)
+    assert c.engine_kind_index() == sound.ENGINE_GRAIN
+    assert c.status_text() == "ENGINE: GRAIN"
+    // Per-engine preset browsing cycles 0..7 and wraps variant follows.
+    c.set_engine(.Keys)
+    assert c.preset_index == 0u32
+    for i in 1..8u32 {
+        c.button(lofi.core.BTN_EDIT)
+        assert c.preset_index == i
+    }
+    c.button(lofi.core.BTN_HOME)
+    c.button(lofi.core.BTN_EDIT)
+    c.button(lofi.core.BTN_EDIT) // WARM EP -> TINE EP
+    assert c.preset_index == 1u32
+    c.apply_preset(3u32)
+    assert c.variant == 1u8 && c.variant_name() == "BELL"
+    assert c.preset_name() == "BELL KEYS"
+    c.apply_preset(6u32)
+    assert c.variant == 2u8 && c.variant_name() == "CHOIR"
+    // User preset with another engine switches engine when applied.
+    let custom: [f32; 7] = [0.11f32, 0.22f32, 0.33f32, 0.44f32, 0.55f32, 0.66f32, 0.17f32]
+    c.set_user_full(2u32, false, custom, sound.ENGINE_KEYS, 2u8)
+    c.set_engine(.Pad)
+    assert c.preset_count() == 8u32
+    c.set_engine(.Keys)
+    assert c.preset_count() == 9u32
+    assert c.preset_available(8u32 + 2u32)
+    c.set_engine(.Pad)
+    c.apply_preset(8u32 + 2u32)
+    assert c.engine_kind_index() == sound.ENGINE_KEYS
+    assert c.preset_index == 10u32
+    assert c.variant == 2u8
+    assert s8_near(c.macro_value(2u8), 0.33f32, 0.0001f32)
+    assert c.save_target() == 2u32
+    // Grain variant clamps.
+    c.set_engine(.Grain)
+    c.set_variant(99u8)
+    assert c.variant == 3u8 && c.variant_name() == "AIR"
+    c.set_variant(0u8)
+    assert c.variant == 0u8
+}
+
+test "engine switch stops voices and clears input state" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    let _ = c.note_on(60u8)
+    assert c.voice_count() == 1u64 && c.held_count() == 1u64
+    c.button(lofi.core.BTN_ENGINE_NEXT)
+    assert c.engine_kind_index() == sound.ENGINE_KEYS
+    assert c.voice_count() == 0u64 && c.held_count() == 0u64
+    let _ = c.note_on(64u8)
+    assert c.held_count() == 1u64
+    c.set_engine(.Grain)
+    assert c.voice_count() == 0u64 && c.held_count() == 0u64
+    let _ = c.note_on(67u8)
+    assert c.held_count() == 1u64
+    c.set_engine(.Pad)
+    assert c.voice_count() == 0u64 && c.held_count() == 0u64
+}
+
+test "keys core variants pitch tuning macros and release" {
+    for p in 0..3u32 {
+        let c = s8_fresh_engine(.Keys, true)
+        if p == 1u32 { c.apply_preset(6u32) }
+        if p == 2u32 { c.apply_preset(3u32) }
+        c.set_macro(sound.MACRO_RELEASE, 0.0f32)
+        c.set_macro(sound.MACRO_ATTACK, 0.0f32)
+        let _ = c.note_on(60u8)
+        let buf: [f32; 512] = [0.0f32; 512]
+        let _ = s8_render_dry(mut c, 4u64, mut buf)
+        assert s8_energy(buf) > 0.01f32
+        for i in 0..512u64 {
+            assert std.f32.is_finite(buf[i]) && buf[i] >= -1.0f32 && buf[i] <= 1.0f32
+        }
+        if p == 0u32 || p == 1u32 {
+            // EP and choir fundamentals are periodic at C4 (~169 samples).
+            let lag: u64 = s8_best_lag(buf, 150u64, 190u64)
+            assert lag >= 163u64 && lag <= 174u64
+        }
+        let _ = c.note_off(60u8)
+        let tmp: [f32; 512] = [0.0f32; 512]
+        let _ = s8_render_dry(mut c, 24u64, mut tmp)
+        assert c.voice_count() == 0u64
+    }
+    // GLO tuning retunes an active keys voice (+100 cents -> shorter period).
+    let c = s8_fresh_engine(.Keys, true)
+    c.apply_preset(0u32)
+    c.set_macro(sound.MACRO_ATTACK, 0.0f32)
+    c.set_macro(sound.MACRO_MOVEMENT, 0.0f32)
+    let _ = c.note_on(60u8)
+    c.set_tuning(100.0f32)
+    let buf2: [f32; 512] = [0.0f32; 512]
+    let _ = s8_render_dry(mut c, 4u64, mut buf2)
+    let lag2: u64 = s8_best_lag(buf2, 140u64, 180u64)
+    assert lag2 >= 154u64 && lag2 <= 164u64
+    // Tone and Movement macros change the dry keys sound.
+    let a = s8_fresh_engine(.Keys, true)
+    a.apply_preset(0u32)
+    a.set_macro(sound.MACRO_TONE, 0.0f32)
+    a.set_macro(sound.MACRO_ATTACK, 0.0f32)
+    let _ = a.note_on(60u8)
+    let ba: [f32; 512] = [0.0f32; 512]
+    let _ = s8_render_dry(mut a, 4u64, mut ba)
+    let b = s8_fresh_engine(.Keys, true)
+    b.apply_preset(0u32)
+    b.set_macro(sound.MACRO_TONE, 1.0f32)
+    b.set_macro(sound.MACRO_ATTACK, 0.0f32)
+    let _ = b.note_on(60u8)
+    let bb: [f32; 512] = [0.0f32; 512]
+    let _ = s8_render_dry(mut b, 4u64, mut bb)
+    let mut_tone_diff: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_tone_diff += s8_abs(ba[i] - bb[i])
+    }
+    assert mut_tone_diff > 0.1f32
+    // Twelve keys voices are finite and bound the limiter.
+    let d = s8_fresh_engine(.Keys, true)
+    d.apply_preset(3u32)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    for i in 0..12u64 { let _ = d.note_on((53u8 + i.to_u8())) }
+    assert d.voice_count() == 12u64
+    let mut_peak: f32 = 0.0f32
+    for _ in 0..6u64 {
+        let _ = d.render_block(mut l, mut r)
+        for i in 0..128u64 {
+            assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i])
+            assert l[i] >= -1.0f32 && l[i] <= 1.0f32
+            let v: f32 = s8_abs(l[i])
+            if v > mut_peak { mut_peak = v }
+        }
+    }
+    assert mut_peak > 0.02f32
+}
+
+test "grain core variants macros twelve voices and release" {
+    for p in 0..8u32 {
+        let c = s8_fresh_engine(.Grain, true)
+        c.apply_preset(p)
+        c.set_macro(sound.MACRO_ATTACK, 0.0f32)
+        c.set_macro(sound.MACRO_RELEASE, 0.0f32)
+        let _ = c.note_on(60u8)
+        let buf: [f32; 512] = [0.0f32; 512]
+        let _ = s8_render_dry(mut c, 4u64, mut buf)
+        assert s8_energy(buf) > 0.002f32
+        for i in 0..512u64 {
+            assert std.f32.is_finite(buf[i]) && buf[i] >= -1.0f32 && buf[i] <= 1.0f32
+        }
+        let _ = c.note_off(60u8)
+        let tmp: [f32; 512] = [0.0f32; 512]
+        let _ = s8_render_dry(mut c, 48u64, mut tmp)
+        assert c.voice_count() == 0u64
+    }
+    // Movement changes scan/density/window Tone changes filter brightness.
+    let a = s8_fresh_engine(.Grain, true)
+    a.set_macro(sound.MACRO_MOVEMENT, 0.0f32)
+    a.set_macro(sound.MACRO_ATTACK, 0.0f32)
+    let _ = a.note_on(60u8)
+    let ba: [f32; 512] = [0.0f32; 512]
+    let _ = s8_render_dry(mut a, 4u64, mut ba)
+    let b = s8_fresh_engine(.Grain, true)
+    b.set_macro(sound.MACRO_MOVEMENT, 1.0f32)
+    b.set_macro(sound.MACRO_ATTACK, 0.0f32)
+    let _ = b.note_on(60u8)
+    let bb: [f32; 512] = [0.0f32; 512]
+    let _ = s8_render_dry(mut b, 4u64, mut bb)
+    let mut_move_diff: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_move_diff += s8_abs(ba[i] - bb[i])
+    }
+    assert mut_move_diff > 0.1f32
+    let dk = s8_fresh_engine(.Grain, true)
+    dk.set_macro(sound.MACRO_TONE, 0.0f32)
+    dk.set_macro(sound.MACRO_ATTACK, 0.0f32)
+    let _ = dk.note_on(60u8)
+    let bd: [f32; 512] = [0.0f32; 512]
+    let _ = s8_render_dry(mut dk, 4u64, mut bd)
+    let br = s8_fresh_engine(.Grain, true)
+    br.set_macro(sound.MACRO_TONE, 1.0f32)
+    br.set_macro(sound.MACRO_ATTACK, 0.0f32)
+    let _ = br.note_on(60u8)
+    let bl: [f32; 512] = [0.0f32; 512]
+    let _ = s8_render_dry(mut br, 4u64, mut bl)
+    let mut_tone_diff: f32 = 0.0f32
+    for i in 0..512u64 {
+        mut_tone_diff += s8_abs(bd[i] - bl[i])
+    }
+    assert mut_tone_diff > 0.05f32
+    // Twelve grain voices with bed/effects and drone-style full settings.
+    let g = s8_fresh_engine(.Grain, false)
+    g.apply_preset(0u32)
+    g.set_macro(sound.MACRO_BED, 1.0f32)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    for i in 0..12u64 { let _ = g.note_on((53u8 + i.to_u8())) }
+    assert g.voice_count() == 12u64
+    let mut_peak: f32 = 0.0f32
+    for _ in 0..6u64 {
+        let _ = g.render_block(mut l, mut r)
+        for i in 0..128u64 {
+            assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i])
+            assert l[i] >= -1.0f32 && l[i] <= 1.0f32
+            let v: f32 = s8_abs(l[i])
+            if v > mut_peak { mut_peak = v }
+        }
+    }
+    assert mut_peak > 0.02f32
+}
+
+test "scripted keys and grain sequences are deterministic host renders" {
+    let a = lofi.core.Core.new()
+    a.init(lofi.core.firmware_config())
+    let b = lofi.core.Core.new()
+    b.init(lofi.core.firmware_config())
+    let la: [f32; 128] = [0.0f32; 128]
+    let ra: [f32; 128] = [0.0f32; 128]
+    let lb: [f32; 128] = [0.0f32; 128]
+    let rb: [f32; 128] = [0.0f32; 128]
+    let mut_same: bool = true
+    let mut_energy: f32 = 0.0f32
+    for blk in 0..40u64 {
+        if blk == 0u64 {
+            a.set_engine(.Keys)
+            b.set_engine(.Keys)
+            let _ = a.note_on(60u8)
+            let _ = b.note_on(60u8)
+        }
+        if blk == 12u64 {
+            a.apply_preset(3u32)
+            b.apply_preset(3u32)
+            let _ = a.note_on(64u8)
+            let _ = b.note_on(64u8)
+        }
+        if blk == 20u64 {
+            a.set_engine(.Grain)
+            b.set_engine(.Grain)
+            let _ = a.note_on(67u8)
+            let _ = b.note_on(67u8)
+        }
+        if blk == 30u64 {
+            a.set_macro(sound.MACRO_TONE, 0.9f32)
+            b.set_macro(sound.MACRO_TONE, 0.9f32)
+        }
+        let _ = a.render_block(mut la, mut ra)
+        let _ = b.render_block(mut lb, mut rb)
+        for i in 0..128u64 {
+            if la[i] != lb[i] || ra[i] != rb[i] { mut_same = false }
+            mut_energy += la[i] * la[i]
+        }
+    }
+    assert mut_same
+    assert mut_energy > 1.0f32
+}

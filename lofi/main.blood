@@ -65,7 +65,9 @@ const DIAG_BED_TYPE: u32 = 0x01C55478u32
 const DIAG_PAGE: u32 = 0x01C5547Cu32
 const DIAG_BAR: u32 = 0x01C55480u32
 const DIAG_BEAT100: u32 = 0x01C55484u32
-const DIAG_WORDS: u32 = 34u32
+const DIAG_ENGINE: u32 = 0x01C55488u32
+const DIAG_VARIANT: u32 = 0x01C5548Cu32
+const DIAG_WORDS: u32 = 36u32
 
 // Store status codes in DIAG_STORE_STATUS.
 const STORE_STATUS_NONE: u32 = 0u32
@@ -142,6 +144,8 @@ fn write_diag(
     fw.mmio.poke32(DIAG_BAR, core.engine.bar)
     let b100: u32 = (core.engine.beat * 100.0f32 + 0.5f32).to_u32()
     fw.mmio.poke32(DIAG_BEAT100, b100)
+    fw.mmio.poke32(DIAG_ENGINE, core.engine_kind_index().to_u32())
+    fw.mmio.poke32(DIAG_VARIANT, core.variant.to_u32())
 }
 
 @overflow(wrap)
@@ -230,7 +234,7 @@ fn load_stored_bank(mut core: lofi.core.Core) -> (bool, u32) needs { fw.mmio.Mmi
                 m[j] = fw.store.dequantize_macro(sp.macros[j])
                 j += 1u64
             }
-            core.set_user(i.to_u32(), sp.dry, m)
+            core.set_user_full(i.to_u32(), sp.dry, m, sp.engine, sp.variant)
         }
         i += 1u64
     }
@@ -258,6 +262,8 @@ fn handle_save_request(mut core: lofi.core.Core) -> (u32, u32) needs { fw.mmio.M
             }
             sp.used = true
             sp.dry = entry.dry
+            sp.engine = entry.engine
+            sp.variant = entry.variant
             bank.presets[i] = sp
         }
         i += 1u64
@@ -271,6 +277,8 @@ fn handle_save_request(mut core: lofi.core.Core) -> (u32, u32) needs { fw.mmio.M
     }
     target.used = true
     target.dry = core.dry
+    target.engine = core.engine_kind_index()
+    target.variant = core.variant
     bank.presets[slot.to_u64()] = target
 
     let res: fw.store.SaveStatus = fw.store.save_bank(bank)
@@ -484,6 +492,7 @@ test "main constants stay inside the free RAM gap" {
     assert DIAG_MACROS + 6u32 * 4u32 < 0x01C56000u32
     assert DIAG_PRESET_COUNT + 4u32 <= 0x01C56000u32
     assert DIAG_BEAT100 + 4u32 <= 0x01C56000u32
+    assert DIAG_VARIANT + 4u32 <= 0x01C56000u32
     assert DIAG_BASE > fw.screen.STRIP_END
     assert fw.safe.STATE_ADDR >= 0x01C0A800u32
     assert fw.safe.STATE_ADDR + 48u32 <= 0x01C20000u32
