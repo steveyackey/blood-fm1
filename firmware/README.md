@@ -109,12 +109,18 @@ outside firmware-only helpers if the test runs them.
 | `firmware.testprogs.bounds.entry` | deliberate slice out-of-bounds traps before the next write |
 | `firmware.testprogs.oom.entry` | `Vec` exhaustion traps cleanly at the heap limit instead of touching stacks |
 
-Traps write `__blood_last_trap` (`{ kind, expr_id, fn_id_or_name, len }`) at
+Traps write `__blood_last_trap` (`{ kind, expr_id, fn_id_or_pointer, len }`) at
 the fixed reserved address `0x01C6FFF0` (`__blood_trap_mailbox`) and execute an
-illegal instruction. Current `fm1 run --json` records the
-`illegal-instruction` exception but keeps counting to the step limit; naming
-the Blood trap kind/source position needs the `fm1 run` patch described in
-the handoff notes (read `0x01C6FFF0` and stop on the illegal instruction).
+illegal instruction (`btbclr`). `fm1 run` (and session `run`/`step`) reads the
+mailbox on the illegal-instruction exception, stops immediately with
+`stopped: "fault"` and exit code 1, and adds optional `trap_kind`, `trap_name`,
+`trap_expr_id` and `trap_fn_id` JSON fields using rt.ll's trap names
+(`integer_overflow`, `bounds_check`, `arena_out_of_memory`, ...). A zero or
+invalid mailbox is treated as an ordinary illegal-instruction exception.
+`fm1 explain` reports `cause: "blood_trap"` with the mailbox fields. The
+expr/fn values are raw Blood ids/pointers; mapping them to source file, line
+and function names is not implemented yet. `fm1 check` has no special trap
+treatment: a trapping package fails through the normal exception/fault gate.
 
 ## Adding a program
 
@@ -138,8 +144,9 @@ program when an entry is selected.
   Blood through a new path before interrupt handlers can be written. The
   guard is removed around our own `fw_*` register calls so polling loops keep
   full speed.
-- Trap reports in `fm1 run` still show only the CPU's illegal-instruction
-  exception; `__blood_last_trap` holds the Blood trap kind and source ids.
+- Trap reports in `fm1 run` name the Blood trap kind and raw expr/fn ids from
+  `__blood_last_trap`; source position and function-name lookup are not done
+  yet.
 - Output is `fw.elf`/`fw.bin` (and `fw.fwsc` with `--fwsc`, built by
   `package.wrap_app`).
 - Packages have no type-101 resource region or type-102 extra region yet;

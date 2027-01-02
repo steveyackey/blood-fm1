@@ -295,6 +295,10 @@ pub struct RunOpResult {
     pub exceptions: Vec<ExceptionInfo>,
     pub exceptions_omitted: u64,
     pub errors: Vec<ErrorInfo>,
+    @std.Json(omit_empty) pub trap_kind: Option<u32>,
+    @std.Json(omit_empty) pub trap_name: str,
+    @std.Json(omit_empty) pub trap_expr_id: Option<u32>,
+    @std.Json(omit_empty) pub trap_fn_id: Option<u32>,
     @std.Json(omit_empty) pub breakpoint: Option<BreakpointHit>,
     pub next: Vec<str>,
 }
@@ -320,6 +324,10 @@ pub struct StepOpResult {
     pub exceptions_omitted: u64,
     pub errors: Vec<ErrorInfo>,
     pub unknown_accesses: UnknownSummary,
+    @std.Json(omit_empty) pub trap_kind: Option<u32>,
+    @std.Json(omit_empty) pub trap_name: str,
+    @std.Json(omit_empty) pub trap_expr_id: Option<u32>,
+    @std.Json(omit_empty) pub trap_fn_id: Option<u32>,
     pub next: Vec<str>,
 }
 
@@ -1726,6 +1734,10 @@ struct RunLoopResult {
     bp_kind: str,
     bp_addr: str,
     bp_reason: str,
+    trap_kind: u32,
+    trap_name: str,
+    trap_expr_id: u32,
+    trap_fn_id: u32,
 }
 
 fn bp_by_id(bps: [Breakpoint], id: u64) -> Option<Breakpoint> {
@@ -1801,6 +1813,10 @@ fn run_loop(
     let bp_addr: str = ""
     let bp_reason: str = ""
     let retired: u64 = 0u64
+    let trap_kind: u32 = 0u32
+    let trap_name: str = ""
+    let trap_expr_id: u32 = 0u32
+    let trap_fn_id: u32 = 0u32
     m.bus.hit = empty_watch_hit()
 
     while true {
@@ -1853,6 +1869,7 @@ fn run_loop(
         if sr.status == cpu.StepStatus.Ok {
             retired = retired + 1u64
         }
+        let trap_hit: bool = false
         match sr.exception {
             .Some(ex) => {
                 if exceptions.len() < RESULT_LIST_CAP {
@@ -1860,8 +1877,28 @@ fn run_loop(
                 } else {
                     exceptions_omitted += 1u64
                 }
+                if ex.kind == cpu.EXC_ILLEGAL {
+                    match read_trap_mailbox_machine(m) {
+                        .Some(t) => {
+                            trap_hit = true
+                            trap_kind = t.kind
+                            trap_name = t.name.clone()
+                            trap_expr_id = t.expr_id
+                            trap_fn_id = t.fn_id
+                        }
+                        .None => {}
+                    }
+                }
             }
             .None => {}
+        }
+        if trap_hit {
+            let pc_str: str = hex32(sr.pc)
+            let trap_msg: str = trap_message(trap_name, trap_expr_id, trap_fn_id)
+            stopped = "fault"
+            summary = "$trap_msg at $pc_str: fatal Blood runtime trap; stopped immediately."
+            errors.push(ErrorInfo { kind: "trap", pc: pc_str, raw: "", form: "", address: "", message: "$trap_msg at $pc_str" })
+            break
         }
         if sr.status == cpu.StepStatus.Ok {
             // handled below
@@ -1889,8 +1926,25 @@ fn run_loop(
         } else {
             let pc_str: str = hex32(sr.pc)
             stopped = "fault"
-            summary = "Fault kind ${sr.fault_kind} at $pc_str near address ${hex32(sr.fault_addr)}."
-            errors.push(ErrorInfo { kind: "fault", pc: pc_str, raw: "", form: "", address: hex32(sr.fault_addr), message: "instruction-detected fault kind ${sr.fault_kind} at address ${hex32(sr.fault_addr)}" })
+            if sr.fault_kind == cpu.EXC_ILLEGAL {
+                match read_trap_mailbox_machine(m) {
+                    .Some(t) => {
+                        trap_kind = t.kind
+                        trap_name = t.name.clone()
+                        trap_expr_id = t.expr_id
+                        trap_fn_id = t.fn_id
+                    }
+                    .None => {}
+                }
+            }
+            if trap_kind != 0u32 {
+                let trap_msg: str = trap_message(trap_name, trap_expr_id, trap_fn_id)
+                summary = "$trap_msg at $pc_str: fatal Blood runtime trap; stopped immediately."
+                errors.push(ErrorInfo { kind: "trap", pc: pc_str, raw: "", form: "", address: "", message: "$trap_msg at $pc_str" })
+            } else {
+                summary = "Fault kind ${sr.fault_kind} at $pc_str near address ${hex32(sr.fault_addr)}."
+                errors.push(ErrorInfo { kind: "fault", pc: pc_str, raw: "", form: "", address: hex32(sr.fault_addr), message: "instruction-detected fault kind ${sr.fault_kind} at address ${hex32(sr.fault_addr)}" })
+            }
             break
         }
 
@@ -1970,6 +2024,10 @@ fn run_loop(
         bp_kind: bp_kind,
         bp_addr: bp_addr,
         bp_reason: bp_reason,
+        trap_kind: trap_kind,
+        trap_name: trap_name,
+        trap_expr_id: trap_expr_id,
+        trap_fn_id: trap_fn_id,
     }
 }
 
@@ -2288,6 +2346,10 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
         exceptions: lr.exceptions,
         exceptions_omitted: lr.exceptions_omitted,
         errors: lr.errors,
+        trap_kind: if lr.trap_kind != 0u32 { .Some(lr.trap_kind) } else { .None },
+        trap_name: lr.trap_name.clone(),
+        trap_expr_id: if lr.trap_kind != 0u32 { .Some(lr.trap_expr_id) } else { .None },
+        trap_fn_id: if lr.trap_kind != 0u32 { .Some(lr.trap_fn_id) } else { .None },
         breakpoint: bp_opt,
         next: next,
     }
@@ -2345,6 +2407,10 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     let summary: str = ""
     let target_pc: u32 = 0u32
     let mode: str = ""
+    let trap_kind: u32 = 0u32
+    let trap_name: str = ""
+    let trap_expr_id: u32 = 0u32
+    let trap_fn_id: u32 = 0u32
 
     if opts.out {
         if m.cpu.rets == 0u32 {
@@ -2413,6 +2479,7 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
         let resets_before: u32 = m.bus.chip.resets
         let sr: cpu.StepResult = m.step(mut cache)
         units += 1u64
+        let trap_hit: bool = false
         match sr.exception {
             .Some(ex) => {
                 if exceptions.len() < RESULT_LIST_CAP {
@@ -2420,8 +2487,28 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
                 } else {
                     exceptions_omitted += 1u64
                 }
+                if ex.kind == cpu.EXC_ILLEGAL {
+                    match read_trap_mailbox_machine(m) {
+                        .Some(t) => {
+                            trap_hit = true
+                            trap_kind = t.kind
+                            trap_name = t.name.clone()
+                            trap_expr_id = t.expr_id
+                            trap_fn_id = t.fn_id
+                        }
+                        .None => {}
+                    }
+                }
             }
             .None => {}
+        }
+        if trap_hit {
+            let pc_str: str = hex32(sr.pc)
+            let trap_msg: str = trap_message(trap_name, trap_expr_id, trap_fn_id)
+            stopped = "fault"
+            summary = "$trap_msg at $pc_str: fatal Blood runtime trap; stopped immediately."
+            errors.push(ErrorInfo { kind: "trap", pc: pc_str, raw: "", form: "", address: "", message: "$trap_msg at $pc_str" })
+            break
         }
         if sr.status == cpu.StepStatus.Ok {
             // continue
@@ -2449,8 +2536,25 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
         } else {
             let pc_str: str = hex32(sr.pc)
             stopped = "fault"
-            summary = "Fault kind ${sr.fault_kind} at $pc_str near address ${hex32(sr.fault_addr)}."
-            errors.push(ErrorInfo { kind: "fault", pc: pc_str, raw: "", form: "", address: hex32(sr.fault_addr), message: "instruction-detected fault kind ${sr.fault_kind} at address ${hex32(sr.fault_addr)}" })
+            if sr.fault_kind == cpu.EXC_ILLEGAL {
+                match read_trap_mailbox_machine(m) {
+                    .Some(t) => {
+                        trap_kind = t.kind
+                        trap_name = t.name.clone()
+                        trap_expr_id = t.expr_id
+                        trap_fn_id = t.fn_id
+                    }
+                    .None => {}
+                }
+            }
+            if trap_kind != 0u32 {
+                let trap_msg: str = trap_message(trap_name, trap_expr_id, trap_fn_id)
+                summary = "$trap_msg at $pc_str: fatal Blood runtime trap; stopped immediately."
+                errors.push(ErrorInfo { kind: "trap", pc: pc_str, raw: "", form: "", address: "", message: "$trap_msg at $pc_str" })
+            } else {
+                summary = "Fault kind ${sr.fault_kind} at $pc_str near address ${hex32(sr.fault_addr)}."
+                errors.push(ErrorInfo { kind: "fault", pc: pc_str, raw: "", form: "", address: hex32(sr.fault_addr), message: "instruction-detected fault kind ${sr.fault_kind} at address ${hex32(sr.fault_addr)}" })
+            }
             break
         }
         if m.bus.chip.resets != resets_before {
@@ -2529,6 +2633,10 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
         exceptions_omitted: exceptions_omitted,
         errors: errors,
         unknown_accesses: UnknownSummary { count: unknown_count, first: unknown_first_str },
+        trap_kind: if trap_kind != 0u32 { .Some(trap_kind) } else { .None },
+        trap_name: trap_name,
+        trap_expr_id: if trap_kind != 0u32 { .Some(trap_expr_id) } else { .None },
+        trap_fn_id: if trap_kind != 0u32 { .Some(trap_fn_id) } else { .None },
         next: next,
     }
 }
@@ -3898,6 +4006,11 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
     let last_raised_reported: u32 = if raised_n > 0u64 { m.bus.chip.raised[raised_n - 1u64].reported_pc } else { 0u32 }
 
     let unk_n: u64 = m.bus.chip.unknown.len()
+    let trap_opt: Option<TrapInfo> = if stopped == "fault" {
+        read_trap_mailbox_machine(m)
+    } else {
+        .None
+    }
     let is_unknown_stop: bool = stopped == "fault" && m.unknown_count() > 0u64 && unk_n > 0u64
     if is_unknown_stop {
         let u: chip.UnknownAccess = m.bus.chip.unknown[unk_n - 1u64]
@@ -4087,6 +4200,31 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         next.push("disassemble --at $stop_pc_fmt".clone())
         next.push("state")
         next.push("step --back --count 1")
+    } else if trap_opt is .Some(t) {
+        let real_pc: u32 = if pend_kind == cpu.EXC_ILLEGAL && pend_idx < m.cpu.exceptions.len() {
+            m.cpu.exceptions[pend_idx].pc
+        } else if (last_raised_cause & 2u32) != 0u32 && last_raised_culprit != 0u32 {
+            last_raised_culprit
+        } else {
+            data.state.halt_pc
+        }
+        let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
+        cause = "blood_trap"
+        culprit_s = format_addr_sym(real_pc, symbols)
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        instruction_s = d.0.clone()
+        addr_s = culprit_s.clone()
+        explanation = "Blood runtime trap ${t.name} (kind ${t.kind}, expr ${t.expr_id}, fn ${t.fn_id}, len ${t.len}) at $culprit_s: the firmware recorded it in __blood_last_trap at 0x01c6fff0 and executed the trap instruction, which raised an illegal-instruction exception. The run stopped immediately instead of continuing to the step limit."
+        summary = "Blood trap ${t.name} at $culprit_s (expr ${t.expr_id}, fn ${t.fn_id}, kind ${t.kind})."
+        evidence.push("trap: kind=${t.kind} name=${t.name} expr=${t.expr_id} fn=${t.fn_id} len=${t.len} mailbox=0x01c6fff0".clone())
+        evidence.push("exception: illegal-instruction culprit=$culprit_s".clone())
+        if !d.0.is_empty() {
+            evidence.push("instruction: ${d.0} [${d.1}]".clone())
+        }
+        next.push("state")
+        next.push("disassemble --at $culprit_s".clone())
+        next.push("memory --addr 0x01c6fff0 --len 16")
     } else if pend_kind == cpu.EXC_ILLEGAL || (last_raised_cause & 2u32) != 0u32 {
         let e: cpu.PendingException = if pend_kind != 0u8 {
             m.cpu.exceptions[pend_idx]

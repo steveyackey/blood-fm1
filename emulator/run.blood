@@ -93,9 +93,134 @@ pub struct RunResult {
     unknown_accesses: UnknownSummary
     exceptions: Vec<ExceptionInfo>
     errors: Vec<ErrorInfo>
+    @std.Json(omit_empty) trap_kind: Option<u32>
+    @std.Json(omit_empty) trap_name: str
+    @std.Json(omit_empty) trap_expr_id: Option<u32>
+    @std.Json(omit_empty) trap_fn_id: Option<u32>
     screen: RunScreenInfo
     audio: RunAudioInfo
     next: Vec<str>
+}
+
+// Blood runtime trap mailbox: `__blood_last_trap` at the fixed reserved
+// address from firmware/platform/fm1.ld, four little-endian u32 words:
+// [kind, expr_id, fn_id_or_pointer, fn_name_len].
+pub const TRAP_MAILBOX_ADDR: u32 = 0x01C6FFF0u32;
+pub const TRAP_KIND_COUNT: u32 = 21u32;
+pub const TRAP_FN_LEN_MAX: u32 = 1024u32;
+
+pub struct TrapInfo {
+    pub kind: u32
+    pub name: str
+    pub expr_id: u32
+    pub fn_id: u32
+    pub len: u32
+}
+
+pub fn trap_kind_name(kind: u32) -> str {
+    if kind == 1u32 {
+        "integer_overflow"
+    } else if kind == 2u32 {
+        "division_by_zero"
+    } else if kind == 3u32 {
+        "shift_out_of_bounds"
+    } else if kind == 4u32 {
+        "bounds_check"
+    } else if kind == 5u32 {
+        "requires_violation"
+    } else if kind == 6u32 {
+        "ensures_violation"
+    } else if kind == 7u32 {
+        "arena_out_of_memory"
+    } else if kind == 8u32 {
+        "step_budget_exceeded"
+    } else if kind == 9u32 {
+        "assertion_failed"
+    } else if kind == 10u32 {
+        "utf8_boundary"
+    } else if kind == 11u32 {
+        "heap_budget_exceeded"
+    } else if kind == 12u32 {
+        "callback_off_thread"
+    } else if kind == 13u32 {
+        "host_memory_limit"
+    } else if kind == 14u32 {
+        "host_depth_limit"
+    } else if kind == 15u32 {
+        "buffer_copy_budget_exceeded"
+    } else if kind == 16u32 {
+        "host_step_limit"
+    } else if kind == 17u32 {
+        "empty_read"
+    } else if kind == 18u32 {
+        "use_after_free"
+    } else if kind == 19u32 {
+        "double_free"
+    } else if kind == 20u32 {
+        "change_under_view"
+    } else if kind == 21u32 {
+        "deadlock"
+    } else {
+        ""
+    }
+}
+
+pub fn trap_from_mailbox_words(kind: u32, expr_id: u32, fn_id: u32, len: u32) -> Option<TrapInfo> {
+    if kind < 1u32 || kind > TRAP_KIND_COUNT || len > TRAP_FN_LEN_MAX {
+        return .None
+    }
+    .Some(TrapInfo {
+        kind: kind,
+        name: trap_kind_name(kind),
+        expr_id: expr_id,
+        fn_id: fn_id,
+        len: len,
+    })
+}
+
+@overflow(wrap)
+fn trap_le32(bytes: [u8], off: u64) -> u32 {
+    bytes[off].to_u32()
+        | (bytes[off + 1u64].to_u32() << 8u32)
+        | (bytes[off + 2u64].to_u32() << 16u32)
+        | (bytes[off + 3u64].to_u32() << 24u32)
+}
+
+pub fn trap_from_mailbox_bytes(bytes: [u8]) -> Option<TrapInfo> {
+    if bytes.len() < 16u64 {
+        return .None
+    }
+    trap_from_mailbox_words(
+        trap_le32(bytes, 0u64),
+        trap_le32(bytes, 4u64),
+        trap_le32(bytes, 8u64),
+        trap_le32(bytes, 12u64),
+    )
+}
+
+pub fn read_trap_mailbox_bus(bus: cpu.RamBus) -> Option<TrapInfo> {
+    let raw = Vec.filled<u8>(16u64, 0u8)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[i] = bus.peek8(TRAP_MAILBOX_ADDR.wrapping_add(i.to_u32()))
+        i += 1u64
+    }
+    trap_from_mailbox_bytes(raw.view_of())
+}
+
+pub fn read_trap_mailbox_machine(m: Machine) -> Option<TrapInfo> {
+    let c: chip.Chip = m.bus.chip
+    let raw = Vec.filled<u8>(16u64, 0u8)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        raw[i] = chip.Chip.peek8(c, TRAP_MAILBOX_ADDR.wrapping_add(i.to_u32()))
+        i += 1u64
+    }
+    trap_from_mailbox_bytes(raw.view_of())
+}
+
+pub fn trap_message(name: str, expr_id: u32, fn_id: u32) -> str {
+    "Blood trap $name (expr $expr_id, fn $fn_id)"
 }
 
 pub struct RunOptions {
@@ -634,14 +759,36 @@ pub fn run_loaded(
     let stop_form: str = ""
     let stop_fault_kind: u8 = 0u8
     let stop_fault_addr: u32 = 0u32
+    let trap_kind: u32 = 0u32
+    let trap_name: str = ""
+    let trap_expr_id: u32 = 0u32
+    let trap_fn_id: u32 = 0u32
 
     while core.insn_count < limit_steps {
         let sr: cpu.StepResult = cpu.step(mut core, mut bus, mut cache)
+        let trap_hit: bool = false
         match sr.exception {
             .Some(e) => {
                 exceptions.push(exception_info(e, sr.next_pc))
+                if e.kind == cpu.EXC_ILLEGAL {
+                    match read_trap_mailbox_bus(bus) {
+                        .Some(t) => {
+                            trap_hit = true
+                            trap_kind = t.kind
+                            trap_name = t.name.clone()
+                            trap_expr_id = t.expr_id
+                            trap_fn_id = t.fn_id
+                        }
+                        .None => {}
+                    }
+                }
             }
             .None => {}
+        }
+        if trap_hit {
+            stopped = "fault"
+            stop_pc = sr.pc
+            break
         }
         if sr.status == cpu.StepStatus.Ok {
             // keep running
@@ -665,6 +812,17 @@ pub fn run_loaded(
             stop_pc = sr.pc
             stop_fault_kind = sr.fault_kind
             stop_fault_addr = sr.fault_addr
+            if sr.fault_kind == cpu.EXC_ILLEGAL {
+                match read_trap_mailbox_bus(bus) {
+                    .Some(t) => {
+                        trap_kind = t.kind
+                        trap_name = t.name.clone()
+                        trap_expr_id = t.expr_id
+                        trap_fn_id = t.fn_id
+                    }
+                    .None => {}
+                }
+            }
             break
         }
     }
@@ -688,7 +846,18 @@ pub fn run_loaded(
     let next: Vec<str> = next_suggestions(stopped, pc_str, stop_form)
 
     let summary: str = ""
-    if stopped == "limit_guest" {
+    if trap_kind != 0u32 {
+        let trap_msg: str = trap_message(trap_name, trap_expr_id, trap_fn_id)
+        summary = "$trap_msg at ${stop_pc_str}: fatal Blood runtime trap; stopped immediately."
+        errors.push(ErrorInfo {
+            kind: "trap",
+            pc: stop_pc_str,
+            raw: "",
+            form: "",
+            address: "",
+            message: "$trap_msg at ${stop_pc_str}",
+        })
+    } else if stopped == "limit_guest" {
         let next_form: str = form_at(mut bus, core.pc)
         summary = "Reached the guest limit of ${limit_steps} instructions at ${pc_str}; next instruction is '${next_form}'."
     } else if stopped == "unknown_instruction" {
@@ -761,6 +930,10 @@ pub fn run_loaded(
         },
         exceptions: exceptions,
         errors: errors,
+        trap_kind: if trap_kind != 0u32 { .Some(trap_kind) } else { .None },
+        trap_name: trap_name,
+        trap_expr_id: if trap_kind != 0u32 { .Some(trap_expr_id) } else { .None },
+        trap_fn_id: if trap_kind != 0u32 { .Some(trap_fn_id) } else { .None },
         screen: RunScreenInfo {
             changed: false,
             hash: "0x0000000000000000",
@@ -793,6 +966,10 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
     let stop_fault_kind: u8 = 0u8
     let stop_fault_addr: u32 = 0u32
     let retired: u64 = 0u64
+    let trap_kind: u32 = 0u32
+    let trap_name: str = ""
+    let trap_expr_id: u32 = 0u32
+    let trap_fn_id: u32 = 0u32
 
     while retired < limit_steps {
         let resets_before: u32 = m.bus.chip.resets
@@ -800,11 +977,29 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
         if sr.status == cpu.StepStatus.Ok {
             retired += 1u64
         }
+        let trap_hit: bool = false
         match sr.exception {
             .Some(e) => {
                 exceptions.push(exception_info(e, sr.next_pc))
+                if e.kind == cpu.EXC_ILLEGAL {
+                    match read_trap_mailbox_machine(m) {
+                        .Some(t) => {
+                            trap_hit = true
+                            trap_kind = t.kind
+                            trap_name = t.name.clone()
+                            trap_expr_id = t.expr_id
+                            trap_fn_id = t.fn_id
+                        }
+                        .None => {}
+                    }
+                }
             }
             .None => {}
+        }
+        if trap_hit {
+            stopped = "fault"
+            stop_pc = sr.pc
+            break
         }
         if sr.status == cpu.StepStatus.Ok {
             if until_fault && m.unknown_count() > 0u64 {
@@ -843,6 +1038,17 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
             stop_pc = sr.pc
             stop_fault_kind = sr.fault_kind
             stop_fault_addr = sr.fault_addr
+            if sr.fault_kind == cpu.EXC_ILLEGAL {
+                match read_trap_mailbox_machine(m) {
+                    .Some(t) => {
+                        trap_kind = t.kind
+                        trap_name = t.name.clone()
+                        trap_expr_id = t.expr_id
+                        trap_fn_id = t.fn_id
+                    }
+                    .None => {}
+                }
+            }
             break
         }
     }
@@ -858,7 +1064,11 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
     let stop_pc_str: str = format_addr_sym(stop_pc, symbols)
     let next: Vec<str> = next_suggestions(stopped, pc_cmd, stop_form)
     let summary: str = ""
-    if stopped == "limit_guest" {
+    if trap_kind != 0u32 {
+        let trap_msg: str = trap_message(trap_name, trap_expr_id, trap_fn_id)
+        summary = "$trap_msg at ${stop_pc_str}: fatal Blood runtime trap; stopped immediately."
+        errors.push(ErrorInfo { kind: "trap", pc: stop_pc_str.clone(), raw: "", form: "", address: "", message: "$trap_msg at ${stop_pc_str}" })
+    } else if stopped == "limit_guest" {
         let next_form: str = form_at(mut m.bus, m.cpu.pc)
         summary = "Reached the guest limit of ${limit_steps} instructions at ${pc_str}; next instruction is '${next_form}'."
     } else if stopped == "unknown_instruction" {
@@ -931,6 +1141,10 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
         },
         exceptions: exceptions,
         errors: errors,
+        trap_kind: if trap_kind != 0u32 { .Some(trap_kind) } else { .None },
+        trap_name: trap_name,
+        trap_expr_id: if trap_kind != 0u32 { .Some(trap_expr_id) } else { .None },
+        trap_fn_id: if trap_kind != 0u32 { .Some(trap_fn_id) } else { .None },
         screen: screen_info,
         audio: audio_info,
         next: next,

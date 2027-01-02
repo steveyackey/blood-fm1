@@ -1,8 +1,9 @@
 # As much Blood as possible: what is left, and in what order
 
 Steve wants as much of this project as possible in Blood rather than C, assembly or Python. This page says where it
-falls short and the order to fix it. It is a plan: none of it is built yet. Checked on 2027-01-02 at `133352e`, with
-Blood 0.0.30 and `pi32v2-llvm` 23.1.8-6, on x86-64 Linux. Trial firmware ran in our emulator, not on a real FM-1.
+falls short and the order to fix it. Steps 1-4 are built; the notes below keep the original plan and record what was
+built for each step. Checked on 2027-01-02 at `133352e`, with Blood 0.0.30 and `pi32v2-llvm` 23.1.8-6, on x86-64
+Linux. Trial firmware ran in our emulator, not on a real FM-1.
 
 ## Where it stands
 
@@ -10,9 +11,9 @@ The emulator itself is all Blood. The gaps are in the firmware build and the too
 
 | Gap | Where | Verdict |
 | --- | --- | --- |
-| Blood's 64-bit output is relabelled as 32-bit | `rewrite_ir` in `emulator/fw.blood` | **Bug.** Some programs build cleanly and compute wrong results. Step 1 |
-| Blood's runtime is left out | `fw.blood` skips the `std`, `glue` and `rt` shards; `mmio.c` stubs the hooks | No heap, built strings or overflow traps. Step 2 |
-| Register access in C | `firmware/platform/mmio.c` | Can go now. Step 3 |
+| Blood's 64-bit output is relabelled as 32-bit | `rewrite_ir` in `emulator/fw.blood` | **Fixed (step 1).** Builds from wasm32 IR and pads layouts explicitly. |
+| Blood's runtime is left out | `fw.blood` skips the `std`, `glue` and `rt` shards; `mmio.c` stubs the hooks | **Done (step 2).** Runtime linked; traps named from the mailbox. |
+| Register access in C | `firmware/platform/mmio.c` | **Done (step 3).** Generated volatile IR replaces the C file. |
 | Two generated tables have no generator | `cpu/fields.blood`, `cpu/forminfo.blood` (3,189 lines) | Can drift from `isa`. Step 4 |
 | Python generators | `tools/*.py` (1,826 lines) | Port later. Step 5 |
 | Python for art and A/B scoring | `docs/emulator/ui/make_assets.py`, `docs/emulator/ab-test/*.py` (1,728 lines) | Port last, or leave |
@@ -88,6 +89,10 @@ build, and `audio_tone` played with 0 dropouts.
 - The four demos still give the results in `firmware/demos/README.md`. Update any count that changes only with speed.
 - The same source gives the same `fw.bin` on the Mac and on Linux.
 
+**Done:** `fm1 fw build` emits wasm32 IR, rewrites the triple/CPU/attrs and TLS calls, and pads struct types in
+`emulator/fw.blood` (unknown shapes fail the build). `firmware/testprogs/layout.entry` is the layout test at
+`--opt 0` and `--opt 2`; the demos and test programs build from the rewritten IR.
+
 ## Step 2: use Blood's own runtime
 
 The WebAssembly output includes `rt.ll`, a runtime that needs no operating system or C library. It has the
@@ -129,6 +134,18 @@ Watch for:
 - `led_blink` is at least as fast as today.
 - `firmware/README.md` no longer tells people to avoid `std`, constants and checked arithmetic.
 
+**Done:** `emulator/fw.blood` compiles Blood's `rt.ll` and reachable `std`/`glue` shards, supplies
+`fw_memory_size`/`fw_memory_grow`/`__heap_base`, and drops the old hooks. `firmware/testprogs/runtime_vec`,
+`overflow`, `bounds` and `oom` cover `Vec`/string reuse and the traps. The emulator reads Blood's trap mailbox
+(`__blood_last_trap` at `0x01C6FFF0`, `{kind, expr_id, fn_id/ptr, len}`) on the illegal-instruction exception and stops
+immediately with `stopped: "fault"` (exit 1) instead of continuing to the step limit. `fm1 run --json` and session
+`run`/`step` add optional `trap_kind`, `trap_name`, `trap_expr_id` and `trap_fn_id` fields using rt.ll's 21 kind names:
+overflow reports `integer_overflow`, bounds reports `bounds_check`, and heap exhaustion reports
+`arena_out_of_memory`. A zero or invalid mailbox is ignored, so ordinary illegal instructions keep the old behavior.
+`fm1 explain` reports `cause: "blood_trap"` with the mailbox evidence. Remaining limits: `trap_expr_id`/`trap_fn_id`
+are raw Blood ids/pointers (no source file/line or function-name mapping yet), and `fm1 check` has no special trap
+handling (a trap package fails its normal exception/fault gate).
+
 ## Step 3: remove the C file
 
 After step 2, `mmio.c` holds only register reads, writes and the barrier. Blood 0.0.30 has volatile intrinsics, but
@@ -153,6 +170,10 @@ take outside pull requests, so that needs an issue upstream, which is Steve's ca
 
 *Check:* no `.c` file is left in `firmware/`. At `--opt 2`, a loop polling a register still reads it every time, and
 two writes to one register both happen.
+
+**Done:** `firmware/platform/mmio.c` is gone. `emulator/fw.blood` generates `fw_read8/16/32`, `fw_write8/16/32` and
+`fw_barrier` as volatile LLVM IR in `platform_ir()` alongside the memory hooks; `firmware/testprogs/volatile.entry`
+covers the polling and two-write checks at `--opt 2`.
 
 ## Step 4: a generator for the CPU tables
 

@@ -1,0 +1,351 @@
+namespace emulator
+
+// Hermetic tests for Blood runtime trap mailbox extraction and fatal trap
+// reporting in the flat runner, Machine runner, sessions and explain. The
+// handcrafted trap firmware writes the 16-byte mailbox then executes btbclr
+// (0x23 0x00), the illegal-trap instruction Blood's runtime ends in.
+
+fn tt_path(t_path: str, leaf: str) -> str {
+    std.path.join(t_path, leaf)
+}
+
+fn tt_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+fn tt_mailbox(kind: u32, expr_id: u32, fn_id: u32, len: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(kind)
+    b.push_u32_le(expr_id)
+    b.push_u32_le(fn_id)
+    b.push_u32_le(len)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn tt_emit_imm(mut p: Vec<u8>, reg: u8, val: u32) {
+    p.push(0xC0u8 | reg)
+    p.push(0xFFu8)
+    p.push((val & 0xFFu32).to_u8())
+    p.push(((val >> 8u32) & 0xFFu32).to_u8())
+    p.push(((val >> 16u32) & 0xFFu32).to_u8())
+    p.push(((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn tt_emit_store(mut p: Vec<u8>, addr: u32, val: u32) {
+    tt_emit_imm(mut p, 0u8, addr)
+    tt_emit_imm(mut p, 1u8, val)
+    p.push(0x81u8) // [r0+0] = r1
+    p.push(0x60u8)
+}
+
+@overflow(wrap)
+fn tt_append_loop(mut p: Vec<u8>) {
+    // add.rrr r1 = r1 + r1; bnez r0, -4 (r0 boot value is nonzero).
+    p.push(0x19u8)
+    p.push(0x1Cu8)
+    p.push(0xF0u8)
+    p.push(0x5Eu8)
+}
+
+@overflow(wrap)
+fn tt_trap_image(kind: u32, expr_id: u32, fn_id: u32, len: u32, write_mailbox: bool) -> Vec<u8> {
+    let p = Vec.new<u8>()
+    if write_mailbox {
+        tt_emit_store(mut p, TRAP_MAILBOX_ADDR, kind)
+        tt_emit_store(mut p, TRAP_MAILBOX_ADDR + 4u32, expr_id)
+        tt_emit_store(mut p, TRAP_MAILBOX_ADDR + 8u32, fn_id)
+        tt_emit_store(mut p, TRAP_MAILBOX_ADDR + 12u32, len)
+    }
+    p.push(0x23u8)
+    p.push(0x00u8)
+    tt_append_loop(mut p)
+    p
+}
+
+fn tt_open_opts(file: str, session: str, entry: u32) -> OpenOptions {
+    OpenOptions {
+        firmware: file.clone(),
+        session: .Some(session.clone()),
+        raw: true,
+        has_entry: true,
+        entry: entry,
+        profile: PROFILE_COMPAT_240.clone(),
+        json: true,
+    }
+}
+
+fn tt_run_opts(session: str, cond: RunCond, steps: u64) -> RunOpOptions {
+    RunOpOptions {
+        session: .Some(session.clone()),
+        json: true,
+        cond: cond,
+        cond_text: "limit",
+        steps: .Some(steps),
+        ms: .None,
+    }
+}
+
+fn tt_step_opts(session: str, count: u64) -> StepOptions {
+    StepOptions {
+        session: .Some(session.clone()),
+        json: true,
+        count: count,
+        has_count: true,
+        over: false,
+        out: false,
+    }
+}
+
+test "trap kind names match rt.ll table" {
+    assert trap_kind_name(1u32) == "integer_overflow"
+    assert trap_kind_name(2u32) == "division_by_zero"
+    assert trap_kind_name(3u32) == "shift_out_of_bounds"
+    assert trap_kind_name(4u32) == "bounds_check"
+    assert trap_kind_name(5u32) == "requires_violation"
+    assert trap_kind_name(6u32) == "ensures_violation"
+    assert trap_kind_name(7u32) == "arena_out_of_memory"
+    assert trap_kind_name(8u32) == "step_budget_exceeded"
+    assert trap_kind_name(9u32) == "assertion_failed"
+    assert trap_kind_name(10u32) == "utf8_boundary"
+    assert trap_kind_name(11u32) == "heap_budget_exceeded"
+    assert trap_kind_name(12u32) == "callback_off_thread"
+    assert trap_kind_name(13u32) == "host_memory_limit"
+    assert trap_kind_name(14u32) == "host_depth_limit"
+    assert trap_kind_name(15u32) == "buffer_copy_budget_exceeded"
+    assert trap_kind_name(16u32) == "host_step_limit"
+    assert trap_kind_name(17u32) == "empty_read"
+    assert trap_kind_name(18u32) == "use_after_free"
+    assert trap_kind_name(19u32) == "double_free"
+    assert trap_kind_name(20u32) == "change_under_view"
+    assert trap_kind_name(21u32) == "deadlock"
+    assert trap_kind_name(0u32).is_empty()
+    assert trap_kind_name(22u32).is_empty()
+    assert trap_kind_name(0xFFFFFFFFu32).is_empty()
+}
+
+test "trap mailbox extraction validates kind and length" {
+    let ok: Option<TrapInfo> = trap_from_mailbox_words(1u32, 7u32, 0x45C6F424u32, 0u32)
+    match ok {
+        .Some(t) => {
+            assert t.kind == 1u32
+            assert t.name == "integer_overflow"
+            assert t.expr_id == 7u32
+            assert t.fn_id == 0x45C6F424u32
+            assert t.len == 0u32
+        }
+        .None => { assert false }
+    }
+
+    // OOM trap shape observed from firmware: expr_id is -1 and len is zero.
+    let oom: Option<TrapInfo> = trap_from_mailbox_words(7u32, 0xFFFFFFFFu32, 1544433740u32, 0u32)
+    match oom {
+        .Some(o) => {
+            assert o.name == "arena_out_of_memory"
+            assert o.expr_id == 0xFFFFFFFFu32
+        }
+        .None => { assert false }
+    }
+
+    assert trap_from_mailbox_words(0u32, 1u32, 2u32, 0u32).is_none()
+    assert trap_from_mailbox_words(22u32, 1u32, 2u32, 0u32).is_none()
+    assert trap_from_mailbox_words(0xFFFFFFFFu32, 1u32, 2u32, 0u32).is_none()
+    assert trap_from_mailbox_words(1u32, 1u32, 2u32, TRAP_FN_LEN_MAX + 1u32).is_none()
+    assert trap_from_mailbox_words(1u32, 1u32, 2u32, TRAP_FN_LEN_MAX).is_some()
+
+    let bytes = tt_mailbox(4u32, 22u32, 0x12345678u32, 0u32)
+    let parsed: Option<TrapInfo> = trap_from_mailbox_bytes(bytes.view_of())
+    match parsed {
+        .Some(p) => {
+            assert p.kind == 4u32
+            assert p.name == "bounds_check"
+            assert p.expr_id == 22u32
+            assert p.fn_id == 0x12345678u32
+            assert p.len == 0u32
+        }
+        .None => { assert false }
+    }
+
+    // The exact little-endian overflow mailbox bytes observed from firmware.
+    let raw: Option<TrapInfo> = trap_from_mailbox_bytes(b"\x01\x00\x00\x00\x00\x00\x00\x00\x24\xf4\xc6\x45\x00\x00\x00\x00")
+    match raw {
+        .Some(r) => {
+            assert r.name == "integer_overflow"
+            assert r.fn_id == 0x45C6F424u32
+        }
+        .None => { assert false }
+    }
+
+    let zeros: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    assert trap_from_mailbox_bytes(zeros.view_of()).is_none()
+    assert trap_from_mailbox_bytes(bytes.view_of()[0u64..15u64]).is_none()
+}
+
+test "trap mailbox readers are non-mutating" {
+    let bus: cpu.RamBus = cpu.RamBus.new()
+    let mb: Vec<u8> = tt_mailbox(1u32, 5u32, 6u32, 0u32)
+    bus.put_bytes(TRAP_MAILBOX_ADDR, mb.view_of())
+    let before_unknown: u64 = bus.unknown_count
+    let got: Option<TrapInfo> = read_trap_mailbox_bus(bus)
+    match got {
+        .Some(t) => {
+            assert t.name == "integer_overflow"
+            assert t.expr_id == 5u32
+            assert t.fn_id == 6u32
+        }
+        .None => { assert false }
+    }
+    assert bus.unknown_count == before_unknown
+    assert bus.unknown_count == 0u64
+    assert bus.peek32(TRAP_MAILBOX_ADDR) == 1u32
+    assert bus.peek32(TRAP_MAILBOX_ADDR + 12u32) == 0u32
+
+    let zero_bus: cpu.RamBus = cpu.RamBus.new()
+    assert read_trap_mailbox_bus(zero_bus).is_none()
+
+    let m: Machine = Machine.from_raw(b"\x00\x00", 0x01C01000u32)?
+    m.bus.chip.put_bytes(TRAP_MAILBOX_ADDR, mb.view_of())
+    let mgot: Option<TrapInfo> = read_trap_mailbox_machine(m)
+    match mgot {
+        .Some(mt) => {
+            assert mt.kind == 1u32
+            assert mt.name == "integer_overflow"
+        }
+        .None => { assert false }
+    }
+    assert m.bus.chip.cycles == 0u64
+    assert m.bus.chip.unknown.len() == 0u64
+    assert chip.Chip.peek32(m.bus.chip, TRAP_MAILBOX_ADDR) == 1u32
+
+    let zero_m: Machine = Machine.from_raw(b"\x00\x00", 0x01C01000u32)?
+    assert read_trap_mailbox_machine(zero_m).is_none()
+}
+
+test "run_loaded stops on blood trap and names it" {
+    let entry: u32 = 0x01C34000u32
+    let bus: cpu.RamBus = cpu.RamBus.new()
+    let mb: Vec<u8> = tt_mailbox(4u32, 22u32, 0x12345678u32, 0u32)
+    bus.put_bytes(TRAP_MAILBOX_ADDR, mb.view_of())
+    bus.put_bytes(entry, b"\x23\x00")
+    let core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, entry)
+    let flash = Vec.new<u8>()
+    let result: RunResult = run_loaded(mut core, mut bus, flash.view_of(), 100u64, PROFILE_COMPAT_240)
+    assert result.stopped == "fault"
+    assert exit_code_for_stopped(result.stopped) == 1u8
+    assert result.trap_kind is .Some(4u32)
+    assert result.trap_name == "bounds_check"
+    assert result.trap_expr_id is .Some(22u32)
+    assert result.trap_fn_id is .Some(0x12345678u32)
+    assert result.steps == 1u64
+    assert result.summary.contains("Blood trap bounds_check (expr 22, fn 305419896)")
+    assert result.errors.len() == 1u64
+    assert result.errors[0].kind == "trap"
+    assert result.errors[0].pc == hex32(entry)
+    assert result.errors[0].message.contains("Blood trap bounds_check (expr 22, fn 305419896)")
+    assert result.exceptions.len() == 1u64
+    assert result.exceptions[0].name == "illegal-instruction"
+    assert result.exceptions[0].culprit_pc == hex32(entry)
+    let json: str = std.json.encode<RunResult>(result)
+    assert json.contains("\"stopped\":\"fault\"")
+    assert json.contains("\"trap_kind\":4")
+    assert json.contains("\"trap_name\":\"bounds_check\"")
+    assert json.contains("\"trap_expr_id\":22")
+    assert json.contains("\"trap_fn_id\":305419896")
+    assert json.contains("\"kind\":\"trap\"")
+
+    // An illegal instruction with an unwritten/zero mailbox is not a trap.
+    let plain_entry: u32 = 0x01C35000u32
+    let plain_bus: cpu.RamBus = cpu.RamBus.new()
+    let code: Vec<u8> = tt_trap_image(0u32, 0u32, 0u32, 0u32, false)
+    plain_bus.put_bytes(plain_entry, code.view_of())
+    let plain_core: cpu.Cpu = cpu.Cpu.boot_recorded(0u8, plain_entry)
+    let plain_flash = Vec.new<u8>()
+    let plain: RunResult = run_loaded(mut plain_core, mut plain_bus, plain_flash.view_of(), 5u64, PROFILE_COMPAT_240)
+    assert plain.stopped == "limit_guest"
+    assert plain.trap_kind.is_none()
+    assert plain.trap_name.is_empty()
+    assert plain.trap_expr_id.is_none()
+    assert plain.trap_fn_id.is_none()
+    assert plain.errors.len() == 0u64
+    assert plain.exceptions.len() == 1u64
+    assert plain.exceptions[0].name == "illegal-instruction"
+    let plain_json: str = std.json.encode<RunResult>(plain)
+    assert !plain_json.contains("\"trap_")
+    assert !plain_json.contains("\"kind\":\"trap\"")
+}
+
+test "run_machine_loaded_sym stops on blood trap" {
+    let entry: u32 = 0x02000120u32
+    let image: Vec<u8> = tt_trap_image(9u32, 0xFFFFFFFFu32, 0xCAFEBABEu32, 0u32, true)
+    let m: Machine = Machine.from_raw(image.view_of(), entry)?
+    let empty_syms = Vec.new<ElfSymbol>()
+    let result: RunResult = run_machine_loaded_sym(move m, 1000u64, PROFILE_COMPAT_240, false, empty_syms.view_of())
+    assert result.stopped == "fault"
+    assert exit_code_for_stopped(result.stopped) == 1u8
+    assert result.trap_kind is .Some(9u32)
+    assert result.trap_name == "assertion_failed"
+    assert result.trap_expr_id is .Some(0xFFFFFFFFu32)
+    assert result.trap_fn_id is .Some(0xCAFEBABEu32)
+    assert result.errors.len() == 1u64
+    assert result.errors[0].kind == "trap"
+    assert result.errors[0].message.contains("Blood trap assertion_failed")
+    assert result.exceptions.len() == 1u64
+    assert result.exceptions[0].name == "illegal-instruction"
+    assert result.exceptions[0].culprit_pc == format_addr_sym(entry + 56u32, Vec.new<ElfSymbol>().view_of())
+}
+
+test "session run step and explain stop on blood trap" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1trap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = tt_path(t.path(), ".fm1")
+        let fw: str = tt_path(t.path(), "trap.bin")
+        let entry: u32 = 0x02000000u32
+        let image: Vec<u8> = tt_trap_image(9u32, 123u32, 0xCAFEBABEu32, 0u32, true)
+        tt_write(fw, image.view_of())?
+
+        let _open: OpenResult = op_open(root, tt_open_opts(fw, "run1", entry))?
+        let run: RunOpResult = op_run(root, tt_run_opts("run1", RunCond.Limit, 1000u64))?
+        assert run.stopped == "fault"
+        assert exit_code_for_stopped(run.stopped) == 1u8
+        assert run.trap_kind is .Some(9u32)
+        assert run.trap_name == "assertion_failed"
+        assert run.trap_expr_id is .Some(123u32)
+        assert run.trap_fn_id is .Some(0xCAFEBABEu32)
+        assert run.errors.len() == 1u64
+        assert run.errors[0].kind == "trap"
+        assert run.summary.contains("Blood trap assertion_failed (expr 123, fn 3405691582)")
+        let run_json: str = std.json.encode<RunOpResult>(run)
+        assert run_json.contains("\"trap_kind\":9")
+        assert run_json.contains("\"trap_name\":\"assertion_failed\"")
+
+        let ex: ExplainResult = op_explain(root, SimpleOptions { session: .Some("run1"), json: true })?
+        assert ex.stopped == "fault"
+        assert ex.cause == "blood_trap"
+        assert ex.summary.contains("Blood trap assertion_failed")
+        assert ex.explanation.contains("assertion_failed")
+        assert ex.explanation.contains("__blood_last_trap")
+        let has_trap_evidence: bool = false
+        let i: u64 = 0u64
+        while i < ex.evidence.len() {
+            if ex.evidence[i].contains("trap: kind=9 name=assertion_failed expr=123 fn=3405691582 len=0") {
+                has_trap_evidence = true
+            }
+            i += 1u64
+        }
+        assert has_trap_evidence
+
+        let _open2: OpenResult = op_open(root, tt_open_opts(fw, "step1", entry))?
+        let st: StepOpResult = op_step(root, tt_step_opts("step1", 1000u64))?
+        assert st.stopped == "fault"
+        assert exit_code_for_stopped(st.stopped) == 1u8
+        assert st.trap_kind is .Some(9u32)
+        assert st.trap_name == "assertion_failed"
+        assert st.trap_expr_id is .Some(123u32)
+        assert st.trap_fn_id is .Some(0xCAFEBABEu32)
+        assert st.errors.len() == 1u64
+        assert st.errors[0].kind == "trap"
+        let st_json: str = std.json.encode<StepOpResult>(st)
+        assert st_json.contains("\"trap_kind\":9")
+        assert st_json.contains("\"trap_name\":\"assertion_failed\"")
+    }
+}
