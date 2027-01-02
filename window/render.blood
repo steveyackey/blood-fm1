@@ -42,6 +42,9 @@ pub struct WindowState {
     pub win_w: f32
     pub win_h: f32
     pub save_requested: bool
+    pub overlay: OverlayMode
+    pub overlay_lines: Vec<str>
+    pub status: str
 }
 
 // ---- canvas primitives (coordinates in logical points) --------------------
@@ -338,6 +341,61 @@ pub fn draw(s: WindowState, mut v: ui.View<Msg>) {
                 v.canvas("hover", ui.Size { w: stage_w, h: stage_h }, |mut c, _t| {
                     paint_hover(mut c, s, scale)
                 })
+            }
+        }
+        if s.overlay != OverlayMode.Hidden {
+            paint_overlay(mut v, s, f, scale)
+        }
+    }
+}
+
+priv fn paint_overlay(mut v: ui.View<Msg>, s: WindowState, f: Fit, scale: f32) {
+    let r: (f32, f32, f32, f32) = overlay_rect(s.overlay)
+    let ox: f32 = f.ox + r.0 * scale
+    let oy: f32 = f.oy + r.1 * scale
+    let ow: f32 = r.2 * scale
+    let oh: f32 = r.3 * scale
+    let wrap_style: ui.StyleId = v.style(ui.Style {
+        pad: ui.Insets { left: ox, top: oy, right: 0.0f32, bottom: 0.0f32 },
+    })
+    let panel_style: ui.StyleId = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(6u8, 10u8, 18u8, 0.86f32)),
+        overlay: true
+        clip_children: true
+        radius: 5.0f32 * scale
+        border_w: 1.0f32
+        border: .Some(ui.Color.srgb(89u8, 184u8, 255u8, 0.50f32))
+    })
+    v.stack("overlaywrap", ui.Box {
+        w: .Fixed { pt: ox + ow }
+        h: .Fixed { pt: oy + oh }
+        style: wrap_style
+    }) { mut v =>
+        v.stack("overlaypanel", ui.Box {
+            w: .Fixed { pt: ow }
+            h: .Fixed { pt: oh }
+            style: panel_style
+        }) { mut v =>
+            let ink: ui.Color = ui.Color.srgb(224u8, 235u8, 247u8, 1.0f32)
+            let accent: ui.Color = ui.Color.srgb(120u8, 210u8, 255u8, 1.0f32)
+            let font: ui.Font = ui.Font.aligned(8.0f32 * scale, ui.FACE_MONO, ui.TextAlign.Left)
+            let line_h: f32 = 10.2f32 * scale
+            let pad: f32 = 7.0f32 * scale
+            let text_w: f32 = ow - 2.0f32 * pad
+            let i: u64 = 0u64
+            let n: u64 = s.overlay_lines.len()
+            while i < n {
+                let y: f32 = pad + i.to_f32() * line_h
+                if y + line_h > oh {
+                    break
+                }
+                let col: ui.Color = if i == 0u64 { accent } else { ink }
+                let _ = v.paint_text(s.overlay_lines[i], ui.PaintText {
+                    at: ui.Rect.new(pad, y, text_w, line_h)
+                    color: col
+                    font: font
+                })
+                i += 1u64
             }
         }
     }

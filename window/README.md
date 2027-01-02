@@ -18,18 +18,21 @@ Options: `--root DIR` (default `.fm1`), `--asset PATH` (panel PNG, default
 `docs/emulator/ui/panel.png`, must be 2000x1240 RGBA), `--speed F` (real-time
 cap multiplier, default 1.0), `--steps N` (fixed instructions per frame, no
 wall-clock pacing), `--size WxH` (default 1000x620), `--frames N` +
-`--screenshot PATH` (smoke test, exit after N frames), `--no-save` (do not
-write the session back), `--help`.
+`--screenshot PATH` (smoke test, exit after N frames), `--overlay MODE`
+(start with the overlay `hidden` (default), `compact` or `full`), `--no-save`
+(do not write the session back), `--help`.
 
 The session lock is held for the whole run (live play); state is saved
 atomically on exit and appended to the session log as `op=window`.
 
 ### Nix / devshell note
 
-- `blood check`, `blood lint` (0 findings), `blood test window` (16 tests), and
-  the full `blood test` (199 tests) pass inside `nix develop` with Nix's LLVM 22
-  clang; `blood build window.main -o /tmp/fm1-window` works there directly (no
-  `BLOOD_CC` override is needed).
+- `blood check`, `blood lint` (0 findings), and `blood test window` (20 tests)
+  pass inside `nix develop` with Nix's LLVM 22 clang;
+  `blood build window.main -o /tmp/fm1-window` works there directly (no
+  `BLOOD_CC` override is needed). (If another workspace member is mid-edit and
+  breaks the workspace scan, `blood test window/layout_tests.blood` still
+  exercises the window tests.)
 - Root `package.blood` sets `entry: "emulator.main"` so the emulator remains a
   program root (`std.sys.Host` wiring in `emulator.main`) even though `window`
   depends on its library. Without it, workspace-wide `blood check` refuses
@@ -60,9 +63,19 @@ atomically on exit and appended to the session log as `op=window`.
   (`atan2(dx, -dy)`, clamped ±135 deg -> 10-bit ADC ch 4); click the top-edge
   power switch to toggle UI power (off pauses stepping and darkens LCD/LEDs).
   Clicks on the LCD never hit a control.
-- **Keyboard:** `Esc` quit, `Space` pause/resume, `A` save session now, `P` power
-  toggle; notes `Z S X D C V G B H N J M , L . ; / Q 2 W 3 E R 5 T 6 Y`.
+- **Keyboard:** `Esc` quit, `Space` pause/resume, `A` or `F8` save session now,
+  `P` power toggle; notes `Z S X D C V G B H N J M , L . ; / Q 2 W 3 E R 5 T 6 Y`.
   Note keys feed the board matrix by control id, not semantic MIDI.
+- **Debug overlay / run control:** `F1` or `Tab` cycles
+  hidden -> compact status -> full debug panel -> hidden; the default is hidden.
+  `F5` or `Enter` pauses if running, otherwise steps one instruction/unit
+  (pairs execute atomically); `F6` is a step alias (simple step-over);
+  `F7` reloads the last on-disk saved session state (pause + inspect);
+  `F9` toggles an `exec` breakpoint at the current PC in `session.json` (and logs
+  it); `F10` clears all breakpoints. Read/write breakpoints already in the
+  session metadata are applied as `Machine` watches, and exec breakpoints pause
+  the run before the matching instruction. Only F-keys/Tab/Enter are claimed
+  as debug keys; every note key stays on the music map.
 
 ## Display and rendering
 
@@ -85,27 +98,60 @@ atomically on exit and appended to the session log as `op=window`.
   session, achieved real-time %, and running/paused/halted/power-off.
 - Every frame calls `scene.step_host_with` and `Window.present`; resizes are
   fed through `Scene.input_with(.Resize)`.
+- Debug overlays draw on top of the letterboxed panel with the `ui` text
+  primitive (`View.paint_text`, `FACE_MONO`) over a semi-transparent dark
+  `ui` group, entirely to the right of the LCD glass (design x >= 620), so the
+  compact/full panels never cover the screen. Compact (right-top strip) shows
+  state, PC, cycles/ms, real-time %, short state hash, breakpoint count,
+  unknown-access count and last status. Full (right side) adds flags, SP/SSP/USP,
+  core 1 status/fault, USB attached/configured/failed, audio peak/dropouts/
+  halves/words, LCD frame/revision, unknown first access, r0..r15, five
+  disassembly instructions from the current PC (with ELF symbols when the
+  session has them), 32 bytes around PC and 32 around SP. Lines refresh every
+  frame; the canonical state hash is recomputed at ~4 Hz because it serialises
+  the whole Machine. Clicks inside a visible overlay are ignored so hidden
+  controls don't fire.
 
 ## Implemented vs missing
 
 Implemented: live emulated LCD, full panel art, 41 control hit regions and
 matrix feeding, encoder drag clicks, MASTER ADC, power switch/LED, LED duty
 overlays, knob rotation, hover/pressed visuals, session open/load/lock/save
-(with exit save), keyboard note map, `--frames`/`--screenshot` smoke test,
-pure tests for geometry, hit testing, scaling, LED mapping, ADC, encoder
-steps, LCD extraction, pointer/key input and note mapping.
+(with exit save), keyboard note map, debug overlays (hidden/compact/full with
+`--overlay`), step/reload/save/breakpoint controls, exec breakpoint stopping
+and read/write watchpoints, `--frames`/`--screenshot` smoke test, pure tests
+for geometry, hit testing, scaling, LED mapping, ADC, encoder steps, LCD
+extraction, pointer/key input, note mapping, overlay key/rect logic, state
+formatting and breakpoint toggling.
 
-Missing / later: audio output, MIDI input, real-time audio pacing/dropout
-counter, debug overlays (registers/disassembly/memory/trace/breakpoints/
-rewind), multi-touch chords (single pointer capture), editable keymap file,
-user skin selection (asset path works), periodic checkpoint saves (state is
-saved on exit and on `A` only),
-and LED glow is a simple quad tint rather than Gaussian blur.
+Missing / later: audio output (dropouts/frames/peak are shown but not played),
+MIDI input, real-time audio pacing, trace/exception-log and rewind UI, true
+source-level single-step/step-over across calls (F5/F6 are single-unit steps),
+multi-touch chords (single pointer capture), editable keymap file, user skin
+selection (asset path works), periodic checkpoint saves (state is saved on
+exit, `A`/`F8`, and reloaded with `F7` from the on-disk state), and LED glow is
+a simple quad tint rather than Gaussian blur. Breakpoint edits write
+`session.json` immediately; watchpoint hits stop after the accessing
+instruction, and F9 only toggles `exec` breakpoints (use `fm1 breakpoint` for
+read/write specs).
+
+## Testing overlays
+
+```sh
+blood build window.main -o /tmp/fm1-window
+# smoke-test snapshots with no session writes:
+/tmp/fm1-window --root /tmp/fm1wroot --session demo --steps 20 --frames 5 \
+  --no-save --overlay full --screenshot /tmp/fm1-full.png
+# interactive: F1 or Tab cycles hidden/compact/full; F5/Enter steps; F9/F10
+# toggle/clear breakpoints; F7 reloads the last saved state; F8/A saves.
+```
 
 ## Files
 
 - `layout.blood`: geometry constants from `layout.json`, controls/encoders,
-  `fit`, `hit_design`/`hit_window`, LED/ADC/encoder helpers, palette colors.
-- `render.blood`: `WindowState`, `draw` and canvas painters.
-- `main.blood`: CLI, session load/save, event loop, stepping, input handling.
-- `layout_tests.blood`: 16 pure/headless tests.
+  `fit`, `hit_design`/`hit_window`, LED/ADC/encoder helpers, palette colors,
+  overlay key/mode/rect helpers, debug text formatters and breakpoint toggle.
+- `render.blood`: `WindowState`, `draw`, canvas painters and the text overlay.
+- `main.blood`: CLI, session load/save, event loop, stepping, input handling,
+  overlay updates, reload and breakpoint run control.
+- `layout_tests.blood`: 20 pure/headless tests.

@@ -21,6 +21,7 @@ struct Options {
     frames: u64 = 0u64
     screenshot: str = ""
     no_save: bool = false
+    overlay: OverlayMode = OverlayMode.Hidden
     win_w: f32 = 1000.0f32
     win_h: f32 = 620.0f32
 }
@@ -44,6 +45,7 @@ fn parse_args(args: [str]) -> ParseResult {
     let frames: u64 = 0u64
     let screenshot: str = ""
     let no_save: bool = false
+    let overlay: OverlayMode = OverlayMode.Hidden
     let win_w: f32 = 1000.0f32
     let win_h: f32 = 620.0f32
     let i: u64 = 0u64
@@ -56,6 +58,17 @@ fn parse_args(args: [str]) -> ParseResult {
             raw = true
         } else if a == "--no-save" {
             no_save = true
+        } else if a == "--overlay" || a.starts_with("--overlay=") {
+            let v: str = ""
+            if a == "--overlay" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--overlay needs hidden|compact|full" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[10..a.len()] }
+            match overlay_from_name(v) {
+                .Some(m) => { overlay = m }
+                .None => { return ParseResult.Err { message: "invalid --overlay '$v': expected hidden, compact or full" } }
+            }
         } else if a == "--root" || a.starts_with("--root=") {
             let v: str = ""
             if a == "--root" {
@@ -168,6 +181,7 @@ fn parse_args(args: [str]) -> ParseResult {
         frames: frames
         screenshot: screenshot.clone()
         no_save: no_save
+        overlay: overlay
         win_w: win_w
         win_h: win_h
     } }
@@ -241,6 +255,10 @@ fn pointer_down(mut s: WindowState, px: f32, py: f32) {
     let f: Fit = fit(s.win_w, s.win_h)
     let x: f32 = f.to_design_x(px)
     let y: f32 = f.to_design_y(py)
+    if overlay_covers(s.overlay, x, y) {
+        s.drag_kind = DRAG_NONE
+        return
+    }
     let h: Hit = hit_design(x, y)
     s.hover = h
     match h.kind {
@@ -282,6 +300,10 @@ fn pointer_move(mut s: WindowState, px: f32, py: f32) {
     let f: Fit = fit(s.win_w, s.win_h)
     let x: f32 = f.to_design_x(px)
     let y: f32 = f.to_design_y(py)
+    if s.drag_kind == DRAG_NONE && overlay_covers(s.overlay, x, y) {
+        s.hover = no_hit()
+        return
+    }
     if s.drag_kind == DRAG_ENCODER {
         let dy: f32 = y - s.drag_last_y
         s.drag_last_y = y
@@ -363,20 +385,30 @@ fn step_machine(
     target: u64,
     wall_limit_ns: u64,
     adaptive: bool,
-) -> (u64, bool) {
+    exec_pcs: [u32],
+) -> (u64, bool, bool) {
     let done: u64 = 0u64
     let halted: bool = false
+    let stopped_bp: bool = false
     let t0: u64 = std.perf.now_ns()
-    while done < target && !halted {
+    while done < target && !halted && !stopped_bp {
         let left: u64 = target - done
         let chunk: u64 = if left > 4096u64 { 4096u64 } else { left }
         let k: u64 = 0u64
         while k < chunk {
+            if pc_list_contains(exec_pcs, m.cpu.pc) {
+                stopped_bp = true
+                break
+            }
             let sr: cpu.StepResult = m.step(mut cache)
             done += 1u64
             k += 1u64
             if sr.status != cpu.StepStatus.Ok {
                 halted = true
+                break
+            }
+            if m.bus.hit.found {
+                stopped_bp = true
                 break
             }
         }
@@ -387,7 +419,7 @@ fn step_machine(
             }
         }
     }
-    (done, halted)
+    (done, halted, stopped_bp)
 }
 
 
@@ -427,6 +459,191 @@ fn snapshot_and_save(
     }
     let m2: emulator.Machine = st.machine
     (m2, saved)
+}
+
+// ---- debug overlay / run control helpers ---------------------------------
+
+fn sync_session_watches(mut m: emulator.Machine, bps: [emulator.Breakpoint]) {
+    let watches = Vec.new<emulator.Watch>()
+    let i: u64 = 0u64
+    while i < bps.len() {
+        let b: emulator.Breakpoint = bps[i]
+        if b.kind != "exec" {
+            let a: u32 = emulator.parse_hex_u32(b.addr) ?? 0u32
+            watches.push(emulator.Watch {
+                id: b.id
+                kind: b.kind.clone()
+                is_write: b.kind == "write"
+                addr: a
+            })
+        }
+        i += 1u64
+    }
+    m.bus.watches = watches
+    m.bus.hit = emulator.empty_watch_hit()
+}
+
+fn compute_state_hash(move m: emulator.Machine, profile: u8) -> (emulator.Machine, str) {
+    let pc: u32 = m.cpu.pc
+    let st: emulator.MachineState = emulator.MachineState {
+        machine: m
+        profile: profile
+        halt_code: emulator.HALT_RUNNING
+        halt_pc: pc
+    }
+    let bytes: Vec<u8> = emulator.encode_machine_state(st)
+    let h: str = emulator.state_bytes_hash(bytes.view_of())
+    let m2: emulator.Machine = st.machine
+    (m2, h)
+}
+
+fn manual_step(mut s: WindowState, mut cache: cpu.DecodeCache) -> bool {
+    if !s.power || s.halted {
+        return false
+    }
+    s.machine.bus.hit = emulator.empty_watch_hit()
+    let sr: cpu.StepResult = s.machine.step(mut cache)
+    let pc_after: u32 = s.machine.cpu.pc
+    if sr.status != cpu.StepStatus.Ok {
+        s.halted = true
+        s.status = "halted @ ${hex32_text(pc_after)}"
+        false
+    } else {
+        s.status = "step @ ${hex32_text(pc_after)}"
+        if s.machine.bus.hit.found {
+            let h: emulator.WatchHit = s.machine.bus.hit
+            s.status = "bp ${h.kind} ${hex32_text(h.addr)} at ${hex32_text(h.pc)}"
+        }
+        true
+    }
+}
+
+fn reload_saved(root: str, name: str) -> Option<emulator.SessionData> needs { std.sys.Fs, std.sys.Stdio } {
+    let got: Result<emulator.SessionData, emulator.OpError> = try { emulator.load_session_data(root, name)? }
+    match got {
+        .Ok(d) => .Some(d)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("fm1-window: reload failed: ${e.message()}")
+            .None
+        }
+    }
+}
+
+fn peek_mem_row(m: emulator.Machine, base: u32, len: u64) -> str {
+    let bytes = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < len {
+        bytes.push(m.bus.chip.peek8(base.wrapping_add(i.to_u32())))
+        i += 1u64
+    }
+    format_mem_row(base, bytes.view_of())
+}
+
+fn push_ovl_line(mut lines: Vec<str>, text: str, max: u64) {
+    lines.push(truncate_text(text, max))
+}
+
+fn refresh_overlay(
+    mut s: WindowState,
+    symbols: [emulator.ElfSymbol],
+    bps: [emulator.Breakpoint],
+    hash_short: str,
+) {
+    if s.overlay is OverlayMode.Hidden {
+        s.overlay_lines.clear()
+        return
+    }
+    let lines = Vec.new<str>()
+    let pc: u32 = s.machine.cpu.pc
+    let pc_sym: str = emulator.format_addr_sym(pc, symbols)
+    let cycle: u64 = s.machine.cycle()
+    let mode_label: str = state_label(StateFlags { power: s.power, paused: s.paused, halted: s.halted })
+    let unk: u64 = s.machine.unknown_count()
+    if s.overlay is OverlayMode.Compact {
+        lines.push("FM-1 DEBUG  F1/TAB = full")
+        push_ovl_line(mut lines, "${mode_label} pc=${pc_sym}", 58u64)
+        push_ovl_line(mut lines, "cyc=${cycle} ms=${format_cycle_ms(cycle)} rt=${s.speed_pct}%", 58u64)
+        push_ovl_line(mut lines, "hash=${hash_short} bp=${bps.len()} unk=${unk} st=${s.status}", 58u64)
+        s.overlay_lines = lines
+        return
+    }
+    lines.push("FM-1 DEBUG  F1/TAB = compact")
+    push_ovl_line(mut lines, "STATE ${mode_label}  PC ${pc_sym}", 68u64)
+    push_ovl_line(mut lines, "cyc=${cycle} ms=${format_cycle_ms(cycle)} rt=${s.speed_pct}%", 68u64)
+    push_ovl_line(mut lines, "hash=${hash_short} halted=${s.halted}", 68u64)
+    push_ovl_line(mut lines, "status ${s.status}", 68u64)
+    let flags: str = flags_text(s.machine.cpu.flags)
+    let ie: bool = s.machine.cpu.ie
+    let user: bool = s.machine.cpu.user
+    push_ovl_line(mut lines, "FLAGS $flags ie=$ie user=$user", 68u64)
+    let sp: u32 = s.machine.cpu.sp
+    let ssp: u32 = s.machine.cpu.ssp
+    let usp: u32 = s.machine.cpu.usp
+    push_ovl_line(mut lines, "SP ${hex32_text(sp)} SSP ${hex32_text(ssp)} USP ${hex32_text(usp)}", 68u64)
+    let c1_active: bool = s.machine.core1_active
+    let c1_idle: bool = s.machine.core1_idle
+    let c1_fault: bool = s.machine.core1_faulted
+    let c1_pc: u32 = s.machine.cpu1.pc
+    let c1_fkind: str = emulator.core1_fault_kind_name(s.machine.core1_fault_kind)
+    push_ovl_line(mut lines, "CORE1 active=$c1_active idle=$c1_idle pc=${hex32_text(c1_pc)} fault=$c1_fault $c1_fkind", 68u64)
+    if c1_fault {
+        push_ovl_line(mut lines, "  core1 fault pc=${hex32_text(s.machine.core1_fault_pc)}", 68u64)
+    }
+    let usb_a: bool = s.machine.bus.chip.usb_attached()
+    let usb_c: bool = s.machine.bus.chip.usb_configured()
+    let usb_f: bool = s.machine.bus.chip.usb_failed()
+    push_ovl_line(mut lines, "USB attached=$usb_a configured=$usb_c failed=$usb_f", 68u64)
+    let peak: u32 = s.machine.bus.board.audio.peak
+    let dropouts: u64 = s.machine.bus.board.audio.dropouts
+    let halves: u64 = s.machine.bus.board.audio.halves
+    let words: u64 = s.machine.bus.board.audio.total_words
+    push_ovl_line(mut lines, "AUDIO pk=${format_audio_peak(peak)} drop=$dropouts halves=$halves words=$words", 68u64)
+    let lcd_frames: u64 = s.machine.bus.board.screen.frames
+    let lcd_rev: u32 = s.machine.bus.board.screen.revision
+    let lit: bool = s.machine.display_lit()
+    push_ovl_line(mut lines, "LCD frames=$lcd_frames rev=$lcd_rev lit=$lit", 68u64)
+    push_ovl_line(mut lines, "UNKNOWN count=$unk", 68u64)
+    if unk > 0u64 {
+        push_ovl_line(mut lines, "  first ${s.machine.unknown_first()}", 68u64)
+    }
+    push_ovl_line(mut lines, "BREAKPOINTS ${bps.len()}  F9 toggle@PC F10 clear", 68u64)
+    let regs: [u32; 16] = s.machine.cpu.regs
+    let ri: u64 = 0u64
+    while ri < 16u64 {
+        push_ovl_line(mut lines, "  ${format_regs_row(regs, ri)}", 68u64)
+        ri += 4u64
+    }
+    lines.push("DISASM @${hex32_text(pc)}")
+    let mut_addr: u32 = pc
+    let di: u64 = 0u64
+    while di < 5u64 {
+        match emulator.disasm_unit_sym(mut s.machine.bus, mut_addr, symbols) {
+            .Some(item) => {
+                let a_s: str = item.addr.clone()
+                let b_s: str = item.bytes.clone()
+                let t_s: str = item.text.clone()
+                let len_u: u64 = item.length
+                push_ovl_line(mut lines, "  ${a_s}: ${b_s} ${t_s}", 68u64)
+                mut_addr = mut_addr.wrapping_add(len_u.to_u32())
+                di += 1u64
+            }
+            .None => {
+                lines.push("  ??? undecodable")
+                break
+            }
+        }
+    }
+    let pc_base: u32 = pc & 0xFFFFFFF0u32
+    lines.push("MEM @PC ${hex32_text(pc_base)}")
+    push_ovl_line(mut lines, peek_mem_row(s.machine, pc_base, 16u64), 68u64)
+    push_ovl_line(mut lines, peek_mem_row(s.machine, pc_base.wrapping_add(16u32), 16u64), 68u64)
+    let sp_base: u32 = sp & 0xFFFFFFF0u32
+    lines.push("MEM @SP ${hex32_text(sp_base)}")
+    push_ovl_line(mut lines, peek_mem_row(s.machine, sp_base, 16u64), 68u64)
+    push_ovl_line(mut lines, peek_mem_row(s.machine, sp_base.wrapping_add(16u32), 16u64), 68u64)
+    lines.push("F5/Ent step F6 step F7 reload F8 save")
+    lines.push("F9 bp@PC F10 clear  Space run/pause Esc quit")
+    s.overlay_lines = lines
 }
 
 // ---- main -----------------------------------------------------------------
@@ -482,6 +699,8 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("fm1-window: ${e.message()}")
             return 2u8
         } }
+        let initial_hash: str = emulator.state_bytes_hash(data.state_raw.view_of())
+        let hash_short: str = short_hash(initial_hash)
         let meta: emulator.SessionMeta = data.meta
         let profile: u8 = data.state.profile
         let machine: emulator.Machine = data.state.machine
@@ -544,8 +763,14 @@ pub fn main() -> u8 {
             win_w: opts.win_w
             win_h: opts.win_h
             save_requested: false
+            overlay: opts.overlay
+            overlay_lines: Vec.new<str>()
+            status: "running"
         }
         let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+        sync_session_watches(mut state.machine, meta.breakpoints.view_of())
+        let exec_pcs: Vec<u32> = exec_pc_list(meta.breakpoints.view_of())
+        refresh_overlay(mut state, meta.symbols.view_of(), meta.breakpoints.view_of(), hash_short)
         let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(64u64, opts.win_w, opts.win_h)
         let empty_ev: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
         let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
@@ -561,6 +786,7 @@ pub fn main() -> u8 {
         let adaptive: bool = opts.steps == 0u64
         let wall_limit_ns: u64 = if adaptive { 12_000_000u64 } else { 250_000_000u64 }
         let last_ns: u64 = std.perf.now_ns()
+        let last_hash_ns: u64 = last_ns
         let last_title_ns: u64 = 0u64
         while !done {
             let wait_ms: u64 = if opts.frames > 0u64 { 0u64 } else { 4u64 }
@@ -603,25 +829,138 @@ pub fn main() -> u8 {
                 } else if ev.kind == ui.engine.EV_KEY {
                     let code: i32 = ev.a
                     let rep: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
-                    if code == 27i32 {
-                        done = true
-                    } else if code == 32i32 {
-                        if !rep {
-                            state.paused = !state.paused
-                            scene.invalidate()
+                    match special_key_action(code, rep) {
+                        .Some(act) => {
+                            match act {
+                                UiAction.Quit => { done = true }
+                                UiAction.PauseToggle => {
+                                    state.paused = !state.paused
+                                    if state.paused {
+                                        state.status = "paused"
+                                    } else {
+                                        state.machine.bus.hit = emulator.empty_watch_hit()
+                                        state.status = if state.halted { "halted" } else { "running" }
+                                    }
+                                    scene.invalidate()
+                                }
+                                UiAction.Save => {
+                                    state.save_requested = true
+                                    state.status = "save requested"
+                                    scene.invalidate()
+                                }
+                                UiAction.PowerToggle => {
+                                    state.power = !state.power
+                                    state.lcd_force = true
+                                    if !state.power {
+                                        release_all(mut state)
+                                        state.status = "power off"
+                                    } else {
+                                        state.status = "power on"
+                                    }
+                                    scene.invalidate()
+                                }
+                                UiAction.OverlayCycle => {
+                                    state.overlay = overlay_cycle(state.overlay)
+                                    refresh_overlay(mut state, meta.symbols.view_of(), meta.breakpoints.view_of(), hash_short)
+                                    scene.invalidate()
+                                }
+                                UiAction.Step => {
+                                    if !state.paused {
+                                        state.paused = true
+                                        state.status = "paused"
+                                    } else {
+                                        let ok: bool = manual_step(mut state, mut cache)
+                                        let _ = ok
+                                    }
+                                    scene.invalidate()
+                                }
+                                UiAction.StepOver => {
+                                    if !state.paused {
+                                        state.paused = true
+                                        state.status = "paused"
+                                    } else {
+                                        let ok: bool = manual_step(mut state, mut cache)
+                                        let _ = ok
+                                    }
+                                    scene.invalidate()
+                                }
+                                UiAction.Reload => {
+                                    match reload_saved(opts.root, name) {
+                                        .Some(d) => {
+                                            let h_raw: str = emulator.state_bytes_hash(d.state_raw.view_of())
+                                            let new_halted: bool = d.state.halt_code != emulator.HALT_RUNNING
+                                            let new_profile: u8 = d.state.profile
+                                            let new_pc: u32 = d.state.machine.cpu.pc
+                                            state.machine = d.state.machine
+                                            meta = d.meta
+                                            profile = new_profile
+                                            hash_short = short_hash(h_raw)
+                                            state.halted = new_halted
+                                            state.paused = true
+                                            state.lcd_force = true
+                                            state.last_rev = 0u32
+                                            state.status = "reloaded saved state @ ${hex32_text(new_pc)}"
+                                            release_all(mut state)
+                                            cache = cpu.DecodeCache.new()
+                                            sync_session_watches(mut state.machine, meta.breakpoints.view_of())
+                                            exec_pcs = exec_pc_list(meta.breakpoints.view_of())
+                                        }
+                                        .None => {
+                                            state.status = "reload failed (see stderr)"
+                                        }
+                                    }
+                                    scene.invalidate()
+                                }
+                                UiAction.ToggleBreakpoint => {
+                                    let pc: u32 = state.machine.cpu.pc
+                                    let t = toggle_exec_breakpoint(meta.breakpoints.view_of(), meta.next_breakpoint_id, pc)
+                                    meta.breakpoints = t.0
+                                    meta.next_breakpoint_id = t.1
+                                    let added: bool = t.2
+                                    let verb: str = if added { "add" } else { "remove" }
+                                    let _ = try { emulator.save_meta(opts.root, name, meta)?; true } catch { e => {
+                                        std.sys.Stdio.eprintln("fm1-window: could not save breakpoints: ${e.message()}")
+                                        false
+                                    } }
+                                    let bline: str = emulator.log_line(state.machine.cycle(), "breakpoint", "action=${verb} addr=${hex32_text(pc)} count=${meta.breakpoints.len()}")
+                                    let _ = try { emulator.append_log(opts.root, name, bline)?; true } catch { e => {
+                                        std.sys.Stdio.eprintln("fm1-window: could not append session log: ${e.message()}")
+                                        false
+                                    } }
+                                    sync_session_watches(mut state.machine, meta.breakpoints.view_of())
+                                    exec_pcs = exec_pc_list(meta.breakpoints.view_of())
+                                    state.status = if added {
+                                        "breakpoint added @ ${hex32_text(pc)}"
+                                    } else {
+                                        "breakpoint removed @ ${hex32_text(pc)}"
+                                    }
+                                    scene.invalidate()
+                                }
+                                UiAction.ClearBreakpoints => {
+                                    let n: u64 = meta.breakpoints.len()
+                                    meta.breakpoints = Vec.new<emulator.Breakpoint>()
+                                    let _ = try { emulator.save_meta(opts.root, name, meta)?; true } catch { e => {
+                                        std.sys.Stdio.eprintln("fm1-window: could not save breakpoints: ${e.message()}")
+                                        false
+                                    } }
+                                    let bline: str = emulator.log_line(state.machine.cycle(), "breakpoint", "action=clear removed=${n} count=0")
+                                    let _ = try { emulator.append_log(opts.root, name, bline)?; true } catch { e => {
+                                        std.sys.Stdio.eprintln("fm1-window: could not append session log: ${e.message()}")
+                                        false
+                                    } }
+                                    sync_session_watches(mut state.machine, meta.breakpoints.view_of())
+                                    exec_pcs = exec_pc_list(meta.breakpoints.view_of())
+                                    state.status = "cleared ${n} breakpoints"
+                                    scene.invalidate()
+                                }
+                            }
                         }
-                    } else if code == 97i32 {
-                        if !rep { state.save_requested = true }
-                    } else if code == 112i32 {
-                        if !rep {
-                            state.power = !state.power
-                            state.lcd_force = true
-                            if !state.power { release_all(mut state) }
-                            scene.invalidate()
+                        .None => {
+                            if !rep {
+                                note_down(mut state, code)
+                                scene.invalidate()
+                            }
                         }
-                    } else if !rep {
-                        note_down(mut state, code)
-                        scene.invalidate()
                     }
                 } else if ev.kind == ui.engine.EV_KEY_UP {
                     note_up(mut state, ev.a)
@@ -647,10 +986,20 @@ pub fn main() -> u8 {
             }
             if !state.paused && state.power && !state.halted && target > 0u64 {
                 let t_before: u64 = std.perf.now_ns()
-                let res: (u64, bool) = step_machine(mut state.machine, mut cache, target, wall_limit_ns, adaptive)
+                let res: (u64, bool, bool) = step_machine(mut state.machine, mut cache, target, wall_limit_ns, adaptive, exec_pcs.view_of())
                 let ran: u64 = res.0
                 if res.1 {
                     state.halted = true
+                    state.status = "halted @ ${hex32_text(state.machine.cpu.pc)}"
+                }
+                if res.2 {
+                    state.paused = true
+                    if state.machine.bus.hit.found {
+                        let h: emulator.WatchHit = state.machine.bus.hit
+                        state.status = "bp ${h.kind} ${hex32_text(h.addr)} at ${hex32_text(h.pc)}"
+                    } else {
+                        state.status = "breakpoint @ ${hex32_text(state.machine.cpu.pc)}"
+                    }
                 }
                 let t_after: u64 = std.perf.now_ns()
                 let wall: u64 = if t_after > t_before { t_after - t_before } else { 1u64 }
@@ -662,9 +1011,16 @@ pub fn main() -> u8 {
             } else {
                 state.speed_pct = 0u64
             }
+            if now >= last_hash_ns + 250_000_000u64 {
+                let hr: (emulator.Machine, str) = compute_state_hash(state.machine, profile)
+                state.machine = hr.0
+                hash_short = short_hash(hr.1)
+                last_hash_ns = now
+            }
             let cyc_now: u64 = state.machine.cycle()
             state.leds = state.machine.bus.board.led_take(cyc_now)
             update_lcd(mut sh, mut state)
+            refresh_overlay(mut state, meta.symbols.view_of(), meta.breakpoints.view_of(), hash_short)
 
             scene.invalidate()
             let kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw)
@@ -683,6 +1039,7 @@ pub fn main() -> u8 {
                 let saved_now: bool = res.1
                 state.machine = m_back
                 if saved_now {
+                    state.status = "saved @ cycle ${state.machine.cycle()}"
                     std.sys.Stdio.eprintln("fm1-window: saved session '${name}' at cycle ${state.machine.cycle()}")
                 }
             }

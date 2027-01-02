@@ -405,3 +405,286 @@ pub fn note_for_key(code: u32) -> u8 {
     if code == 121u32 { return 40u8 } // y
     0u8
 }
+
+// ---- Debug overlay helpers ------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum OverlayMode {
+    Hidden
+    Compact
+    Full
+}
+
+/// Cycle overlays with F1/Tab: hidden -> compact -> full -> hidden.
+pub fn overlay_cycle(mode: OverlayMode) -> OverlayMode {
+    match mode {
+        OverlayMode.Hidden => OverlayMode.Compact,
+        OverlayMode.Compact => OverlayMode.Full,
+        OverlayMode.Full => OverlayMode.Hidden,
+    }
+}
+
+pub fn overlay_from_name(name: str) -> Option<OverlayMode> {
+    if name == "hidden" || name == "off" || name == "none" || name == "0" {
+        .Some(OverlayMode.Hidden)
+    } else if name == "compact" || name == "status" || name == "1" {
+        .Some(OverlayMode.Compact)
+    } else if name == "full" || name == "debug" || name == "2" {
+        .Some(OverlayMode.Full)
+    } else {
+        .None
+    }
+}
+
+/// Overlay rectangle in design units (1000x620). Both modes stay right of x=494
+/// (the LCD glass's right edge), so they never cover the screen.
+pub fn overlay_rect(mode: OverlayMode) -> (f32, f32, f32, f32) {
+    match mode {
+        OverlayMode.Hidden => (0.0f32, 0.0f32, 0.0f32, 0.0f32),
+        OverlayMode.Compact => (680.0f32, 8.0f32, 312.0f32, 68.0f32),
+        OverlayMode.Full => (620.0f32, 8.0f32, 372.0f32, 604.0f32),
+    }
+}
+
+pub fn overlay_covers(mode: OverlayMode, x: f32, y: f32) -> bool {
+    if mode is OverlayMode.Hidden {
+        return false
+    }
+    let r: (f32, f32, f32, f32) = overlay_rect(mode)
+    in_rect(x, y, r.0, r.1, r.2, r.3)
+}
+
+pub const KEY_TAB: i32 = 9i32
+pub const KEY_ENTER: i32 = 13i32
+pub const KEY_ESCAPE: i32 = 27i32
+pub const KEY_SPACE: i32 = 32i32
+
+@derive(Copy, Eq, Show)
+pub enum UiAction {
+    Quit
+    PauseToggle
+    Save
+    PowerToggle
+    OverlayCycle
+    Step
+    StepOver
+    Reload
+    ToggleBreakpoint
+    ClearBreakpoints
+}
+
+/// Window control keys. Returns .None for note keys and unhandled keys so the
+/// music keyboard map keeps every note. F-keys (and Tab/Enter) are safe: none
+/// of them are note keys. Repeats do nothing except Escape (quit).
+pub fn special_key_action(code: i32, rep: bool) -> Option<UiAction> {
+    if code == KEY_ESCAPE {
+        return .Some(UiAction.Quit)
+    }
+    if rep {
+        return .None
+    }
+    if code == KEY_SPACE {
+        return .Some(UiAction.PauseToggle)
+    }
+    if code == 97i32 || code == 65i32 { // A / a: save
+        return .Some(UiAction.Save)
+    }
+    if code == 112i32 || code == 80i32 { // P / p: power
+        return .Some(UiAction.PowerToggle)
+    }
+    if code == KEY_TAB || code == ui.engine.HOST_KEY_F1 {
+        return .Some(UiAction.OverlayCycle)
+    }
+    if code == KEY_ENTER || code == ui.engine.HOST_KEY_F5 {
+        return .Some(UiAction.Step)
+    }
+    if code == ui.engine.HOST_KEY_F6 {
+        return .Some(UiAction.StepOver)
+    }
+    if code == ui.engine.HOST_KEY_F7 {
+        return .Some(UiAction.Reload)
+    }
+    if code == ui.engine.HOST_KEY_F8 {
+        return .Some(UiAction.Save)
+    }
+    if code == ui.engine.HOST_KEY_F9 {
+        return .Some(UiAction.ToggleBreakpoint)
+    }
+    if code == ui.engine.HOST_KEY_F10 {
+        return .Some(UiAction.ClearBreakpoints)
+    }
+    .None
+}
+
+// ---- Debug text formatting (pure) ----------------------------------------
+
+pub fn hex8_text(v: u8) -> str {
+    let b = std.text.Builder.new()
+    b.push_hex(v.to_u64(), 2u64, std.enc.Case.Lower)
+    b.finish()
+}
+
+pub fn hex32_text(v: u32) -> str {
+    let b = std.text.Builder.new()
+    b.push_hex(v.to_u64(), 8u64, std.enc.Case.Lower)
+    "0x${b.finish()}"
+}
+
+pub fn short_hash(hash: str) -> str {
+    if hash.len() <= 16u64 {
+        return hash.clone()
+    }
+    hash[0u64..16u64].clone()
+}
+
+pub fn truncate_text(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let n: u64 = s.floor_char_boundary(max_bytes)
+    s[0u64..n].clone()
+}
+
+pub fn flags_text(flags: u8) -> str {
+    let n: str = if (flags & cpu.FLAG_N) != 0u8 { "1" } else { "0" }
+    let z: str = if (flags & cpu.FLAG_Z) != 0u8 { "1" } else { "0" }
+    let c: str = if (flags & cpu.FLAG_C) != 0u8 { "1" } else { "0" }
+    let v: str = if (flags & cpu.FLAG_V) != 0u8 { "1" } else { "0" }
+    "N$n Z$z C$c V$v"
+}
+
+@derive(Copy)
+pub struct StateFlags {
+    pub power: bool
+    pub paused: bool
+    pub halted: bool
+}
+
+pub fn state_label(f: StateFlags) -> str {
+    if !f.power {
+        "power-off"
+    } else if f.halted {
+        "halted"
+    } else if f.paused {
+        "paused"
+    } else {
+        "running"
+    }
+}
+
+pub fn format_regs_row(regs: [u32; 16], start: u64) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < 4u64 && start + i < 16u64 {
+        if i > 0u64 {
+            s.push(" ")
+        }
+        let idx: u64 = start + i
+        s.push("r$idx=${hex32_text(regs[idx])}")
+        i += 1u64
+    }
+    s
+}
+
+pub fn format_mem_row(base: u32, bytes: [u8]) -> str {
+    let s: str = "${hex32_text(base)}:"
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        s.push(" ${hex8_text(bytes[i])}")
+        i += 1u64
+    }
+    s
+}
+
+/// Toggle an exec breakpoint at `pc` in a session breakpoint list. Returns the
+/// new list, the next id and whether one was added (else removed).
+pub fn toggle_exec_breakpoint(
+    bps: [emulator.Breakpoint],
+    next_id: u64,
+    pc: u32,
+) -> (Vec<emulator.Breakpoint>, u64, bool) {
+    let canon: str = hex32_text(pc)
+    let out = Vec.new<emulator.Breakpoint>()
+    let removed: bool = false
+    let i: u64 = 0u64
+    while i < bps.len() {
+        let b: emulator.Breakpoint = bps[i]
+        if b.kind == "exec" && b.addr == canon {
+            removed = true
+        } else {
+            out.push(emulator.Breakpoint {
+                id: b.id
+                kind: b.kind.clone()
+                addr: b.addr.clone()
+                hits: b.hits
+            })
+        }
+        i += 1u64
+    }
+    if removed {
+        (out, next_id, false)
+    } else {
+        out.push(emulator.Breakpoint {
+            id: next_id
+            kind: "exec"
+            addr: canon.clone()
+            hits: 0u64
+        })
+        (out, next_id + 1u64, true)
+    }
+}
+
+pub fn exec_pc_list(bps: [emulator.Breakpoint]) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < bps.len() {
+        let b: emulator.Breakpoint = bps[i]
+        if b.kind == "exec" {
+            match emulator.parse_hex_u32(b.addr) {
+                .Some(a) => {
+                    if !pc_list_contains(out.view_of(), a) {
+                        out.push(a)
+                    }
+                }
+                .None => ()
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn pc_list_contains(pcs: [u32], pc: u32) -> bool {
+    let i: u64 = 0u64
+    while i < pcs.len() {
+        if pcs[i] == pc {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Guest milliseconds at 240 MHz with one decimal: cycle 240000 -> "1.0".
+pub fn format_cycle_ms(cycle: u64) -> str {
+    let tenths: u64 = cycle / 24000u64
+    let whole: u64 = tenths / 10u64
+    let frac: u64 = tenths % 10u64
+    "$whole.$frac"
+}
+
+/// Normalized audio peak (0..1) from the 24-bit raw peak, three decimals.
+pub fn format_audio_peak(peak: u32) -> str {
+    let p: u64 = if peak > 0x00800000u32 { 0x00800000u64 } else { peak.to_u64() }
+    let th: u64 = (p * 1000u64) / 0x00800000u64
+    let whole: u64 = th / 1000u64
+    let frac: u64 = th % 1000u64
+    let f: str = if frac < 10u64 {
+        "00$frac"
+    } else if frac < 100u64 {
+        "0$frac"
+    } else {
+        "$frac"
+    }
+    "$whole.$f"
+}
