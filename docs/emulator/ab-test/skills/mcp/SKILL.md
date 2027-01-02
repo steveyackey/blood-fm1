@@ -17,14 +17,14 @@ There is no `fm1` command on PATH in this environment — use the tools.
   `0x02000000`, use `0x02000120`; `.fwsc`/`.elf` need no `raw`).
 - `fm1_run`: `{"session":"s1","until":"fault","max_steps":100000}` or
   `{"session":"s1","max_steps":100000}`. `until` is `ms`, `pc=0xHEX`, `fault`,
-  `write=0xHEX` or `fm1_breakpoint`; limits are `ms`/`max_ms` or `steps`/
+  `write=0xHEX` or `breakpoint`; limits are `ms`/`max_ms` or `steps`/
   `max_steps` (240 MHz compat: 1 instruction = 1 cycle). Breakpoints always
   stop a run.
 - Key result fields: `stopped` (`limit_guest`, `fault`, `unknown_instruction`,
-  `fm1_breakpoint`, `condition`, `unimplemented`), `pc`, `cycle`, `state_hash`,
+  `breakpoint`, `condition`, `unimplemented`), `pc`, `cycle`, `state_hash`,
   `steps`, `unknown_accesses` (`count`, `first`), `exceptions` (`name`,
   `reason`, `culprit_pc`, `reported_pc`, `addr`), `errors`, and for a
-  breakpoint hit `fm1_breakpoint` (`id`, `addr`, `kind`, `hits`, `reason`,
+  breakpoint hit `breakpoint` (`id`, `addr`, `kind`, `hits`, `reason`,
   `pc`).
 
 ## Inspect
