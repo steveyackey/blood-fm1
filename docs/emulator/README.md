@@ -9,6 +9,7 @@ from research only: no emulator code exists yet.
 | [agent-api.md](agent-api.md) | How agents drive and debug it, and the A/B test of CLI plus skill against MCP |
 | [hardware.md](hardware.md) | What the chip and board do, and where each fact comes from |
 | [ui-plan.md](ui-plan.md) | The FM-1 window: look, input, Blood `ui` member, debug overlays |
+| [more-blood.md](more-blood.md) | What is still C, assembly or Python, a firmware build bug to fix first, and the order to fix it |
 
 ## Goal
 
