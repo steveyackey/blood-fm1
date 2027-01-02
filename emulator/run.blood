@@ -89,6 +89,9 @@ pub struct RunResult {
     profile: str
     steps: u64
     gap: bool
+    core1_active: bool
+    core1_insn_count: u64
+    core1_faulted: bool
     speed: SpeedInfo
     unknown_accesses: UnknownSummary
     exceptions: Vec<ExceptionInfo>
@@ -919,6 +922,9 @@ pub fn run_loaded(
         profile: profile.clone(),
         steps: steps,
         gap: gap,
+        core1_active: false,
+        core1_insn_count: 0u64,
+        core1_faulted: false,
         speed: SpeedInfo {
             wall_ns: wall_ns,
             steps_per_s: steps_per_s,
@@ -966,13 +972,21 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
     let stop_fault_kind: u8 = 0u8
     let stop_fault_addr: u32 = 0u32
     let retired: u64 = 0u64
+    let core1_fault_hit: bool = false
     let trap_kind: u32 = 0u32
     let trap_name: str = ""
     let trap_expr_id: u32 = 0u32
     let trap_fn_id: u32 = 0u32
 
     while retired < limit_steps {
+        if m.core1_faulted {
+            stopped = "fault"
+            stop_pc = m.core1_fault_pc
+            core1_fault_hit = true
+            break
+        }
         let resets_before: u32 = m.bus.chip.resets
+        let core1_faulted_before: bool = m.core1_faulted
         let sr: cpu.StepResult = m.step(mut cache)
         if sr.status == cpu.StepStatus.Ok {
             retired += 1u64
@@ -999,6 +1013,12 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
         if trap_hit {
             stopped = "fault"
             stop_pc = sr.pc
+            break
+        }
+        if m.core1_faulted && !core1_faulted_before {
+            stopped = "fault"
+            stop_pc = m.core1_fault_pc
+            core1_fault_hit = true
             break
         }
         if sr.status == cpu.StepStatus.Ok {
@@ -1059,8 +1079,9 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
         exceptions.push(pending_exception_info(m.cpu.exceptions[pending_i]))
         pending_i = pending_i + 1u64
     }
-    let pc_cmd: str = hex32(m.cpu.pc)
-    let pc_str: str = format_addr_sym(m.cpu.pc, symbols)
+    let result_pc: u32 = if core1_fault_hit { m.core1_fault_pc } else { m.cpu.pc }
+    let pc_cmd: str = hex32(result_pc)
+    let pc_str: str = format_addr_sym(result_pc, symbols)
     let stop_pc_str: str = format_addr_sym(stop_pc, symbols)
     let next: Vec<str> = next_suggestions(stopped, pc_cmd, stop_form)
     let summary: str = ""
@@ -1082,6 +1103,17 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
         errors.push(ErrorInfo { kind: "truncated", pc: stop_pc_str.clone(), raw: hex64(stop_raw), form: "", address: "", message: "instruction fetch ended at the edge of mapped memory" })
     } else if stopped == "watchdog_reset" {
         summary = "Chip reset at ${stop_pc_str} (last reset cause ${m.bus.chip.reset_cause}, resets=${m.bus.chip.resets})."
+    } else if core1_fault_hit {
+        let kind_name: str = core1_fault_kind_name(m.core1_fault_kind)
+        summary = "Core 1 fault (${kind_name}, kind ${m.core1_fault_kind}) at $stop_pc_str."
+        errors.push(ErrorInfo {
+            kind: "fault",
+            pc: stop_pc_str.clone(),
+            raw: "",
+            form: kind_name.clone(),
+            address: "",
+            message: "core 1 fault ${kind_name} (kind ${m.core1_fault_kind}) at $stop_pc_str",
+        })
     } else if stopped == "fault" && until_fault && m.unknown_count() > 0u64 {
         summary = "Unknown memory access at ${pc_str}: ${m.unknown_first()}."
         errors.push(ErrorInfo { kind: "fault", pc: pc_str.clone(), raw: "", form: "", address: "", message: "unknown memory access (outside RAM/XIP/flash/MMIO): ${m.unknown_first()}" })
@@ -1094,7 +1126,10 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
     let safe_wall: f64 = if wall_ns == 0u64 { 1.0 } else { wall_ns.to_f64() }
     let steps_per_s: f64 = (retired.to_f64() * 1000000000.0) / safe_wall
     let realtime_ratio: f64 = steps_per_s / 240000000.0
-    let end_pc: u32 = m.cpu.pc
+    let end_pc: u32 = if core1_fault_hit { m.core1_fault_pc } else { m.cpu.pc }
+    let core1_active_v: bool = m.core1_active
+    let core1_insn_v: u64 = m.cpu1.insn_count
+    let core1_faulted_v: bool = m.core1_faulted
     let st: MachineState = MachineState {
         machine: m,
         profile: profile_id(profile),
@@ -1122,7 +1157,7 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
     RunResult {
         stopped: stopped.clone(),
         summary: summary,
-        core: 0u64,
+        core: if core1_fault_hit { 1u64 } else { 0u64 },
         pc: pc_str,
         cycle: cycle,
         ms: ms,
@@ -1130,6 +1165,9 @@ pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, u
         profile: profile.clone(),
         steps: retired,
         gap: stopped_for_gap,
+        core1_active: core1_active_v,
+        core1_insn_count: core1_insn_v,
+        core1_faulted: core1_faulted_v,
         speed: SpeedInfo {
             wall_ns: wall_ns,
             steps_per_s: steps_per_s,
@@ -1166,6 +1204,9 @@ fn human_text(result: RunResult) -> str {
     out.push("summary: ${result.summary}\n")
     out.push("profile: ${result.profile}\n")
     out.push("cycle: ${result.cycle} (${result.ms} ms at 240 MHz), steps: ${result.steps}\n")
+    if result.core1_active || result.core1_faulted {
+        out.push("core1: active=${result.core1_active} insn_count=${result.core1_insn_count} faulted=${result.core1_faulted}\n")
+    }
     out.push("speed: ${result.speed.wall_ns} ns wall, ${result.speed.steps_per_s} steps/s, ${result.speed.realtime_ratio}x real time\n")
     out.push("state_hash: ${result.state_hash}\n")
     out.push("exceptions: ${result.exceptions.len()}\n")

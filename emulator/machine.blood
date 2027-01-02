@@ -35,7 +35,13 @@ namespace emulator
 //           core1_fault_pc u32, core1_fault_kind u8,
 //           slice_used u32, slice_start_cycle u64,
 //           irq_count1 u64, last_irq1 i32
+//   then    optional "CMP1" compat-mode extension (compat_mode only)
+//   then    optional "UMID" USB-MIDI payload table (only when non-empty):
+//           u32 count, each message: u32 len + bytes (referenced by
+//           INPUT_USB_MIDI event arg as the message index)
 //   Derived state (DecodeCache, watchpoints, hit flag) is not stored.
+//   Machines attach the USB cable by default (hardware cable plugged in),
+//   so firmware sees a host on the other end; `chip.usb_detach()` removes it.
 // Choice: all sessions and .fwsc runs use Machine/snapshot v2; the flat
 // `fm1 run --raw` path keeps the step-2 v1 RamBus path and hash.
 pub const MACHINE_STATE_VERSION: u8 = 2u8;
@@ -66,6 +72,9 @@ pub const INPUT_KEY_UP: u8 = 1u8;
 pub const INPUT_ENCODER: u8 = 2u8;
 pub const INPUT_POT: u8 = 3u8;
 pub const INPUT_MIDI: u8 = 4u8;
+/// USB-MIDI message from the host: arg is the index in `usb_midi_msgs`,
+/// arg2 is the byte length. Delivered through `chip.usb_midi_send`.
+pub const INPUT_USB_MIDI: u8 = 5u8;
 
 @derive(Copy)
 pub struct InputEvent {
@@ -422,6 +431,9 @@ pub struct Machine {
     pub entry: u32
     /// Scheduled inputs and inputs already applied (part of the state/history).
     pub events: Vec<InputEvent>
+    /// Payloads for INPUT_USB_MIDI events (indexed by InputEvent.arg). Kept
+    /// as plain data so snapshots and rewind replay USB-MIDI bytes exactly.
+    pub usb_midi_msgs: Vec<Vec<u8>>
     pub next_event_seq: u64
     pub irq_count: u64
     /// Last interrupt number delivered to core 0, or -1.
@@ -458,12 +470,13 @@ pub struct Machine {
 
 pub fn Machine.new(move core0: cpu.Cpu, move chip: chip.Chip, move board: board.Board) -> Machine {
     let entry_pc: u32 = core0.pc
-    Machine {
+    let m: Machine = Machine {
         cpu: core0,
         cpu1: cpu.Cpu.new(1u8),
         bus: MachineBus.new(move chip, move board),
         entry: entry_pc,
         events: Vec.new<InputEvent>(),
+        usb_midi_msgs: Vec.new<Vec<u8>>(),
         next_event_seq: 1u64,
         irq_count: 0u64,
         last_irq: -1i32,
@@ -485,6 +498,10 @@ pub fn Machine.new(move core0: cpu.Cpu, move chip: chip.Chip, move board: board.
         pair_aux: cpu.empty_split_pair_pending(),
         pair_aux1: cpu.empty_split_pair_pending(),
     }
+    // A cable is plugged in by default, like the hardware on a desk; firmware
+    // still has to power the controller and raise D+ (pinmux 0x51000 bit 6).
+    m.bus.chip.usb_attach()
+    m
 }
 
 pub fn Machine.cycle(m: Machine) -> u64 {
@@ -641,6 +658,21 @@ pub fn Machine.schedule_event(
     seq
 }
 
+/// Schedule a complete USB-MIDI message (host -> device bulk OUT) at `cycle`.
+/// The bytes are stored in `usb_midi_msgs` so the snapshot and rewind retain
+/// the exact message; `usb_midi_send` packets them when the event is due.
+pub fn Machine.schedule_usb_midi(mut m: Machine, cycle: u64, bytes: [u8]) -> u64 {
+    let payload = Vec.with_capacity<u8>(bytes.len())
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        payload.push(bytes[i])
+        i += 1u64
+    }
+    let idx: u32 = m.usb_midi_msgs.len().to_u32()
+    m.usb_midi_msgs.push(payload)
+    m.schedule_event(cycle, INPUT_USB_MIDI, idx, bytes.len().to_i32())
+}
+
 fn apply_event(mut m: Machine, ev: InputEvent) {
     if ev.kind == INPUT_KEY_DOWN {
         let _ok: bool = m.bus.board.set_key(ev.arg.to_u8(), true)
@@ -652,6 +684,12 @@ fn apply_event(mut m: Machine, ev: InputEvent) {
         m.bus.board.set_pot(ev.arg.to_u16())
     } else if ev.kind == INPUT_MIDI {
         let _ok: bool = m.bus.chip.midi_push(ev.arg.to_u8())
+    } else if ev.kind == INPUT_USB_MIDI {
+        let idx: u64 = ev.arg.to_u64()
+        if idx < m.usb_midi_msgs.len() {
+            let msg: Vec<u8> = m.usb_midi_msgs[idx].clone()
+            m.bus.chip.usb_midi_send(msg.view_of())
+        }
     }
     m.bus.sync()
 }
@@ -712,9 +750,16 @@ pub fn Machine.midi_now(mut m: Machine, byte: u8) -> bool {
     ok
 }
 
+/// Deliver one complete USB-MIDI message from the host immediately.
+pub fn Machine.usb_midi_now(mut m: Machine, bytes: [u8]) {
+    m.bus.chip.usb_midi_send(bytes)
+    m.bus.sync()
+}
+
 // USB / USB-MIDI hooks live on Chip (`usb_attach`, `usb_detach`,
-// `usb_midi_send`, `usb_midi_recv`, ...); Machine exposes them through
-// `m.bus.chip` and the `midi_now` UART hook above.
+// `usb_midi_send`, `usb_midi_recv`, ...); Machine attaches the cable by
+// default in `Machine.new`, exposes live hooks above, and keeps USB-MIDI
+// input payloads in its canonical state for snapshot/rewind.
 
 // ---------------------------------------------------------------------------
 // Reset and IRQ delivery.
@@ -1345,6 +1390,21 @@ pub fn Machine.core1_insn_count(m: Machine) -> u64 {
     m.cpu1.insn_count
 }
 
+/// Human name for `core1_fault_kind` (stored in snapshots and `state`).
+pub fn core1_fault_kind_name(kind: u8) -> str {
+    if kind == 1u8 {
+        "unimplemented"
+    } else if kind == 2u8 {
+        "unknown_instruction"
+    } else if kind == 3u8 {
+        "truncated"
+    } else if kind == 4u8 {
+        "fault"
+    } else {
+        "none"
+    }
+}
+
 fn after_core0_step(mut m: Machine, mut cache1: cpu.DecodeCache, o: Core0Outcome) {
     let was_active: bool = m.core1_active
     let _started: bool = m.core1_start()
@@ -1613,6 +1673,15 @@ pub fn append_machine_state(st: MachineState, mut out: std.bytes.Bytes) {
         out.push_u32_le(m.pair_aux1.head_target)
         out.push_u64_le(m.pair_aux1.head_insn_before)
     }
+    if m.usb_midi_msgs.len() > 0u64 {
+        out.push_bytes(b"UMID")
+        out.push_u32_le(m.usb_midi_msgs.len().to_u32())
+        for i in 0..m.usb_midi_msgs.len() {
+            let msg: Vec<u8> = m.usb_midi_msgs[i].clone()
+            out.push_u32_le(msg.len().to_u32())
+            out.push_bytes(msg.view_of())
+        }
+    }
 }
 
 pub fn machine_state_bytes(st: MachineState) -> Vec<u8> {
@@ -1771,18 +1840,10 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     let compat_c1_cnt_reads: u32 = 0u32
     let pair_aux: cpu.SplitPairPending = cpu.empty_split_pair_pending()
     let pair_aux1: cpu.SplitPairPending = cpu.empty_split_pair_pending()
-    if r.at < len {
-        if len - r.at < 4u64 {
-            fail MachineDecodeError.Trailing { extra: len - r.at, at: r.at }
-        }
-        let magic_cmp: [u8; 4] = [67u8, 77u8, 80u8, 49u8]
-        let ki: u64 = 0u64
-        while ki < 4u64 {
-            if bytes[r.at + ki] != magic_cmp[ki] {
-                fail MachineDecodeError.Trailing { extra: len - r.at, at: r.at }
-            }
-            ki = ki + 1u64
-        }
+    let has_cmp_ext: bool = r.at + 4u64 <= len
+        && bytes[r.at] == 67u8 && bytes[r.at + 1u64] == 77u8
+        && bytes[r.at + 2u64] == 80u8 && bytes[r.at + 3u64] == 49u8
+    if has_cmp_ext {
         r.at = r.at + 4u64
         r.section = "compat"
         let skip_b: u8 = m_u8(mut r)?
@@ -1851,6 +1912,29 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
         }
         compat_mode = true
     }
+    let usb_midi_msgs = Vec.new<Vec<u8>>()
+    if r.at < len {
+        if len - r.at < 4u64 {
+            fail MachineDecodeError.Trailing { extra: len - r.at, at: r.at }
+        }
+        let magic_umid: [u8; 4] = [85u8, 77u8, 73u8, 68u8]
+        let ui: u64 = 0u64
+        while ui < 4u64 {
+            if bytes[r.at + ui] != magic_umid[ui] {
+                fail MachineDecodeError.Trailing { extra: len - r.at, at: r.at }
+            }
+            ui = ui + 1u64
+        }
+        r.at = r.at + 4u64
+        r.section = "usb_midi"
+        let n_msgs: u64 = m_len(mut r, 65536u64)?
+        let mi: u64 = 0u64
+        while mi < n_msgs {
+            let msg: Vec<u8> = m_vec_u8(mut r, 65536u64)?
+            usb_midi_msgs.push(msg)
+            mi += 1u64
+        }
+    }
     if r.at != len {
         fail MachineDecodeError.Trailing { extra: len - r.at, at: r.at }
     }
@@ -1874,6 +1958,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
         bus: bus,
         entry: entry,
         events: events,
+        usb_midi_msgs: usb_midi_msgs,
         next_event_seq: next_event_seq,
         irq_count: irq_count,
         last_irq: last_irq,

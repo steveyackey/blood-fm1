@@ -291,6 +291,9 @@ pub struct RunOpResult {
     pub profile: str
     pub steps: u64,
     pub gap: bool,
+    pub core1_active: bool,
+    pub core1_insn_count: u64,
+    pub core1_faulted: bool,
     pub unknown_accesses: UnknownSummary,
     pub exceptions: Vec<ExceptionInfo>,
     pub exceptions_omitted: u64,
@@ -383,6 +386,29 @@ pub struct StateOpResult {
     pub last_irq: i64,
     pub resets: u32,
     pub unknown_count: u64,
+    // Core 1 and the shared hardware lock.
+    pub core1_active: bool,
+    pub core1_idle: bool,
+    pub core1_pc: str,
+    pub core1_insn_count: u64,
+    pub core1_user: bool,
+    pub core1_faulted: bool,
+    pub core1_fault_pc: str,
+    pub core1_fault_kind: u64,
+    pub lock_owner: str,
+    pub lock_owner_id: u64,
+    pub irq_count1: u64,
+    pub last_irq1: i64,
+    // USB device / USB-MIDI host.
+    pub usb_attached: bool,
+    pub usb_configured: bool,
+    pub usb_failed: bool,
+    pub usb_host: str,
+    pub usb_error: u64,
+    pub usb_vid: u64,
+    pub usb_pid: u64,
+    pub usb_product: str,
+    pub usb_midi_pending: u64,
     pub state_hash: str,
     pub next: Vec<str>,
 }
@@ -1730,6 +1756,7 @@ struct RunLoopResult {
     exceptions: Vec<ExceptionInfo>,
     exceptions_omitted: u64,
     steps: u64,
+    core_used: u64,
     bp_id: u64,
     bp_kind: str,
     bp_addr: str,
@@ -1738,6 +1765,25 @@ struct RunLoopResult {
     trap_name: str,
     trap_expr_id: u32,
     trap_fn_id: u32,
+}
+
+fn core1_fault_summary(m: Machine) -> str {
+    let pc_str: str = hex32(m.core1_fault_pc)
+    let kind_name: str = core1_fault_kind_name(m.core1_fault_kind)
+    "Core 1 fault (${kind_name}, kind ${m.core1_fault_kind}) at $pc_str."
+}
+
+fn core1_fault_error(m: Machine) -> ErrorInfo {
+    let pc_str: str = hex32(m.core1_fault_pc)
+    let kind_name: str = core1_fault_kind_name(m.core1_fault_kind)
+    ErrorInfo {
+        kind: "fault",
+        pc: pc_str.clone(),
+        raw: "",
+        form: kind_name.clone(),
+        address: "",
+        message: "core 1 fault ${kind_name} (kind ${m.core1_fault_kind}) at $pc_str",
+    }
 }
 
 fn bp_by_id(bps: [Breakpoint], id: u64) -> Option<Breakpoint> {
@@ -1813,6 +1859,7 @@ fn run_loop(
     let bp_addr: str = ""
     let bp_reason: str = ""
     let retired: u64 = 0u64
+    let core_used: u64 = 0u64
     let trap_kind: u32 = 0u32
     let trap_name: str = ""
     let trap_expr_id: u32 = 0u32
@@ -1820,6 +1867,13 @@ fn run_loop(
     m.bus.hit = empty_watch_hit()
 
     while true {
+        if m.core1_faulted {
+            stopped = "fault"
+            core_used = 1u64
+            summary = core1_fault_summary(m)
+            errors.push(core1_fault_error(m))
+            break
+        }
         // Execute breakpoints apply before executing at the current pc.
         let exec_i: i64 = -1i64
         let bi: u64 = 0u64
@@ -1865,6 +1919,7 @@ fn run_loop(
         }
         attempts = attempts + 1u64
         let resets_before: u32 = m.bus.chip.resets
+        let core1_faulted_before: bool = m.core1_faulted
         let sr: cpu.StepResult = m.step(mut cache)
         if sr.status == cpu.StepStatus.Ok {
             retired = retired + 1u64
@@ -1948,6 +2003,14 @@ fn run_loop(
             break
         }
 
+        if m.core1_faulted && !core1_faulted_before {
+            stopped = "fault"
+            core_used = 1u64
+            summary = core1_fault_summary(m)
+            errors.push(core1_fault_error(m))
+            break
+        }
+
         if m.bus.chip.resets != resets_before {
             let cause: u8 = m.bus.chip.reset_cause
             let pc_str: str = hex32(m.cpu.pc)
@@ -2020,6 +2083,7 @@ fn run_loop(
         exceptions: exceptions,
         exceptions_omitted: exceptions_omitted,
         steps: retired,
+        core_used: core_used,
         bp_id: bp_id,
         bp_kind: bp_kind,
         bp_addr: bp_addr,
@@ -2279,11 +2343,15 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     let cache: cpu.DecodeCache = cpu.DecodeCache.new()
     let lr: RunLoopResult = run_loop(mut m, mut cache, meta.breakpoints, opts.cond, limit_steps, unknown_start)
     let stopped: str = lr.stopped.clone()
-    let pc_u32: u32 = m.cpu.pc
+    let core_used: u64 = lr.core_used
+    let pc_u32: u32 = if core_used == 1u64 && m.core1_faulted { m.core1_fault_pc } else { m.cpu.pc }
     let pc_str: str = format_addr_sym(pc_u32, meta.symbols.view_of())
     let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
     let post_insn: u64 = m.cpu.insn_count
+    let core1_active_v: bool = m.core1_active
+    let core1_insn_v: u64 = m.cpu1.insn_count
+    let core1_faulted_v: bool = m.core1_faulted
     let unknown_count: u64 = m.unknown_count()
     let unknown_first_str: str = m.unknown_first()
     let hit_addr: str = lr.bp_addr.clone()
@@ -2334,7 +2402,7 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
         session: name.clone(),
         stopped: stopped,
         summary: lr.summary,
-        core: 0u64,
+        core: core_used,
         pc: pc_str,
         cycle: cycle,
         ms: ms,
@@ -2342,6 +2410,9 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
         profile: meta.profile,
         steps: lr.steps,
         gap: gap,
+        core1_active: core1_active_v,
+        core1_insn_count: core1_insn_v,
+        core1_faulted: core1_faulted_v,
         unknown_accesses: UnknownSummary { count: unknown_count, first: unknown_first_str },
         exceptions: lr.exceptions,
         exceptions_omitted: lr.exceptions_omitted,
@@ -2411,6 +2482,7 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     let trap_name: str = ""
     let trap_expr_id: u32 = 0u32
     let trap_fn_id: u32 = 0u32
+    let core_used: u64 = 0u64
 
     if opts.out {
         if m.cpu.rets == 0u32 {
@@ -2476,7 +2548,15 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
                 }
             }
         }
+        if m.core1_faulted {
+            stopped = "fault"
+            core_used = 1u64
+            summary = core1_fault_summary(m)
+            errors.push(core1_fault_error(m))
+            break
+        }
         let resets_before: u32 = m.bus.chip.resets
+        let core1_faulted_before: bool = m.core1_faulted
         let sr: cpu.StepResult = m.step(mut cache)
         units += 1u64
         let trap_hit: bool = false
@@ -2557,6 +2637,13 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
             }
             break
         }
+        if m.core1_faulted && !core1_faulted_before {
+            stopped = "fault"
+            core_used = 1u64
+            summary = core1_fault_summary(m)
+            errors.push(core1_fault_error(m))
+            break
+        }
         if m.bus.chip.resets != resets_before {
             let cause: u8 = m.bus.chip.reset_cause
             let pc_str: str = hex32(m.cpu.pc)
@@ -2617,7 +2704,7 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
         session: name.clone(),
         stopped: stopped,
         summary: local_summary,
-        core: 0u64,
+        core: core_used,
         from_pc: format_addr_sym(from_pc_u32, meta.symbols.view_of()),
         pc: pc_str,
         steps: steps,
@@ -2715,6 +2802,37 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
     let last_irq_i: i64 = m.last_irq.to_i64()
     let resets: u32 = m.bus.chip.resets
     let unk_count: u64 = m.unknown_count()
+    let core1_pc_s: str = format_addr_sym(m.cpu1.pc, meta.symbols.view_of())
+    let core1_fault_pc_s: str = format_addr_sym(m.core1_fault_pc, meta.symbols.view_of())
+    let lock_owner_s: str = if m.lock_owner == LOCK_CORE0 {
+        "core0"
+    } else if m.lock_owner == LOCK_CORE1 {
+        "core1"
+    } else {
+        "none"
+    }
+    let usb_attached: bool = m.bus.chip.usb_attached()
+    let usb_configured: bool = m.bus.chip.usb_configured()
+    let usb_failed: bool = m.bus.chip.usb_failed()
+    let usb_vid: u64 = m.bus.chip.usb_vid().to_u64()
+    let usb_pid: u64 = m.bus.chip.usb_pid().to_u64()
+    let usb_product: str = m.bus.chip.usb_product()
+    let usb_midi_pending: u64 = m.bus.chip.usb_midi_pending()
+    let usb_host_raw: u8 = m.bus.chip.usb.host
+    let usb_host_s: str = if usb_host_raw == 1u8 {
+        "attached"
+    } else if usb_host_raw == 2u8 {
+        "reset"
+    } else if usb_host_raw == 3u8 {
+        "enum"
+    } else if usb_host_raw == 4u8 {
+        "configured"
+    } else if usb_host_raw == 5u8 {
+        "failed"
+    } else {
+        "detached"
+    }
+    let usb_error_v: u64 = m.bus.chip.usb.last_error.to_u64()
 
     save_state(root, name, raw.view_of())?
     save_meta(root, name, meta)?
@@ -2782,6 +2900,27 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
         last_irq: last_irq_i,
         resets: resets,
         unknown_count: unk_count,
+        core1_active: m.core1_active,
+        core1_idle: m.core1_idle,
+        core1_pc: core1_pc_s,
+        core1_insn_count: m.cpu1.insn_count,
+        core1_user: m.cpu1.user,
+        core1_faulted: m.core1_faulted,
+        core1_fault_pc: core1_fault_pc_s,
+        core1_fault_kind: m.core1_fault_kind.to_u64(),
+        lock_owner: lock_owner_s,
+        lock_owner_id: m.lock_owner.to_u64(),
+        irq_count1: m.irq_count1,
+        last_irq1: m.last_irq1.to_i64(),
+        usb_attached: usb_attached,
+        usb_configured: usb_configured,
+        usb_failed: usb_failed,
+        usb_host: usb_host_s,
+        usb_error: usb_error_v,
+        usb_vid: usb_vid,
+        usb_pid: usb_pid,
+        usb_product: usb_product,
+        usb_midi_pending: usb_midi_pending,
     }
 }
 
@@ -3422,6 +3561,8 @@ pub struct ParsedInput {
     pub arg2: i32
     pub kind_name: str
     pub detail: str
+    /// USB-MIDI message bytes for INPUT_USB_MIDI (empty for other events).
+    pub payload: Vec<u8>
 }
 
 fn input_key_id(raw: str) -> Option<u8> {
@@ -3580,13 +3721,13 @@ fn push_key_events(mut out: Vec<ParsedInput>, raw_key: str, c0: u64, c1: Option<
         .Some(id) => {
             if c1 is .Some(up_c) {
                 if !release {
-                    out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_DOWN, arg: id.to_u32(), arg2: 0i32, kind_name: "key_down", detail: "key $id down".clone() })
-                    out.push(ParsedInput { cycle: up_c, kind: INPUT_KEY_UP, arg: id.to_u32(), arg2: 0i32, kind_name: "key_up", detail: "key $id up".clone() })
+                    out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_DOWN, arg: id.to_u32(), arg2: 0i32, kind_name: "key_down", detail: "key $id down".clone(), payload: Vec.new<u8>() })
+                    out.push(ParsedInput { cycle: up_c, kind: INPUT_KEY_UP, arg: id.to_u32(), arg2: 0i32, kind_name: "key_up", detail: "key $id up".clone(), payload: Vec.new<u8>() })
                 }
             } else if release {
-                out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_UP, arg: id.to_u32(), arg2: 0i32, kind_name: "key_up", detail: "key $id up".clone() })
+                out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_UP, arg: id.to_u32(), arg2: 0i32, kind_name: "key_up", detail: "key $id up".clone(), payload: Vec.new<u8>() })
             } else {
-                out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_DOWN, arg: id.to_u32(), arg2: 0i32, kind_name: "key_down", detail: "key $id down".clone() })
+                out.push(ParsedInput { cycle: c0, kind: INPUT_KEY_DOWN, arg: id.to_u32(), arg2: 0i32, kind_name: "key_down", detail: "key $id down".clone(), payload: Vec.new<u8>() })
             }
             true
         }
@@ -3625,7 +3766,7 @@ fn parse_input_spec(spec: str, now_cycle: u64) -> Option<Vec<ParsedInput>> {
             }
         }
     }
-    // MIDI: m<hex> or midi:<hex>
+    // UART MIDI jack: m<hex> or midi:<hex>.
     if body.starts_with("midi:") {
         let hex: str = body[5..body.len()]
         match parse_hex_bytes(hex) {
@@ -3633,9 +3774,36 @@ fn parse_input_spec(spec: str, now_cycle: u64) -> Option<Vec<ParsedInput>> {
                 let n: u64 = bytes.len()
                 let k: u64 = 0u64
                 while k < n {
-                    out.push(ParsedInput { cycle: c0, kind: INPUT_MIDI, arg: bytes[k].to_u32(), arg2: 0i32, kind_name: "midi", detail: "midi byte 0x${hex_width(bytes[k].to_u64(), 2u64)}".clone() })
+                    out.push(ParsedInput { cycle: c0, kind: INPUT_MIDI, arg: bytes[k].to_u32(), arg2: 0i32, kind_name: "midi", detail: "midi byte 0x${hex_width(bytes[k].to_u64(), 2u64)}".clone(), payload: Vec.new<u8>() })
                     k += 1u64
                 }
+                return .Some(out)
+            }
+            .None => { return .None }
+        }
+    }
+    // USB-MIDI host -> device message: u<hex>, usbmidi:<hex> or usb-midi:<hex>.
+    // (Bare u<hex> is checked before the bare 'm' UART-MIDI form below.)
+    let usb_hex: str = ""
+    let is_usb: bool = false
+    if body.starts_with("usbmidi:") {
+        usb_hex = body[8..body.len()]
+        is_usb = true
+    } else if body.starts_with("usb-midi:") {
+        usb_hex = body[9..body.len()]
+        is_usb = true
+    } else if body.len() >= 3u64 && body.byte(0u64) == 117u8 {
+        usb_hex = body[1..body.len()]
+        is_usb = true
+    }
+    if is_usb {
+        match parse_hex_bytes(usb_hex) {
+            .Some(bytes) => {
+                if bytes.len() == 0u64 || bytes.len() > 4096u64 {
+                    return .None
+                }
+                let detail: str = "usb midi ${hex_bytes(bytes.view_of())}"
+                out.push(ParsedInput { cycle: c0, kind: INPUT_USB_MIDI, arg: 0u32, arg2: bytes.len().to_i32(), kind_name: "usb_midi", detail: detail.clone(), payload: bytes })
                 return .Some(out)
             }
             .None => { return .None }
@@ -3659,7 +3827,7 @@ fn parse_input_spec(spec: str, now_cycle: u64) -> Option<Vec<ParsedInput>> {
                     let n: u64 = bytes.len()
                     let k: u64 = 0u64
                     while k < n {
-                        out.push(ParsedInput { cycle: c0, kind: INPUT_MIDI, arg: bytes[k].to_u32(), arg2: 0i32, kind_name: "midi", detail: "midi byte 0x${hex_width(bytes[k].to_u64(), 2u64)}".clone() })
+                        out.push(ParsedInput { cycle: c0, kind: INPUT_MIDI, arg: bytes[k].to_u32(), arg2: 0i32, kind_name: "midi", detail: "midi byte 0x${hex_width(bytes[k].to_u64(), 2u64)}".clone(), payload: Vec.new<u8>() })
                         k += 1u64
                     }
                     return .Some(out)
@@ -3677,7 +3845,7 @@ fn parse_input_spec(spec: str, now_cycle: u64) -> Option<Vec<ParsedInput>> {
             match parse_u64_dec(val_s) {
                 .Some(v) => {
                     if v > 1023u64 { return .None }
-                    out.push(ParsedInput { cycle: c0, kind: INPUT_POT, arg: v.to_u32(), arg2: 0i32, kind_name: "pot", detail: "pot $v".clone() })
+                    out.push(ParsedInput { cycle: c0, kind: INPUT_POT, arg: v.to_u32(), arg2: 0i32, kind_name: "pot", detail: "pot $v".clone(), payload: Vec.new<u8>() })
                     return .Some(out)
                 }
                 .None => { return .None }
@@ -3689,7 +3857,7 @@ fn parse_input_spec(spec: str, now_cycle: u64) -> Option<Vec<ParsedInput>> {
                 let clicks_s: str = body[pot_colon + 1u64..body.len()]
                 match parse_i32_text(clicks_s) {
                     .Some(cl) => {
-                        out.push(ParsedInput { cycle: c0, kind: INPUT_ENCODER, arg: eid.to_u32(), arg2: cl, kind_name: "encoder", detail: "encoder $eid delta $cl".clone() })
+                        out.push(ParsedInput { cycle: c0, kind: INPUT_ENCODER, arg: eid.to_u32(), arg2: cl, kind_name: "encoder", detail: "encoder $eid delta $cl".clone(), payload: Vec.new<u8>() })
                         return .Some(out)
                     }
                     .None => { return .None }
@@ -3781,8 +3949,12 @@ pub fn op_input(root: str, opts: InputOptions) -> InputResult needs { std.sys.Fs
             .Some(evs) => {
                 let ev_j: u64 = 0u64
                 while ev_j < evs.len() {
-                    let ev: ParsedInput = evs[ev_j]
-                    let _seq: u64 = m.schedule_event(ev.cycle, ev.kind, ev.arg, ev.arg2)
+                    let ev: ParsedInput = evs[ev_j].clone()
+                    if ev.kind == INPUT_USB_MIDI {
+                        let _seq: u64 = m.schedule_usb_midi(ev.cycle, ev.payload.view_of())
+                    } else {
+                        let _seq: u64 = m.schedule_event(ev.cycle, ev.kind, ev.arg, ev.arg2)
+                    }
                     scheduled_total += 1u64
                     ev_j += 1u64
                 }
@@ -3799,7 +3971,7 @@ pub fn op_input(root: str, opts: InputOptions) -> InputResult needs { std.sys.Fs
             .None => {
                 fail OpError.Fail {
                     code: 2u8,
-                    message: "invalid input spec '$spec'; expected ms:KEY (C4, F#3, PLAY), ms:KEY^, ms:KEY@VEL, ms:eN:CLICKS, ms:pot:V, ms:mHEX or ms:midi:HEX; keys F3..G5 and buttons OCT-, OCT+, FX, SEL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC",
+                    message: "invalid input spec '$spec'; expected ms:KEY (C4, F#3, PLAY), ms:KEY^, ms:KEY@VEL, ms:eN:CLICKS, ms:pot:V, ms:mHEX / ms:midi:HEX (UART MIDI jack) or ms:uHEX / ms:usbmidi:HEX (USB MIDI message); keys F3..G5 and buttons OCT-, OCT+, FX, SEL, ENV, LFO, EDIT, GLO, HOME, SAVE, ARP, SEQ, PLAY, REC",
                 }
             }
         }
@@ -3966,6 +4138,8 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
     evidence.push("unknown_accesses=${m.unknown_count()} irq_count=${m.irq_count} last_irq=${m.last_irq} resets=${m.bus.chip.resets} reset_cause=${m.bus.chip.reset_cause}".clone())
     evidence.push("screen_hash=0x${hex_width(m.screen_hash(), 16u64)} display_on=${m.bus.board.screen.display_on} lit=${m.display_lit()}".clone())
     evidence.push("audio_peak=${m.bus.board.audio.peak.to_f64() / 8388608.0} dropouts=${m.bus.board.audio.dropouts} halves=${m.bus.board.audio.halves} last_half_cycle=${m.bus.board.audio.last_half_cycle}".clone())
+    evidence.push("core1: active=${m.core1_active} idle=${m.core1_idle} pc=${format_addr_sym(m.cpu1.pc, symbols)} insn_count=${m.cpu1.insn_count} user=${m.cpu1.user} faulted=${m.core1_faulted} fault_pc=${format_addr_sym(m.core1_fault_pc, symbols)} fault_kind=${m.core1_fault_kind} lock_owner=${m.lock_owner} irq_count1=${m.irq_count1} last_irq1=${m.last_irq1}".clone())
+    evidence.push("usb: attached=${m.bus.chip.usb_attached()} configured=${m.bus.chip.usb_configured()} failed=${m.bus.chip.usb_failed()} vid=0x${hex_width(m.bus.chip.usb_vid().to_u64(), 4u64)} pid=0x${hex_width(m.bus.chip.usb_pid().to_u64(), 4u64)} product=${m.bus.chip.usb_product()} midi_pending=${m.bus.chip.usb_midi_pending()}".clone())
     if m.cpu.exceptions.len() > 0u64 {
         let e: cpu.PendingException = m.cpu.exceptions[0]
         evidence.push("pending exception: ${exception_name(e.kind)} due_insn=${e.due_insn} culprit=${format_addr_sym(e.pc, symbols)} ${exception_reason(e)}".clone())
@@ -4012,7 +4186,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
         .None
     }
     let is_unknown_stop: bool = stopped == "fault" && m.unknown_count() > 0u64 && unk_n > 0u64
-    if is_unknown_stop {
+    if is_unknown_stop && !m.core1_faulted {
         let u: chip.UnknownAccess = m.bus.chip.unknown[unk_n - 1u64]
         let upc_fmt: str = format_addr_sym(u.pc, symbols)
         let d: (str, str) = disasm_at_sym(mut m, u.pc, symbols)
@@ -4045,6 +4219,26 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
                 next.push("who_wrote --addr $addr_s".clone())
             }
         }
+    } else if m.core1_faulted {
+        let fault_pc: u32 = m.core1_fault_pc
+        let fault_pc_fmt: str = format_addr_sym(fault_pc, symbols)
+        let kind_name: str = core1_fault_kind_name(m.core1_fault_kind)
+        let d: (str, str) = disasm_at_sym(mut m, fault_pc, symbols)
+        cause = "core1_fault"
+        culprit_s = fault_pc_fmt.clone()
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        instruction_s = d.0.clone()
+        addr_s = fault_pc_fmt.clone()
+        explanation = "Core 1 fault: ${kind_name} (kind ${m.core1_fault_kind}) at pc $fault_pc_fmt, decoded '${d.0}' [${d.1}]. Core 1 stopped: active=${m.core1_active}, insn_count=${m.cpu1.insn_count}, lock_owner=${m.lock_owner}."
+        summary = "Core 1 fault ${kind_name} at $fault_pc_fmt."
+        evidence.push("core1 fault: kind=${m.core1_fault_kind} ($kind_name) pc=$fault_pc_fmt insn_count=${m.cpu1.insn_count} lock_owner=${m.lock_owner}".clone())
+        if !d.0.is_empty() {
+            evidence.push("instruction at core1 fault: ${d.0} [${d.1}]".clone())
+        }
+        next.push("state")
+        next.push("disassemble --at $fault_pc_fmt".clone())
+        next.push("memory --addr ${hex32(fault_pc)} --len 8".clone())
     } else if pend_kind == cpu.EXC_MISALIGNED_16 || pend_kind == cpu.EXC_MISALIGNED_32
         || (pend_kind == 0u8 && (last_raised_cause & 1u32) != 0u32) {
         let e: cpu.PendingException = if pend_kind != 0u8 {
@@ -4363,6 +4557,9 @@ pub fn human_run(r: RunOpResult) -> str {
     s.push("summary: ${r.summary}\n")
     s.push("session: ${r.session}, profile: ${r.profile}\n")
     s.push("cycle: ${r.cycle} (${r.ms} ms at 240 MHz), steps this call: ${r.steps}\n")
+    if r.core1_active || r.core1_faulted {
+        s.push("core1: active=${r.core1_active} insn_count=${r.core1_insn_count} faulted=${r.core1_faulted}\n")
+    }
     s.push("state_hash: ${r.state_hash}\n")
     if r.breakpoint is .Some(bp) {
         s.push("breakpoint: id ${bp.id} ${bp.kind} at ${bp.addr} (${bp.hits} hits) - ${bp.reason}\n")
@@ -4425,6 +4622,8 @@ pub fn human_state(r: StateOpResult) -> str {
     s.push("r8=${r.r8} r9=${r.r9} r10=${r.r10} r11=${r.r11}\n")
     s.push("r12=${r.r12} r13=${r.r13} r14=${r.r14} r15=${r.r15}\n")
     s.push("cycle: ${r.cycle} (${r.ms} ms), insn_count: ${r.insn_count}, profile: ${r.profile}\n")
+    s.push("core1: active=${r.core1_active} idle=${r.core1_idle} pc=${r.core1_pc} insn_count=${r.core1_insn_count} user=${r.core1_user} faulted=${r.core1_faulted} fault_pc=${r.core1_fault_pc} fault_kind=${r.core1_fault_kind} lock_owner=${r.lock_owner} irq_count1=${r.irq_count1} last_irq1=${r.last_irq1}\n")
+    s.push("usb: attached=${r.usb_attached} configured=${r.usb_configured} failed=${r.usb_failed} host=${r.usb_host} error=${r.usb_error} vid=0x${hex_width(r.usb_vid, 4u64)} pid=0x${hex_width(r.usb_pid, 4u64)} product=${r.usb_product} midi_pending=${r.usb_midi_pending}\n")
     s.push("firmware: ${r.firmware.path} (${r.firmware.kind}, ${r.firmware.entry}, sha256 ${r.firmware.hash})\n")
     s.push("breakpoints: ${r.breakpoints.len()}, pending_exceptions: ${r.pending_exceptions.len()}\n")
     let i: u64 = 0u64
@@ -4754,7 +4953,7 @@ pub fn close_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
 pub const SCREEN_USAGE: str = "usage: fm1 screen [--session S] [--out FILE] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --out FILE           write the 240x240 RGBA PNG here (default .fm1/<S>/out/screen.png)\n  --json               print one JSON object\n  --help, -h           show this help\nWrites a deterministic PNG of the ST7789 framebuffer; state_hash is unchanged.\n"
 
-pub const INPUT_USAGE: str = "usage: fm1 input [--session S] SPEC... [--json]\n  SPEC                 fm1-emu script syntax: 2000:C4 (press), 2500:C4^ (release), 2000:C4@90 (velocity),\n                       600:e6:-12 (encoder), 500:pot:800 (master pot), 2000:m903c64 (MIDI bytes),\n                       or an untimed control/key name applied now (C4, F#3, PLAY, OCT- ...)\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nTimed specs are guest milliseconds from session start and are stored in the machine state.\n"
+pub const INPUT_USAGE: str = "usage: fm1 input [--session S] SPEC... [--json]\n  SPEC                 fm1-emu script syntax: 2000:C4 (press), 2500:C4^ (release), 2000:C4@90 (velocity),\n                       600:e6:-12 (encoder), 500:pot:800 (master pot), 2000:m903c64 (UART MIDI jack bytes),\n                       2000:u903c64 (one USB-MIDI message from the host; also usbmidi:HEX),\n                       or an untimed control/key name applied now (C4, F#3, PLAY, OCT- ...)\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nTimed specs are guest milliseconds from session start and are stored in the machine state.\n"
 
 pub const AUDIO_USAGE: str = "usage: fm1 audio [--session S] [--ms N] [--wav PATH] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --ms N               optional guest time window label echoed in the result\n  --wav PATH           write the captured ring as a 44.1 kHz 16-bit stereo WAV\n  --json               print one JSON object\n  --help, -h           show this help\nReports peak, dropouts, halves, captured words and overflow of the ALNK0 audio sink.\nThe session ring is bounded (65536 words ~ 0.74 s); --wav writes what it still holds and reports overflow.\n"
 
