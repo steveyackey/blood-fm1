@@ -49,16 +49,20 @@ Categories:
   hash-mismatched) and changed several package audio paths.
 - Strict gate now fails unknown accesses, dropouts, resets, exceptions;
   42-43 pinned all-zero oracle cases pass as expected silence.
-- Compat timing fixed 386dx/a22/chiptrack in isolation, but the final binary
-  after later USR/device merges shows their hashes differing again (e.g. 386dx
-  got `5ab8944372bfda9e` vs expected `246c37b2002a00fb`); a follow-up agent is
-  reconciling that regression. Network audio hash mismatches remain the one
-  large gate (319 pinned non-silent).
+- Compat timing fixed 386dx/a22/chiptrack in isolation, but this binary
+  (before `da7eaa7`) shows their hashes differing again (e.g. 386dx got
+  `5ab8944372bfda9e` vs expected `246c37b2002a00fb`). `da7eaa7` later fixed
+  both causes: compat mode now detaches the default USB cable (fm1-emu package
+  boot does not plug USB) and applies fm1-emu's +-1 SARADC pill LCG noise on
+  channels 0/1. After `da7eaa7`, 8 s checks of 386dx/a22/chiptrack/sq80 all
+  match their pinned hashes again (pinned exact matches go from 54 to 58,
+  total pass 198 + 1 pending smoke rerun of the full catalog). Network audio
+  hash mismatches remain the one large gate (315 pinned non-silent after that).
 
 ## Remaining work
 
-1. Reconcile compat audio hashes after USR/device merges; rerun pinned matches.
-2. Investigate remaining 319 non-silent hash mismatches (timing/audio model
+1. Rerun full catalog after `da7eaa7` to record the updated baseline.
+2. Investigate remaining ~315 non-silent hash mismatches (timing/audio model
    fidelity; not capture/conversion/order).
 3. `fmlarynx` dropouts (21) and `fmarcave` soft reset; 10 updated silent
    packages have no non-silent oracle (some need USB/BLE/alternate inputs).
