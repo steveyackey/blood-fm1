@@ -302,6 +302,18 @@ pub fn step<B: Bus>(mut cpu: Cpu, mut bus: B, mut cache: DecodeCache) -> StepRes
         return step_pair(mut cpu, mut bus, head, partner, pc, partner_pc)
     }
     let head = cache.entries[head_idx]
+    step_decoded_single(mut cpu, mut bus, head, pc)
+}
+
+/// Execute one already-decoded non-pair instruction and deliver any due
+/// pending exception.
+@overflow(wrap)
+priv fn step_decoded_single<B: Bus>(
+    mut cpu: Cpu,
+    mut bus: B,
+    head: isa.Decoded,
+    pc: u32,
+) -> StepResult {
     let outcome: Outcome = execute_form(mut cpu, mut bus, head)
     match outcome {
         .Gap { .. } => gap_result_for(mut cpu, pc, head),
@@ -510,4 +522,282 @@ priv fn step_pair<B: Bus>(
     }
     cpu.clear_write_log()
     result
+}
+
+// ---------------------------------------------------------------------------
+// Split pair stepping for timing-faithful (compat) integration: the head and
+// its partner execute as two separate instructions, each with its own bus
+// access time, while interrupts stay held (pair_pending) between them.
+
+@derive(Copy)
+pub struct SplitPairPending {
+    pub active: bool
+    pub head_pc: u32
+    pub pre_flags: u8
+    pub head_flags: u8
+    pub head_fmask: u8
+    pub head_form: u16
+    pub head_base: u16
+    pub head_length: u8
+    pub head_taken: bool
+    pub head_target: u32
+    pub head_insn_before: u64
+}
+
+pub fn empty_split_pair_pending() -> SplitPairPending {
+    SplitPairPending {
+        active: false,
+        head_pc: 0u32,
+        pre_flags: 0u8,
+        head_flags: 0u8,
+        head_fmask: 0u8,
+        head_form: 0xFFFFu16,
+        head_base: 0xFFFFu16,
+        head_length: 0u8,
+        head_taken: false,
+        head_target: 0u32,
+        head_insn_before: 0u64,
+    }
+}
+
+/// Execute one instruction, or just the head of a parallel pair. For an
+/// ordinary instruction `pending.active` is false and the result is final.
+/// For a pair head the held head results sit in `cpu.pair_vals/pair_masks`,
+/// `cpu.pair_pending` is true, `cpu.pc` is at the partner, and the caller must
+/// call `step_split_finish` after ticking its bus one cycle.
+@overflow(wrap)
+pub fn step_split_begin<B: Bus>(
+    mut cpu: Cpu,
+    mut bus: B,
+    mut cache: DecodeCache,
+) -> (StepResult, SplitPairPending) {
+    let empty: SplitPairPending = empty_split_pair_pending()
+    let pc: u32 = cpu.pc
+    bus.set_pc(pc)
+    let head_idx: u64 = try { decode_one(mut bus, mut cache, pc)? } catch { e => {
+        return (decode_failure(pc, pc, e), empty)
+    } }
+    let is_pair: bool = (cache.entries[head_idx].flags & isa.FLAG_PAIR) != 0u8
+    let head: isa.Decoded = cache.entries[head_idx]
+    if !is_pair {
+        return (step_decoded_single(mut cpu, mut bus, head, pc), empty)
+    }
+    let partner_pc: u32 = pc.wrapping_add(head.length.to_u32())
+    bus.set_pc(partner_pc)
+    let _partner_idx: u64 = try { decode_one(mut bus, mut cache, partner_pc)? } catch { e => {
+        return (decode_failure(pc, partner_pc, e), empty)
+    } }
+    let pre_regs: [u32; 16] = cpu.regs
+    let pre_flags: u8 = cpu.flags
+    let insn_before: u64 = cpu.insn_count
+    cpu.clear_write_log()
+    let head_outcome: Outcome = execute_form(mut cpu, mut bus, head)
+    match head_outcome {
+        .Gap { .. } => {
+            cpu.regs = pre_regs
+            cpu.flags = pre_flags
+            cpu.clear_write_log()
+            return (gap_result_for(mut cpu, pc, head), empty)
+        }
+        .Fault { kind, addr } => {
+            cpu.regs = pre_regs
+            cpu.flags = pre_flags
+            cpu.clear_write_log()
+            return (fault_result(pc, head, kind, addr), empty)
+        }
+        _ => {}
+    }
+    let head_regs: [u32; 16] = cpu.regs
+    let head_masks_raw: [u32; 16] = cpu.reg_wmask
+    let head_flags: u8 = cpu.flags
+    let head_fmask_raw: u8 = cpu.flag_wmask
+    let head_fmask: u8 = head_fmask_raw
+    if head_fmask == 0u8 && head_flags != pre_flags {
+        head_fmask = FLAGS_MASK
+    }
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let mraw: u32 = head_masks_raw[i]
+        let m: u32 = mraw
+        if m == 0u32 && head_regs[i] != pre_regs[i] {
+            m = 0xFFFFFFFFu32
+        }
+        cpu.pair_vals[i] = head_regs[i]
+        cpu.pair_masks[i] = m
+        i = i + 1u64
+    }
+    cpu.regs = pre_regs
+    // fm1-emu holds only the head's register results; its flags stay visible
+    // to the partner (and at a slice boundary between the halves).
+    cpu.clear_write_log()
+    cpu.pair_pending = true
+    cpu.pc = partner_pc
+    cpu.insn_count = insn_before + 1u64
+    let head_taken: bool = false
+    let head_target: u32 = 0u32
+    match head_outcome {
+        .Branch { target } => {
+            head_taken = true
+            head_target = target
+        }
+        _ => {}
+    }
+    let pending: SplitPairPending = SplitPairPending {
+        active: true,
+        head_pc: pc,
+        pre_flags: pre_flags,
+        head_flags: head_flags,
+        head_fmask: head_fmask,
+        head_form: head.form,
+        head_base: head.base,
+        head_length: head.length,
+        head_taken: head_taken,
+        head_target: head_target,
+        head_insn_before: insn_before,
+    }
+    let result: StepResult = StepResult {
+        status: StepStatus.Ok,
+        pc: pc,
+        next_pc: cpu.pc,
+        form: head.form,
+        base: head.base,
+        length: head.length,
+        pair: true,
+        pair_pending: true,
+        unimplemented: false,
+        taken: head_taken,
+        raw: 0u64,
+        fault_kind: 0u8,
+        fault_addr: 0u32,
+        idle: false,
+        exception: .None,
+    }
+    (result, pending)
+}
+
+/// Execute the partner of a split pair and commit the held head results.
+@overflow(wrap)
+pub fn step_split_finish<B: Bus>(
+    mut cpu: Cpu,
+    mut bus: B,
+    mut cache: DecodeCache,
+    pending: SplitPairPending,
+) -> StepResult {
+    let partner_pc: u32 = cpu.pc
+    bus.set_pc(partner_pc)
+    let partner_idx: u64 = try { decode_one(mut bus, mut cache, partner_pc)? } catch { e => {
+        cpu.pair_pending = false
+        cpu.flags = pending.pre_flags
+        cpu.pc = pending.head_pc
+        cpu.insn_count = pending.head_insn_before
+        let i: u64 = 0u64
+        while i < 16u64 {
+            cpu.pair_masks[i] = 0u32
+            i = i + 1u64
+        }
+        cpu.clear_write_log()
+        return decode_failure(pending.head_pc, partner_pc, e)
+    } }
+    let partner: isa.Decoded = cache.entries[partner_idx]
+    let pre_regs: [u32; 16] = cpu.regs
+    cpu.clear_write_log()
+    let partner_outcome: Outcome = execute_form(mut cpu, mut bus, partner)
+    match partner_outcome {
+        .Gap { .. } => {
+            cpu.pc = pending.head_pc
+            cpu.regs = pre_regs
+            cpu.flags = pending.pre_flags
+            cpu.insn_count = pending.head_insn_before
+            cpu.pair_pending = false
+            let j: u64 = 0u64
+            while j < 16u64 {
+                cpu.pair_masks[j] = 0u32
+                j = j + 1u64
+            }
+            cpu.clear_write_log()
+            return gap_result_for(mut cpu, partner_pc, partner)
+        }
+        .Fault { kind, addr } => {
+            cpu.pc = pending.head_pc
+            cpu.regs = pre_regs
+            cpu.flags = pending.pre_flags
+            cpu.insn_count = pending.head_insn_before
+            cpu.pair_pending = false
+            let j: u64 = 0u64
+            while j < 16u64 {
+                cpu.pair_masks[j] = 0u32
+                j = j + 1u64
+            }
+            cpu.clear_write_log()
+            return fault_result(partner_pc, partner, kind, addr)
+        }
+        _ => {}
+    }
+    let partner_regs: [u32; 16] = cpu.regs
+    let partner_masks_raw: [u32; 16] = cpu.reg_wmask
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let hm: u32 = cpu.pair_masks[i]
+        let pm_raw: u32 = partner_masks_raw[i]
+        let pm: u32 = pm_raw
+        if pm == 0u32 && partner_regs[i] != pre_regs[i] {
+            pm = 0xFFFFFFFFu32
+        }
+        let both: u32 = hm | pm
+        let keep: u32 = 0xFFFFFFFFu32 ^ both
+        cpu.regs[i] = (pre_regs[i] & keep) | (cpu.pair_vals[i] & hm)
+            | (partner_regs[i] & pm & (0xFFFFFFFFu32 ^ hm))
+        i = i + 1u64
+    }
+    let partner_branch: bool = false
+    let partner_target: u32 = 0u32
+    match partner_outcome {
+        .Branch { target } => {
+            partner_branch = true
+            partner_target = target
+        }
+        _ => {}
+    }
+    let consumed: u32 = pending.head_length.to_u32() + partner.length.to_u32()
+    let fallthrough: u32 = pending.head_pc.wrapping_add(consumed)
+    let jumped: bool = pending.head_taken || partner_branch
+    let next_pc: u32 = fallthrough
+    if pending.head_taken {
+        next_pc = pending.head_target
+    } else if partner_branch {
+        next_pc = partner_target
+    }
+    groups.control.finish_step(mut cpu, pending.head_pc, fallthrough, jumped, next_pc)
+    let exc: Option<PendingException> = .None
+    if cpu.exceptions.len() != 0u64 {
+        let taken: Option<PendingException> = cpu.take_exception(cpu.pc)
+        if taken is .Some(e) {
+            bus.raise_exception(exception_emu_mask(e.kind), e.pc, cpu.pc)
+            exc = .Some(e)
+        }
+    }
+    cpu.pair_pending = false
+    let z: u64 = 0u64
+    while z < 16u64 {
+        cpu.pair_masks[z] = 0u32
+        z = z + 1u64
+    }
+    cpu.clear_write_log()
+    StepResult {
+        status: StepStatus.Ok,
+        pc: pending.head_pc,
+        next_pc: cpu.pc,
+        form: pending.head_form,
+        base: pending.head_base,
+        length: consumed.to_u8(),
+        pair: true,
+        pair_pending: false,
+        unimplemented: false,
+        taken: jumped,
+        raw: 0u64,
+        fault_kind: 0u8,
+        fault_addr: 0u32,
+        idle: false,
+        exception: exc,
+    }
 }

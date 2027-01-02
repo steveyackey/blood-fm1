@@ -3,9 +3,10 @@
 
 namespace emulator
 
-pub const RUN_USAGE: str = "usage: fm1 run <FILE> [options]\n  FILE                  .fwsc package, an ELF32 .elf (by magic), or a flat binary with --raw\n  --json                print only one JSON result\n  --steps N             stop after N guest instructions (default 1000000; overrides --ms)\n  --ms N                guest milliseconds at 240 MHz (N * 240000 steps)\n  --raw                 treat FILE as a flat binary loaded at --entry\n  --entry HEX           boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240  timing profile (only compat-240 at step 2)\n  --until fault|failure accepted for compatibility; step 2 already stops on fault/unknown/gap\n  --quiet               suppress the human summary (JSON is still printed with --json)\n  --help, -h            show this help\nSession mode (no FILE): fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json] [--help]\n  --until COND          ms, pc=HEX, fault, write=HEX, breakpoint; breakpoints always apply\n  --steps/--max-steps N guest step limit for this call (default 1000000)\n  --ms/--max-ms N       guest ms limit at 240 MHz (N * 240000 steps)\n  With no --session, uses the only session under .fm1/; errors list sessions otherwise.\nExit codes: 0 reached goal/limit normally, 1 firmware failed (fault/unknown/truncated),\n            2 bad usage, 3 emulator gap (unimplemented instruction or unsupported file).\n"
+pub const RUN_USAGE: str = "usage: fm1 run <FILE> [options]\n  FILE                  .fwsc package, an ELF32 .elf (by magic), or a flat binary with --raw\n  --json                print only one JSON result\n  --steps N             stop after N guest instructions (default 1000000; overrides --ms)\n  --ms N                guest milliseconds at 240 MHz (N * 240000 steps)\n  --raw                 treat FILE as a flat binary loaded at --entry\n  --entry HEX           boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240|fm1-emu  timing profile (fm1-emu enables fm1-emu catalog boot/timing)\n  --until fault|failure accepted for compatibility; step 2 already stops on fault/unknown/gap\n  --quiet               suppress the human summary (JSON is still printed with --json)\n  --help, -h            show this help\nSession mode (no FILE): fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json] [--help]\n  --until COND          ms, pc=HEX, fault, write=HEX, breakpoint; breakpoints always apply\n  --steps/--max-steps N guest step limit for this call (default 1000000)\n  --ms/--max-ms N       guest ms limit at 240 MHz (N * 240000 steps)\n  With no --session, uses the only session under .fm1/; errors list sessions otherwise.\nExit codes: 0 reached goal/limit normally, 1 firmware failed (fault/unknown/truncated),\n            2 bad usage, 3 emulator gap (unimplemented instruction or unsupported file).\n"
 
 pub const PROFILE_COMPAT_240: str = "compat-240"
+pub const PROFILE_EMU_COMPAT: str = "fm1-emu"
 pub const PROFILE_DEVICE: str = "device"
 pub const COMPAT_HZ: u64 = 240000000u64
 pub const CYCLES_PER_MS: u64 = 240000u64
@@ -311,10 +312,10 @@ pub fn parse_run_args(args: [str]) -> RunParse {
             } else {
                 v = a[10..a.len()]
             }
-            if v != PROFILE_COMPAT_240 {
-                return RunParse.Usage { message: "unsupported profile '$v'; step 2 supports only compat-240" }
+            if v != PROFILE_COMPAT_240 && v != PROFILE_EMU_COMPAT {
+                return RunParse.Usage { message: "unsupported profile '$v'; supported: compat-240, fm1-emu" }
             }
-            profile = PROFILE_COMPAT_240
+            profile = v.clone()
         } else if a == "--until" || a.starts_with("--until=") {
             let v: str = ""
             if a == "--until" {
@@ -1041,7 +1042,12 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
         }
     } else if options.file.ends_with(".fwsc") {
-        match try { Machine.from_fwsc(bytes.view_of())? } {
+        let loaded: Result<Machine, package.Error> = if options.profile == PROFILE_EMU_COMPAT {
+            try { Machine.from_fwsc_compat(bytes.view_of())? }
+        } else {
+            try { Machine.from_fwsc(bytes.view_of())? }
+        }
+        match loaded {
             .Ok(m) => {
                 let entry_override: bool = options.has_entry
                 let entry_val: u32 = options.entry

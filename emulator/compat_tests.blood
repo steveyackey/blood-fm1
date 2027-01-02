@@ -1,0 +1,258 @@
+namespace emulator
+
+// Compatibility-mode tests: fm1-emu boot/timing semantics, split pair cycles,
+// TIMER4 skip_idle, deterministic snapshots and a short synthetic audio hash.
+
+// Hand-assembled helpers (same encodings as emulator/check_tests.blood).
+fn cp_emit_imm(mut p: Vec<u8>, reg: u8, val: u32) {
+    p.push(0xC0u8 | reg)
+    p.push(0xFFu8)
+    p.push((val & 0xFFu32).to_u8())
+    p.push(((val >> 8u32) & 0xFFu32).to_u8())
+    p.push(((val >> 16u32) & 0xFFu32).to_u8())
+    p.push(((val >> 24u32) & 0xFFu32).to_u8())
+}
+
+fn cp_emit_store(mut p: Vec<u8>, addr: u32, val: u32) {
+    cp_emit_imm(mut p, 0u8, addr)
+    cp_emit_imm(mut p, 1u8, val)
+    p.push(0x81u8) // [r0+0] = r1
+    p.push(0x60u8)
+}
+
+@overflow(wrap)
+fn cp_add_p(d: u32, a: u32, b: u32) -> [u8; 2] {
+    let h: u32 = 0xDC00u32 | (((b >> 1u32) & 3u32) << 7u32)
+        | ((a & 7u32) << 4u32) | ((b & 1u32) << 3u32) | (d & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+@overflow(wrap)
+fn cp_ldw(d: u32, b: u32) -> [u8; 2] {
+    let h: u32 = 0x6000u32 | ((b & 7u32) << 4u32) | (d & 7u32)
+    [(h & 0xFFu32).to_u8(), ((h >> 8u32) & 0xFFu32).to_u8()]
+}
+
+test "compat boot writes fm1-emu boot params and leaves recorded boot alone" {
+    let image: Vec<u8> = b"\x00\x00\xf0\x5e"
+    let file: Vec<u8> = package.wrap_app(image.view_of(), package.APP_ENTRY)?
+    let pkg = package.parse_package(file.view_of())?
+    let compat: Machine = Machine.from_fwsc_compat(file.view_of())?
+    assert compat.compat_mode
+    assert compat.skip_idle
+    assert compat.cpu.user
+    assert compat.cpu.pc == package.APP_ENTRY
+    assert compat.cpu.regs[0] == MACHINE_BOOT_PARAMS_COMPAT
+    let i: u64 = 1u64
+    while i < 16u64 {
+        assert compat.cpu.regs[i] == 0u32
+        i += 1u64
+    }
+    assert compat.cpu.flags == 0u8
+    assert compat.cpu.sp == 0u32 && compat.cpu.ssp == 0u32 && compat.cpu.usp == 0u32
+    let at: u32 = MACHINE_BOOT_PARAMS_COMPAT
+    assert compat.bus.chip.peek32(at) == at.wrapping_add(24u32)
+    assert compat.bus.chip.peek32(at + 4u32) == 0x4000u32
+    assert compat.bus.chip.peek32(at + 8u32) == chip.XIP_BASE
+    assert compat.bus.chip.peek32(at + 12u32) == pkg.key.to_u32() | (MACHINE_BOOT_TRIM << 16u32)
+    assert compat.bus.chip.peek32(at + 16u32) == 0xFFFFFFFFu32
+    assert compat.bus.chip.peek32(at + 20u32) == 0xFFFFFFFFu32
+    // The boot head (32 bytes) sits after the parameter words.
+    let head = package.unmask(pkg.raw.view_of()[0u64..32u64], 0xFFFFu16)
+    let j: u64 = 0u64
+    while j < 32u64 {
+        assert compat.bus.chip.peek8(at + 24u32 + j.to_u32()) == head[j]
+        j += 1u64
+    }
+
+    // Non-compat boots keep the recorded-boot layout and default snapshot bytes.
+    let recorded: Machine = Machine.from_fwsc(file.view_of())?
+    assert !recorded.compat_mode
+    assert !recorded.skip_idle
+    assert recorded.cpu.regs[0] == MACHINE_ENTRY_R0
+    assert recorded.bus.chip.peek32(MACHINE_ENTRY_R0) == MACHINE_ENTRY_R0.wrapping_add(24u32)
+    assert recorded.cpu.pc == package.APP_ENTRY
+}
+
+test "compat split pairs take two cycles and snapshot mid-pair" {
+    // add.rrr.p r0 = r7 + r0 (pair head) + ld.w r3 = [r4+0] (partner)
+    let ph = cp_add_p(0u32, 7u32, 0u32)
+    let pt = cp_ldw(3u32, 4u32)
+    let code: [u8; 4] = [ph[0], ph[1], pt[0], pt[1]]
+    let m: Machine = Machine.from_raw(code, 0x01C30000u32)?
+    m.set_compat_mode(MachineCompat.EmuNoSkip)
+    m.cpu.set_r(0u64, 1u32)
+    m.cpu.set_r(7u64, 5u32)
+    m.cpu.set_r(4u64, 0x01C20000u32)
+    m.bus.chip.put32(0x01C20000u32, 0x12345678u32)
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let s1: cpu.StepResult = m.step(mut cache)
+    assert s1.status == cpu.StepStatus.Ok
+    assert m.cycle() == 1u64
+    assert m.cpu.insn_count == 1u64
+    assert m.cpu.pc == 0x01C30002u32
+    assert m.cpu.pair_pending
+    assert m.pair_aux.active
+    assert m.cpu.regs[0] == 1u32 // head's result is held until the partner
+    assert m.cpu.regs[3] == 0u32
+
+    // Snapshot in the middle of a split pair round trips the pending half.
+    let pc_mid: u32 = m.cpu.pc
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: 0u8,
+        halt_code: 0u8,
+        halt_pc: pc_mid,
+    }
+    let bytes: Vec<u8> = encode_machine_state(st)
+    let dec_rt: MachineState = decode_machine_state(bytes.view_of())?
+    assert dec_rt.machine.compat_mode
+    assert !dec_rt.machine.skip_idle
+    assert dec_rt.machine.cpu.pair_pending
+    assert dec_rt.machine.pair_aux.active
+    assert !dec_rt.machine.pair_aux1.active
+    let bytes2: Vec<u8> = encode_machine_state(dec_rt)
+    assert bytes2.len() == bytes.len()
+    let k: u64 = 0u64
+    while k < bytes.len() {
+        assert bytes2[k] == bytes[k]
+        k += 1u64
+    }
+    // A fresh replay plus the decoded machine finish the partner identically.
+    let dec: MachineState = decode_machine_state(bytes.view_of())?
+    let cache2: cpu.DecodeCache = cpu.DecodeCache.new()
+    let d2: cpu.StepResult = dec.machine.step(mut cache2)
+    assert d2.status == cpu.StepStatus.Ok
+    assert dec.machine.cycle() == 2u64
+    assert dec.machine.cpu.insn_count == 2u64
+    assert dec.machine.cpu.pc == 0x01C30004u32
+    assert dec.machine.cpu.regs[0] == 6u32
+    assert dec.machine.cpu.regs[3] == 0x12345678u32
+    assert !dec.machine.cpu.pair_pending && !dec.machine.pair_aux.active
+    let dh: str = sha256_prefix(encode_machine_state(MachineState {
+        machine: dec.machine, profile: 0u8, halt_code: 0u8, halt_pc: 0x01C30004u32 }))
+
+    let m2: Machine = Machine.from_raw(code, 0x01C30000u32)?
+    m2.set_compat_mode(MachineCompat.EmuNoSkip)
+    m2.cpu.set_r(0u64, 1u32)
+    m2.cpu.set_r(7u64, 5u32)
+    m2.cpu.set_r(4u64, 0x01C20000u32)
+    m2.bus.chip.put32(0x01C20000u32, 0x12345678u32)
+    let c3: cpu.DecodeCache = cpu.DecodeCache.new()
+    let _a: cpu.StepResult = m2.step(mut c3)
+    let s2: cpu.StepResult = m2.step(mut c3)
+    assert s2.status == cpu.StepStatus.Ok
+    assert m2.cycle() == 2u64
+    assert m2.cpu.insn_count == 2u64
+    assert m2.cpu.pc == 0x01C30004u32
+    assert m2.cpu.regs[0] == 6u32 && m2.cpu.regs[3] == 0x12345678u32
+    assert !m2.cpu.pair_pending && !m2.pair_aux.active
+    let mh: str = sha256_prefix(encode_machine_state(MachineState {
+        machine: m2, profile: 0u8, halt_code: 0u8, halt_pc: 0x01C30004u32 }))
+    assert mh == dh
+
+    // Default (non-compat) mode keeps its atomic pair step.
+    let d: Machine = Machine.from_raw(code, 0x01C30000u32)?
+    d.cpu.set_r(0u64, 1u32)
+    d.cpu.set_r(7u64, 5u32)
+    d.cpu.set_r(4u64, 0x01C20000u32)
+    d.bus.chip.put32(0x01C20000u32, 0x12345678u32)
+    let dc: cpu.DecodeCache = cpu.DecodeCache.new()
+    let ds: cpu.StepResult = d.step(mut dc)
+    assert ds.status == cpu.StepStatus.Ok
+    assert !d.compat_mode
+    assert !d.cpu.pair_pending
+    assert d.cpu.pc == 0x01C30004u32
+    assert d.cpu.regs[0] == 6u32 && d.cpu.regs[3] == 0x12345678u32
+    assert d.cycle() == 1u64
+}
+
+test "compat skip_idle skips TIMER4 polling only when enabled" {
+    let p = Vec.new<u8>()
+    cp_emit_imm(mut p, 2u8, 0x10804u32) // r2 = TIMER4 count
+    let i: u64 = 0u64
+    while i < 9u64 {
+        p.push(0x21u8) // r1 = [r2+0]
+        p.push(0x60u8)
+        i += 1u64
+    }
+    let code: Vec<u8> = p
+    let on: Machine = Machine.from_raw(code, 0x01C30000u32)?
+    on.bus.chip.write32(0x10800u32, 1u32) // TIMER4 enabled
+    on.set_compat_mode(MachineCompat.EmuSkip)
+    let off: Machine = Machine.from_raw(code, 0x01C30000u32)?
+    off.bus.chip.write32(0x10800u32, 1u32)
+    off.set_compat_mode(MachineCompat.EmuNoSkip)
+    let c1: cpu.DecodeCache = cpu.DecodeCache.new()
+    let c2: cpu.DecodeCache = cpu.DecodeCache.new()
+    let k: u64 = 0u64
+    while k < 10u64 {
+        let _s1: cpu.StepResult = on.step(mut c1)
+        let _s2: cpu.StepResult = off.step(mut c2)
+        k += 1u64
+    }
+    assert on.bus.compat_skipped > 0u64
+    assert on.cycle() > 10u64
+    assert off.bus.compat_skipped == 0u64
+    assert off.cycle() == 10u64
+
+    let same: Machine = Machine.from_raw(code, 0x01C30000u32)?
+    same.bus.chip.write32(0x10800u32, 1u32)
+    same.set_compat_mode(MachineCompat.Recorded)
+    assert !same.compat_mode && !same.skip_idle
+}
+
+fn cp_audio_firmware() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    let a: u32 = chip.RAM_BASE + 0x1000u32
+    // 4-word halves (2 stereo frames): A then B.
+    cp_emit_store(mut p, a, 0x00100000u32)
+    cp_emit_store(mut p, a + 4u32, 0xFFF00000u32)
+    cp_emit_store(mut p, a + 8u32, 0x00080000u32)
+    cp_emit_store(mut p, a + 12u32, 0xFFF80000u32)
+    cp_emit_store(mut p, a + 16u32, 0x00040000u32)
+    cp_emit_store(mut p, a + 20u32, 0xFFFC0000u32)
+    cp_emit_store(mut p, a + 24u32, 0x00020000u32)
+    cp_emit_store(mut p, a + 28u32, 0xFFFE0000u32)
+    cp_emit_store(mut p, 0x12E04u32, 0x5000u32)
+    cp_emit_store(mut p, 0x12E0Cu32, 0x83u32)
+    cp_emit_store(mut p, 0x12E1Cu32, a)
+    cp_emit_store(mut p, 0x12E20u32, 4u32)
+    cp_emit_store(mut p, 0x12E00u32, 0x800u32)
+    p.push(0x19u8) // add.rrr r1 = r1 + r1
+    p.push(0x1Cu8)
+    p.push(0xF0u8) // bnez r0, -4 (r0 = boot params, nonzero)
+    p.push(0x5Eu8)
+    p
+}
+
+fn cp_run_audio() -> (str, u64) fails { package.WriteError, package.Error } {
+    let image: Vec<u8> = cp_audio_firmware()
+    let file: Vec<u8> = package.wrap_app(image.view_of(), package.APP_ENTRY)?
+    let m: Machine = Machine.from_fwsc_compat(file.view_of())?
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    while m.cycle() < 12000u64 {
+        let sr: cpu.StepResult = m.step(mut cache)
+        assert sr.status == cpu.StepStatus.Ok
+    }
+    let pcm = Vec.new<u8>()
+    let n: u64 = m.bus.board.audio.count
+    let i: u64 = 0u64
+    while i < n {
+        match board.Audio.pop_word(mut m.bus.board.audio) {
+            .Some(w) => { append_sample_le(mut pcm, w) }
+            .None => {}
+        }
+        i += 1u64
+    }
+    (sha256_prefix(pcm.view_of()), pcm.len())
+}
+
+test "compat audio hash regression is deterministic" {
+    let a: (str, u64) = cp_run_audio()?
+    let b: (str, u64) = cp_run_audio()?
+    assert a.0 == b.0
+    assert a.1 == b.1
+    assert a.1 == 8u64 // one 4-word ALNK half as 16-bit PCM (4 words * 2 bytes)
+    assert a.0 == "47c2de5456f61743"
+}
