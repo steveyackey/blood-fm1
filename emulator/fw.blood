@@ -8,7 +8,7 @@ namespace emulator
 // the user shards with the pinned open pi32v2 LLVM toolchain, links them with
 // firmware/platform/crt0.S and fm1.ld, and writes fw.elf + fw.bin.
 
-pub const FW_USAGE: str = "usage: fm1 fw build <ENTRY> [options]\n  ENTRY                Blood entry function, e.g. firmware.blink.entry\n  -o, --out DIR        output directory (default: build/fw)\n  --blood BIN          Blood compiler to run (default: $$FM1_BLOOD or 'blood')\n  --toolchain DIR      pi32v2 LLVM toolchain root (default: $$FM1_PI32V2_LLVM)\n  --opt LEVEL          clang optimization (default: 2)\n  --fwsc               also write DIR/fw.fwsc (an installable FM-1 app package)\n  --quiet              suppress progress lines\n  --help, -h           show this help\nOutputs DIR/fw.elf and DIR/fw.bin (load fw.bin with 'fm1 run --raw --entry 0x02000120').\nWith --fwsc also writes DIR/fw.fwsc (load with 'fm1 run DIR/fw.fwsc').\n"
+pub const FW_USAGE: str = "usage: fm1 fw build <ENTRY> [options]\n  ENTRY                Blood entry function, e.g. firmware.blink.entry\n  -o, --out DIR        output directory (default: build/fw)\n  --blood BIN          Blood compiler to run (default: $$FM1_BLOOD or 'blood')\n  --toolchain DIR      pi32v2 LLVM toolchain root (default: $$FM1_PI32V2_LLVM)\n  --opt LEVEL          clang optimization (default: 2)\n  --fwsc               also write DIR/fw.fwsc (an installable FM-1 app package)\n  --ram-app            build an m-bootloader RAM app (SPEC 11.8): flat image\n                       linked at 0x01C30000 with the 8-byte APP1 trailer\n  --quiet              suppress progress lines\n  --help, -h           show this help\nFlash build outputs DIR/fw.elf and DIR/fw.bin (load fw.bin with 'fm1 run --raw --entry 0x02000120').\nWith --fwsc also writes DIR/fw.fwsc (load with 'fm1 run DIR/fw.fwsc').\nWith --ram-app outputs DIR/fw.ram.elf and DIR/fw.ram.bin (load with 'fm1 run DIR/fw.ram.bin --raw --entry 0x01C30000', or M-Flasher 'run-ram DIR/fw.ram.bin --addr 0x01C30000').\n"
 
 pub enum FwParse {
     Help
@@ -21,6 +21,7 @@ pub enum FwParse {
         opt: str
         quiet: bool
         fwsc: bool
+        ram_app: bool
     }
 }
 
@@ -44,6 +45,7 @@ pub fn parse_fw_args(args: [str]) -> FwParse {
     let opt: str = "2"
     let quiet: bool = false
     let fwsc: bool = false
+    let ram_app: bool = false
     let i: u64 = 1u64
     while i < n {
         let a: str = args[i]
@@ -53,6 +55,8 @@ pub fn parse_fw_args(args: [str]) -> FwParse {
             quiet = true
         } else if a == "--fwsc" {
             fwsc = true
+        } else if a == "--ram-app" {
+            ram_app = true
         } else if a == "-o" || a == "--out" || a.starts_with("--out=") {
             if a == "--out=" {
                 return FwParse.Usage { message: "--out needs a directory" }
@@ -112,6 +116,9 @@ pub fn parse_fw_args(args: [str]) -> FwParse {
     if opt != "0" && opt != "1" && opt != "2" && opt != "3" && opt != "s" && opt != "z" {
         return FwParse.Usage { message: "--opt must be 0, 1, 2, 3, s or z" }
     }
+    if ram_app && fwsc {
+        return FwParse.Usage { message: "--ram-app and --fwsc cannot be combined (a RAM app is not a flash package)" }
+    }
     FwParse.Build {
         entry: entry,
         out: out,
@@ -120,7 +127,98 @@ pub fn parse_fw_args(args: [str]) -> FwParse {
         opt: opt,
         quiet: quiet,
         fwsc: fwsc,
+        ram_app: ram_app,
     }
+}
+
+// ---------------------------------------------------------------------------
+// m-bootloader RAM app format (SPEC section 11.8).
+//
+// The flat image is linked at 0x01C30000 and wrapped as:
+//   body bytes (entry at offset 0)
+//   offset 0: "APP1"
+//   offset 4: CRC16/XMODEM over body bytes, little endian
+//   offset 6: board (0 any, 1 FM-1, 2 SMK-37)
+//   offset 7: format (1)
+// Total length including the trailer must be 16..0x4FD80 bytes.
+
+pub const RAM_APP_BASE: u32 = 0x01C30000u32
+pub const RAM_APP_MAX: u64 = 0x4FD80u64
+pub const RAM_APP_MIN: u64 = 16u64
+pub const RAM_APP_BOARD_ANY: u8 = 0u8
+pub const RAM_APP_BOARD_FM1: u8 = 1u8
+pub const RAM_APP_FORMAT: u8 = 1u8
+pub const RAM_APP_TRAILER_LEN: u64 = 8u64
+
+@overflow(wrap)
+pub fn ram_app_crc16(bytes: [u8]) -> u16 {
+    let crc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        crc = crc ^ (bytes[i].to_u32() << 8u32)
+        let b: u32 = 0u32
+        while b < 8u32 {
+            if (crc & 0x8000u32) != 0u32 {
+                crc = ((crc << 1u32) ^ 0x1021u32) & 0xFFFFu32
+            } else {
+                crc = (crc << 1u32) & 0xFFFFu32
+            }
+            b += 1u32
+        }
+        i += 1u64
+    }
+    crc.to_u16()
+}
+
+pub fn ram_app_trailer(body: [u8]) -> [u8; 8] {
+    let crc: u16 = ram_app_crc16(body)
+    [
+        65u8, 80u8, 80u8, 49u8,
+        (crc & 0xFFu16).to_u8(),
+        ((crc >> 8u16) & 0xFFu16).to_u8(),
+        RAM_APP_BOARD_FM1,
+        RAM_APP_FORMAT,
+    ]
+}
+
+/// Wrap a raw flat body with the SPEC 11.8 trailer; None when the total size
+/// is outside [16, 0x4FD80].
+pub fn wrap_ram_app(body: [u8]) -> Option<Vec<u8>> {
+    let total: u64 = body.len() + RAM_APP_TRAILER_LEN
+    if total < RAM_APP_MIN || total > RAM_APP_MAX {
+        return .None
+    }
+    let out = Vec.with_capacity<u8>(total)
+    let i: u64 = 0u64
+    while i < body.len() {
+        out.push(body[i])
+        i += 1u64
+    }
+    let t: [u8; 8] = ram_app_trailer(body)
+    let j: u64 = 0u64
+    while j < 8u64 {
+        out.push(t[j])
+        j += 1u64
+    }
+    .Some(out)
+}
+
+pub fn valid_ram_app(image: [u8]) -> bool {
+    let n: u64 = image.len()
+    if n < RAM_APP_MIN || n > RAM_APP_MAX {
+        return false
+    }
+    let body_len: u64 = n - RAM_APP_TRAILER_LEN
+    if image[body_len] != 65u8 || image[body_len + 1u64] != 80u8
+        || image[body_len + 2u64] != 80u8 || image[body_len + 3u64] != 49u8 {
+        return false
+    }
+    if image[body_len + 6u64] != RAM_APP_BOARD_FM1 || image[body_len + 7u64] != RAM_APP_FORMAT {
+        return false
+    }
+    let stored: u16 = image[body_len + 4u64].to_u16()
+        | (image[body_len + 5u64].to_u16() << 8u16)
+    stored == ram_app_crc16(image[0..body_len])
 }
 
 struct CmdResult {
@@ -1442,7 +1540,60 @@ fn parse_named_defs(lines: Vec<str>) -> TypeCtx fails { IrError } {
     ctx
 }
 
-fn rewrite_ir(text: str) -> str fails { IrError } {
+// Parse `@qconst_val_... = ... constant [N x i8] ...`; returns N when the
+// definition is a large constant table.  In RAM mode these get a dedicated
+// section so the RAM linker script can place big tables outside the fixed
+// DMA/scratch window window while small code/data stays in low RAM.
+fn ram_const_array_len(line: str) -> u64 {
+    if !line.starts_with("@") || !line.contains(" constant [") || line.contains(" external ") {
+        return 0u64
+    }
+    let pos: u64 = match try std.text.find(line, " constant [") {
+        .Ok(v) => v + 11u64
+        .Err(_) => { return 0u64 }
+    }
+    let i: u64 = pos
+    let v: u64 = 0u64
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    if i == pos || i + 1u64 >= line.len() || line.byte(i) != 32u8 || line.byte(i + 1u64) != 120u8 {
+        return 0u64
+    }
+    v
+}
+
+fn mark_ram_big_global(line: str) -> str {
+    let n: u64 = ram_const_array_len(line)
+    if n < 1024u64 || line.contains("section ") {
+        return line.clone()
+    }
+    let attr: str = if n >= 16384u64 {
+        ", section \".rodata.ram_big\""
+    } else {
+        ", section \".rodata.ram_mid\""
+    }
+    match try std.text.find(line, ", align ") {
+        .Ok(pos) => {
+            let out: str = line[0u64..pos].clone()
+            out.push(attr)
+            out.push(line[pos..line.len()].clone())
+            out
+        }
+        .Err(_) => {
+            let out: str = line.clone()
+            out.push(attr)
+            out
+        }
+    }
+}
+
+fn rewrite_ir_mode(text: str, ram_app: bool) -> str fails { IrError } {
     let lines: Vec<str> = std.text.lines(text)
     let ctx: TypeCtx = parse_named_defs(lines)?
     // SSA names holding the result of an intrinsic returning {T, i1}.
@@ -1568,6 +1719,9 @@ fn rewrite_ir(text: str) -> str fails { IrError } {
         if mut_line.starts_with("@__blood_last_trap =") && !mut_line.contains("section ") {
             mut_line.push(", section \".blood_trap\"")
         }
+        if ram_app && mut_line.starts_with("@") {
+            mut_line = mark_ram_big_global(mut_line)
+        }
         out.push_str(mut_line)
         out.push_str("\n")
         i = i + 1u64
@@ -1651,6 +1805,7 @@ struct BuildConfig {
     opt: str
     quiet: bool
     fwsc: bool
+    ram_app: bool
 }
 
 fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -1661,6 +1816,7 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     let opt: str = cfg.opt
     let quiet: bool = cfg.quiet
     let fwsc: bool = cfg.fwsc
+    let ram_app: bool = cfg.ram_app
     let bin_dir: str = join2(toolchain, "bin")
     let clang: str = join2(bin_dir, "pi32v2-clang")
     let objcopy: str = join2(bin_dir, "pi32v2-objcopy")
@@ -1672,8 +1828,8 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         std.sys.Stdio.eprintln("fm1 fw: pi32v2-objcopy not found at $objcopy")
         return 2u8
     }
-    let crt0_src: str = "firmware/platform/crt0.S"
-    let ld_src: str = "firmware/platform/fm1.ld"
+    let crt0_src: str = if ram_app { "firmware/platform/crt0_ram.S" } else { "firmware/platform/crt0.S" }
+    let ld_src: str = if ram_app { "firmware/platform/fm1_ram.ld" } else { "firmware/platform/fm1.ld" }
     if !(std.sys.Fs.exists(crt0_src) ?? false) || !(std.sys.Fs.exists(ld_src) ?? false) {
         std.sys.Stdio.eprintln("fm1 fw: platform files missing ($crt0_src, $ld_src); run from the workspace root")
         return 2u8
@@ -1774,7 +1930,7 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
             let is_entry: bool = base.contains("-entry.ll") || base == "entry.ll"
             if !is_entry {
                 let text: str = read_text(e.path)
-                let fixed: str = match try rewrite_ir(text) {
+                let fixed: str = match try rewrite_ir_mode(text, ram_app) {
                     .Ok(v) => v
                     .Err(e) => {
                         match e {
@@ -1823,8 +1979,8 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         return 1u8
     }
 
-    let elf_path: str = join2(out, "fw.elf")
-    let bin_path: str = join2(out, "fw.bin")
+    let elf_path: str = if ram_app { join2(out, "fw.ram.elf") } else { join2(out, "fw.elf") }
+    let bin_path: str = if ram_app { join2(out, "fw.ram.bin") } else { join2(out, "fw.bin") }
     let link_args = Vec.new<str>()
     link_args.push("-mcpu=ac791n")
     link_args.push("-nostartfiles")
@@ -1855,6 +2011,32 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         return fail_cmd("pi32v2-objcopy", or)
     }
 
+    let ram_image_size: u64 = 0u64
+    if ram_app {
+        // Wrap the flat body with the m-bootloader APP1 trailer (SPEC 11.8).
+        let body: Vec<u8> = try { std.sys.Fs.read(bin_path)? } catch { e => {
+            std.sys.Stdio.eprintln("fm1 fw: cannot read $bin_path: $e")
+            return 1u8
+        } }
+        let wrapped_opt: Option<Vec<u8>> = wrap_ram_app(body.view_of())
+        let wrapped: Vec<u8> = match wrapped_opt {
+            .Some(v) => v
+            .None => {
+                std.sys.Stdio.eprintln("fm1 fw: RAM app size ${body.len()} + 8 trailer bytes is outside 16..0x4FD80 (0x4FD80 max)")
+                return 1u8
+            }
+        }
+        if !valid_ram_app(wrapped.view_of()) {
+            std.sys.Stdio.eprintln("fm1 fw: internal error: wrapped RAM app failed trailer self-check")
+            return 1u8
+        }
+        ram_image_size = wrapped.len()
+        try { std.sys.Fs.write_atomic(bin_path, wrapped.view_of())? } catch { e => {
+            std.sys.Stdio.eprintln("fm1 fw: cannot write $bin_path: $e")
+            return 1u8
+        } }
+    }
+
     let fwsc_path: str = join2(out, "fw.fwsc")
     if fwsc {
         let image: Vec<u8> = try { std.sys.Fs.read(bin_path)? } catch { e => {
@@ -1878,9 +2060,15 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         if fwsc {
             say("fm1 fw: $fwsc_path\n")
         }
-        say("  run: fm1 run $bin_path --raw --entry 0x02000120 --steps 1000000 --json\n")
-        if fwsc {
-            say("  run: fm1 run $fwsc_path --steps 1000000 --json\n")
+        if ram_app {
+            say("  RAM app: $ram_image_size bytes (max 0x4FD80), entry 0x01C30000, board FM-1, format 1\n")
+            say("  run: fm1 run $bin_path --raw --entry 0x01C30000 --steps 1000000 --json\n")
+            say("  unit: m-flasher run-ram $bin_path --addr 0x01C30000\n")
+        } else {
+            say("  run: fm1 run $bin_path --raw --entry 0x02000120 --steps 1000000 --json\n")
+            if fwsc {
+                say("  run: fm1 run $fwsc_path --steps 1000000 --json\n")
+            }
         }
     }
     0u8
@@ -1897,7 +2085,7 @@ pub fn fw_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
             std.sys.Stdio.eprintln(FW_USAGE)
             2u8
         }
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc, ram_app } => {
             let blood_bin: str = blood
             if blood_bin.is_empty() {
                 if std.sys.Env.var_non_empty("FM1_BLOOD") is .Some(v) {
@@ -1924,6 +2112,7 @@ pub fn fw_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Proces
                 opt: opt,
                 quiet: quiet,
                 fwsc: fwsc,
+                ram_app: ram_app,
             })
         }
     }

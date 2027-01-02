@@ -22,6 +22,8 @@ Everything except the unavoidable target pieces is Blood:
 | Build driver (`emulator/fw.blood`) | Blood | runs Blood, rewrites IR, emits platform IR, links |
 | `firmware/platform/crt0.S` | asm | must set stacks/copy data before any Blood code runs |
 | `firmware/platform/fm1.ld` | linker script | links at `0x02000120`, RAM data/stacks, DMA/scratch window |
+| `firmware/platform/crt0_ram.S` | asm | RAM-app start-up: own stacks, run-ram USB/clock handoff and `.bss` clear |
+| `firmware/platform/fm1_ram.ld` | linker script | RAM app at `0x01C30000` inside the m-bootloader app slot |
 | Generated platform IR | LLVM IR written by `fw.blood` | volatile `fw_read8/16/32`, `fw_write8/16/32`, `fw_barrier`, fixed-RAM wasm-memory hooks, and `memcpy`/`memmove`/`memset` loops |
 | pi32v2 clang/ld | upstream toolchain | pinned in `flake.nix` as `pi32v2-llvm` (23.1.8-6) |
 
@@ -40,6 +42,12 @@ fm1 fw build firmware.blink.entry --fwsc      # also -> build/fw/fw.fwsc (instal
 fm1 run build/fw/fw.bin --raw --entry 0x02000120 --steps 100000 --json
 fm1 run build/fw/fw.fwsc --steps 100000 --json
 nix build .#firmware-blink                    # hermetic Nix package of the above
+
+# RAM app (m-bootloader SPEC 11.8; flash untouched):
+fm1 fw build lofi.main_ram.entry --ram-app --out build/lofi/ram
+# -> build/lofi/ram/fw.ram.elf and build/lofi/ram/fw.ram.bin (flat APP1 image)
+fm1 run build/lofi/ram/fw.ram.bin --raw --entry 0x01C30000 --steps 1000000 --json
+# on a real unit, with Steve present: m-flasher run-ram build/lofi/ram/fw.ram.bin --addr 0x01C30000
 ```
 
 Or from source without installing:
@@ -49,9 +57,65 @@ blood run emulator.main -- fw build firmware.blink.entry
 ```
 
 Options: `--out DIR` (default `build/fw`), `--toolchain DIR`, `--blood BIN`,
-`--opt 0|1|2|3|s|z` (default `2`), `--quiet`. Run from the workspace root
-(platform files and `blood build` are relative to it). The build writes IR and
-objects to `DIR/ir` and `DIR/obj` for inspection.
+`--opt 0|1|2|3|s|z` (default `2`), `--fwsc`, `--ram-app`, `--quiet`. Run from
+the workspace root (platform files and `blood build` are relative to it). The
+build writes IR and objects to `DIR/ir` and `DIR/obj` for inspection.
+`--ram-app` and `--fwsc` cannot be combined.
+
+### RAM app build (`--ram-app`)
+
+`fm1 fw build <ENTRY> --ram-app` links with `fm1_ram.ld`/`crt0_ram.S` for the
+m-bootloader RAM app contract (SPEC 11.8): flat image loaded at `0x01C30000`,
+entry at its first byte, at most `0x4FD80` bytes including the 8-byte trailer,
+and at least 16 bytes. The build appends the trailer itself:
+
+| Offset | Size | Value |
+|---:|---:|---|
+| 0 | 4 | ASCII `APP1` |
+| 4 | 2 | CRC16/XMODEM of every byte before the trailer, little endian |
+| 6 | 1 | board: `1` (FM-1; `0` any, `2` SMK-37 are defined by SPEC, this build targets FM-1) |
+| 7 | 1 | format: `1` |
+
+Outputs are `DIR/fw.ram.elf` (for `pi32v2-nm`/inspection) and `DIR/fw.ram.bin`
+(run with `fm1 run DIR/fw.ram.bin --raw --entry 0x01C30000`, or on hardware
+with M-Flasher `run-ram DIR/fw.ram.bin --addr 0x01C30000`). The flash build
+still writes `DIR/fw.elf`, `DIR/fw.bin` and optional `DIR/fw.fwsc` exactly as
+before.
+
+RAM layout (`fm1_ram.ld`; image slot is `0x01C30000..0x01C7FD80`):
+
+| Range | Use |
+| --- | --- |
+| `0x01C30000` | `.entry` start-up stub; ELF entry and first image byte |
+| `0x01C00000..0x01C3D200` | stack grows down from `0x01C3D200` (uses the low gap below the slot; SPEC 11.8 allows that because the app never returns; lofi never returns and resets only via chip reset) |
+| `0x01C3D200..0x01C50000` | `.text` code plus `.rodata.ram_mid` 4 KiB tables |
+| `0x01C50000..0x01C5C100` | fixed DMA/scratch/audio/screen/MIDI/USB window (reserved; file bytes there are zero fill) |
+| `0x01C5C100..0x01C7C100` | `.rodata.ram_big` large tables (grain sample table) |
+| `0x01C7C100..0x01C7FD40` | small `.rodata`, `.bss`; no heap (`__heap_base/__heap_end = 0x01C50000`, any allocation fails cleanly) |
+| `0x01C7FD40..0x01C7FD70` | RAM-build retained safe state (48 bytes, same `SAFE` record format as `fw.safe`) |
+| `0x01C7FD70..0x01C7FD80` | RAM-build Blood trap mailbox (`.blood_trap`) |
+| `0x01C7FD80` | m-bootloader retained area (untouched) |
+
+`fw.blood` marks constant tables of at least 1 KiB (mid) and 16 KiB (big) into
+those sections for RAM builds only, so the image avoids the fixed window and
+still leaves room for the ~249 KiB peak stack (`entry` ~91 KiB + `Core.new`
+~158 KiB). The start-up stub sets its own stacks, clears `.bss`, and on the
+M-Flasher `run-ram` entry route (`r0 >= 0x01000000`) takes USB down and applies
+the SPEC 10.4 `hal_clock_b` sequence (ROM 48 MHz -> CPU 96 MHz, LSB 48 MHz);
+normal bootloader/MIDI-mode entry (`r0` = LSB MHz) skips that.
+
+`lofi.main_ram.entry` (`lofi/main_ram.blood`) is the RAM-app variant of lofi:
+it reuses `lofi.core`, `lofi.ui` (with `lofi.ram_ui` SAVE overlay), `fw.screen`,
+`fw.panel`, `fw.audio`, `fw.midi`, `fw.usb` and `fw.safe` watchdog/safe-screen
+logic, but never imports or calls `fw.store`/`fw.flash`. User preset slots stay
+empty (`preset_count == 8`, built-ins only), SAVE is intercepted with status
+`0xE0` and shows `SAVE: UNAVAILABLE`, and all flash operations remain zero.
+Safe state in this build lives at `0x01C7FD40` and its trap mailbox at
+`0x01C7FD70`; the pure `fw.safe` boot/crash logic and P33 watchdog/download
+hooks are reused. Run `sh lofi/emulator_ram_check.sh` (with `FM1` set) to verify
+the RAM image trailer/size, ELF budgets, screen/audio/keys/knobs, SAVE
+unavailable, MIDI/USB, safe mode and zero flash writes (`state.bin` flash ops
+and untouched all-FF flash).
 
 ## Writing a program
 
@@ -119,8 +183,9 @@ mailbox on the illegal-instruction exception, stops immediately with
 invalid mailbox is treated as an ordinary illegal-instruction exception.
 `fm1 explain` reports `cause: "blood_trap"` with the mailbox fields. The
 expr/fn values are raw Blood ids/pointers; mapping them to source file, line
-and function names is not implemented yet. `fm1 check` has no special trap
-treatment: a trapping package fails through the normal exception/fault gate.
+and function names is not implemented yet. `fm1 check` stops on the trap mailbox
+and reports the Blood trap kind/id fields; a trapping package fails the check's
+exception/fault gate with the trap fields preserved (no source-line mapping).
 
 ## Adding a program
 
@@ -148,6 +213,7 @@ program when an entry is selected.
   `__blood_last_trap`; source position and function-name lookup are not done
   yet.
 - Output is `fw.elf`/`fw.bin` (and `fw.fwsc` with `--fwsc`, built by
-  `package.wrap_app`).
+  `package.wrap_app`); `--ram-app` writes `fw.ram.elf`/`fw.ram.bin` with the
+  SPEC 11.8 `APP1` trailer instead.
 - Packages have no type-101 resource region or type-102 extra region yet;
   self-contained app images work.

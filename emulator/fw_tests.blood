@@ -3,7 +3,7 @@ namespace emulator
 test "fw parse build defaults" {
     let p = parse_fw_args(["build", "firmware.blink.entry"])
     match p {
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc, ram_app } => {
             assert entry == "firmware.blink.entry"
             assert out == "build/fw"
             assert blood == ""
@@ -11,6 +11,7 @@ test "fw parse build defaults" {
             assert opt == "2"
             assert quiet == false
             assert fwsc == false
+            assert ram_app == false
         }
         _ => {
             assert false
@@ -28,7 +29,7 @@ test "fw parse build options" {
         "--quiet",
     ])
     match p {
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc, ram_app } => {
             assert entry == "firmware.screen.entry"
             assert out == "out/fw"
             assert blood == "blood-0.0.30"
@@ -36,6 +37,7 @@ test "fw parse build options" {
             assert opt == "z"
             assert quiet == true
             assert fwsc == false
+            assert ram_app == false
         }
         _ => {
             assert false
@@ -45,7 +47,7 @@ test "fw parse build options" {
 
 test "fw parse --fwsc option and help" {
     match parse_fw_args(["build", "firmware.blink.entry", "--fwsc"]) {
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc, ram_app } => {
             assert entry == "firmware.blink.entry"
             assert out == "build/fw"
             assert blood == ""
@@ -53,13 +55,14 @@ test "fw parse --fwsc option and help" {
             assert opt == "2"
             assert quiet == false
             assert fwsc == true
+            assert ram_app == false
         }
         _ => {
             assert false
         }
     }
     match parse_fw_args(["build", "firmware.blink.entry", "--fwsc", "--out=out/fw", "--quiet"]) {
-        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc } => {
+        FwParse.Build { entry, out, blood, toolchain, opt, quiet, fwsc, ram_app } => {
             assert entry == "firmware.blink.entry"
             assert out == "out/fw"
             assert blood == ""
@@ -67,12 +70,14 @@ test "fw parse --fwsc option and help" {
             assert opt == "2"
             assert quiet == true
             assert fwsc == true
+            assert ram_app == false
         }
         _ => {
             assert false
         }
     }
     assert FW_USAGE.contains("--fwsc")
+    assert FW_USAGE.contains("--ram-app")
     assert FW_USAGE.contains("fw.fwsc")
 }
 
@@ -127,7 +132,7 @@ test "fw parse help and errors" {
 
 test "fw rewrite pads wasm structs and shifts indices" {
     let src = "source_filename = \"blood\"\ntarget datalayout = \"e-m:e-p:32:32-i64:64-i128:128-n32:64-S128\"\ntarget triple = \"wasm32-unknown-unknown\"\n%S_x = type { { ptr, i64 }, i32 }\n@x = hidden global { ptr, i64 } zeroinitializer, align 8\n@e = external hidden thread_local global ptr, align 8\ndefine i32 @f(ptr %p) {\n  %a = insertvalue { ptr, i64 } poison, ptr %p, 0\n  %b = insertvalue { ptr, i64 } %a, i64 7, 1\n  %c = extractvalue { ptr, i64 } %b, 1\n  %d = getelementptr inbounds { ptr, i64 }, ptr %p, i32 0, i32 1\n  %e2 = getelementptr inbounds i8, ptr %p, i32 16\n  %t = call ptr @llvm.threadlocal.address.p0(ptr @e)\n  ret i32 0\n}\nattributes #0 = { nounwind \"target-cpu\"=\"generic\" \"target-features\"=\"+simd128\" }\n"
-    let got: str = rewrite_ir(src)?
+    let got: str = rewrite_ir_mode(src, false)?
     assert got.contains("target datalayout = \"e-m:e-p:32:32-i1:32-i64:32-f64:32-n8:16:32-a:0:32-S32\"")
     assert got.contains("target triple = \"pi32v2-unknown-unknown-elf\"")
     assert got.contains("%S_x = type {{ptr, i32, i64}, i32, i32}")
@@ -145,21 +150,21 @@ test "fw rewrite pads wasm structs and shifts indices" {
 
 test "fw rewrite covers nested and trailing padding and rejects vectors" {
     let src = "target triple = \"wasm32-unknown-unknown\"\n%a = type { i8, i64 }\n%b = type { [3 x i64], ptr }\n%c = type { i8, [3 x i64] }\n%d = type { ptr, i64, ptr, i64, ptr }\n"
-    let got: str = rewrite_ir(src)?
+    let got: str = rewrite_ir_mode(src, false)?
     assert got.contains("%a = type {i8, [7 x i8], i64}")
     assert got.contains("%b = type {[3 x i64], ptr, i32}")
     assert got.contains("%c = type {i8, [7 x i8], [3 x i64]}")
     assert got.contains("%d = type {ptr, i32, i64, ptr, i32, i64, ptr, i32}")
-    let vok: str = rewrite_ir("target triple = \"wasm32-unknown-unknown\"\n%v = type <4 x i32>\n")?
+    let vok: str = rewrite_ir_mode("target triple = \"wasm32-unknown-unknown\"\n%v = type <4 x i32>\n", false)?
     assert vok.contains("%v = type <4 x i32>")
     let bad = "target triple = \"wasm32-unknown-unknown\"\n%v = type (i32) -> i32\n"
-    let res: Result<str, IrError> = try { rewrite_ir(bad)? }
+    let res: Result<str, IrError> = try { rewrite_ir_mode(bad, false)? }
     match res {
         .Ok(_) => { assert false }
         .Err(_) => {}
     }
     let bad2 = "target triple = \"wasm32-unknown-unknown\"\n%v = type { i32, mystery }\n"
-    let res2: Result<str, IrError> = try { rewrite_ir(bad2)? }
+    let res2: Result<str, IrError> = try { rewrite_ir_mode(bad2, false)? }
     match res2 {
         .Ok(_) => { assert false }
         .Err(_) => {}
@@ -168,8 +173,86 @@ test "fw rewrite covers nested and trailing padding and rejects vectors" {
 
 test "fw rewrite pads explicit struct constants" {
     let src = "target triple = \"wasm32-unknown-unknown\"\n@x = hidden constant { ptr, i64 } { ptr null, i64 3 }, align 8\n@arr = hidden constant [2 x { i8, i64 }] [{ i8, i64 } { i8 1, i64 10 }, { i8, i64 } { i8 2, i64 20 }]\n@z = hidden global { ptr, i64 } zeroinitializer, align 8\n"
-    let got: str = rewrite_ir(src)?
+    let got: str = rewrite_ir_mode(src, false)?
     assert got.contains("@x = hidden constant {ptr, i32, i64} { ptr null, i32 0, i64 3 }, align 8")
     assert got.contains("[2 x {i8, [7 x i8], i64}] [{i8, [7 x i8], i64} { i8 1, [7 x i8] zeroinitializer, i64 10 }, {i8, [7 x i8], i64} { i8 2, [7 x i8] zeroinitializer, i64 20 }]")
     assert got.contains("@z = hidden global {ptr, i32, i64} zeroinitializer, align 8")
+}
+
+test "fw ram app trailer and wrap format follow spec 11.8" {
+    let body: [u8; 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8]
+    assert ram_app_crc16(body) == 0x31C3u16
+    let t: [u8; 8] = ram_app_trailer(body)
+    assert t[0] == 65u8 && t[1] == 80u8 && t[2] == 80u8 && t[3] == 49u8 // "APP1"
+    assert t[4] == 0xC3u8 && t[5] == 0x31u8 // CRC16 little endian
+    assert t[6] == 1u8 // FM-1
+    assert t[7] == 1u8 // format 1
+    let w_opt: Option<Vec<u8>> = wrap_ram_app(body)
+    let w: Vec<u8> = match w_opt {
+        .Some(v) => v
+        .None => { assert false; Vec.new<u8>() }
+    }
+    assert w.len() == 17u64
+    assert valid_ram_app(w.view_of())
+    // magic/trailer placement: last 8 bytes
+    assert w[9u64] == 65u8 && w[10u64] == 80u8 && w[11u64] == 80u8 && w[12u64] == 49u8
+    assert w[13u64] == 0xC3u8 && w[14u64] == 0x31u8 && w[15u64] == 1u8 && w[16u64] == 1u8
+    assert !valid_ram_app(body)
+}
+
+test "fw ram app size limits and validation" {
+    let min_body: [u8; 8] = [0u8; 8]
+    assert wrap_ram_app(min_body) is .Some(_)
+    let too_small: [u8; 7] = [0u8; 7]
+    assert wrap_ram_app(too_small) is .None
+    let max_body_len: u64 = RAM_APP_MAX - 8u64
+    let max_body: Vec<u8> = Vec.filled<u8>(max_body_len, 0u8)
+    let max_opt = wrap_ram_app(max_body.view_of())
+    let max_w: Vec<u8> = match max_opt {
+        .Some(v) => v
+        .None => { assert false; Vec.new<u8>() }
+    }
+    assert max_w.len() == RAM_APP_MAX
+    assert valid_ram_app(max_w.view_of())
+    let over_body: Vec<u8> = Vec.filled<u8>(max_body_len + 1u64, 0u8)
+    assert wrap_ram_app(over_body.view_of()) is .None
+    // corrupt magic, CRC, board and format must fail validation
+    let w_opt2: Option<Vec<u8>> = wrap_ram_app(min_body)
+    let w2: Vec<u8> = match w_opt2 {
+        .Some(v) => v
+        .None => { assert false; Vec.new<u8>() }
+    }
+    assert valid_ram_app(w2.view_of())
+    let good: Vec<u8> = w2.clone()
+    w2[8u64] = 66u8
+    assert !valid_ram_app(w2.view_of())
+    let w3: Vec<u8> = good.clone()
+    w3[12u64] = 49u8
+    assert !valid_ram_app(w3.view_of())
+    let w4: Vec<u8> = good.clone()
+    w4[14u64] = 2u8
+    assert !valid_ram_app(w4.view_of())
+    let w5: Vec<u8> = good.clone()
+    w5[15u64] = 2u8
+    assert !valid_ram_app(w5.view_of())
+    let w6: Vec<u8> = good.clone()
+    w6[12u64] = 1u8
+    assert !valid_ram_app(w6.view_of())
+    assert !valid_ram_app(good[0..8u64])
+}
+
+test "fw parse --ram-app and conflicting options" {
+    match parse_fw_args(["build", "lofi.main_ram.entry", "--ram-app", "--out=build/lofi/ram"]) {
+        FwParse.Build { entry, out, ram_app, fwsc, .. } => {
+            assert entry == "lofi.main_ram.entry"
+            assert out == "build/lofi/ram"
+            assert ram_app == true
+            assert fwsc == false
+        }
+        _ => { assert false }
+    }
+    match parse_fw_args(["build", "lofi.main_ram.entry", "--ram-app", "--fwsc"]) {
+        FwParse.Usage { message } => { assert message.contains("--ram-app") }
+        _ => { assert false }
+    }
 }

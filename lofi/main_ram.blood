@@ -1,0 +1,506 @@
+namespace lofi.main_ram
+
+// RAM-app firmware entry for step 4 of docs/firmware/README.md.
+//
+// Same playable lofi instrument as lofi.main (27 keys, 7 encoders, panel
+// buttons, main + GLO pages, three engines, TRS/USB MIDI, USB audio, safe
+// boot/watchdog), but built as an m-bootloader RAM app (SPEC 11.8) and
+// without `fw.store`:
+//
+// - Never imports or calls fw.store/fw.flash; all preset slots stay empty so
+//   only the 24 built-in presets (8 per engine) are available.
+// - SAVE is intercepted: it does not request a flash save and shows
+//   "SAVE: UNAVAILABLE" (rendered by lofi.ram_ui) with status 0xE0.
+// - Diagnostics use the same 48-word map at 0x01C55400; store_status stays 0
+//   and preset_count is 8 (built-ins for the current engine).
+// - Safe state lives at 0x01C7FD40 in the RAM slot tail (outside the image,
+//   stack and fixed windows), and Blood's trap mailbox is relocated to
+//   0x01C7FD70 by fm1_ram.ld, because the RAM stack/heap layout cannot also
+//   preserve the flash build's low-gap safe state / mailbox addresses. The
+//   boot-count / crash / watchdog / download logic is still fw.safe's pure
+//   logic and P33 hooks.
+
+const DIAG_BASE: u32 = 0x01C55400u32
+const DIAG_BLOCKS: u32 = 0x01C55400u32
+const DIAG_WORST_REFILL: u32 = 0x01C55404u32
+const DIAG_WORST_ENGINE: u32 = 0x01C55408u32
+const DIAG_LAST_REFILL: u32 = 0x01C5540Cu32
+const DIAG_ENABLE_CYCLE: u32 = 0x01C55410u32
+const DIAG_PEAK_VOICES: u32 = 0x01C55414u32
+const DIAG_POT: u32 = 0x01C55418u32
+const DIAG_LAST_NOTE: u32 = 0x01C5541Cu32
+const DIAG_STATUS: u32 = 0x01C55420u32
+const DIAG_PRESET: u32 = 0x01C55424u32
+const DIAG_VOICES: u32 = 0x01C55428u32
+const DIAG_HELD: u32 = 0x01C5542Cu32
+const DIAG_MACROS: u32 = 0x01C55430u32
+const DIAG_STORE_STATUS: u32 = 0x01C5544Cu32
+const DIAG_STORE_SEQ: u32 = 0x01C55450u32
+const DIAG_PRESET_COUNT: u32 = 0x01C55454u32
+const DIAG_MODE_FLAGS: u32 = 0x01C55458u32
+const DIAG_CHORD_CFG: u32 = 0x01C5545Cu32
+const DIAG_DRONE_BARS: u32 = 0x01C55460u32
+const DIAG_MIDI_CHANNEL: u32 = 0x01C55464u32
+const DIAG_TUNING_CENTS: u32 = 0x01C55468u32
+const DIAG_MIDI_BYTES: u32 = 0x01C5546Cu32
+const DIAG_MIDI_BPM: u32 = 0x01C55470u32
+const DIAG_DRONE_LOOPS: u32 = 0x01C55474u32
+const DIAG_BED_TYPE: u32 = 0x01C55478u32
+const DIAG_PAGE: u32 = 0x01C5547Cu32
+const DIAG_BAR: u32 = 0x01C55480u32
+const DIAG_BEAT100: u32 = 0x01C55484u32
+const DIAG_ENGINE: u32 = 0x01C55488u32
+const DIAG_VARIANT: u32 = 0x01C5548Cu32
+const DIAG_USB_FLAGS: u32 = 0x01C55490u32
+const DIAG_USB_FRAMES: u32 = 0x01C55494u32
+const DIAG_USB_PACKETS: u32 = 0x01C55498u32
+const DIAG_USB_OVERRUNS: u32 = 0x01C5549Cu32
+const DIAG_USB_UNDERRUNS: u32 = 0x01C554A0u32
+const DIAG_USB_MIDI_RX: u32 = 0x01C554A4u32
+const DIAG_USB_MIDI_TX: u32 = 0x01C554A8u32
+const DIAG_USB_SLIP: u32 = 0x01C554ACu32
+const DIAG_USB_RATE: u32 = 0x01C554B0u32
+const DIAG_USB_CTRL: u32 = 0x01C554B4u32
+const DIAG_USB_FIFO: u32 = 0x01C554B8u32
+const DIAG_USB_MIDI_PKTS: u32 = 0x01C554BCu32
+const DIAG_WORDS: u32 = 48u32
+
+// RAM build retained safe state / trap mailbox (see fm1_ram.ld).
+const RAM_SAFE_ADDR: u32 = 0x01C7FD40u32
+const RAM_TRAP_MAILBOX: u32 = 0x01C7FD70u32
+
+const CORE_DBG_CON: u32 = 0x01EEE344u32
+const CORE_CYCLES_LO: u32 = 0x01EEE218u32
+
+const UI_REFRESH_BLOCKS: u64 = 16u64
+const POT_SCAN_MASK: u32 = 63u32
+
+fn clear_diag() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < DIAG_WORDS {
+        fw.mmio.poke32(DIAG_BASE + i * 4u32, 0u32)
+        i += 1u32
+    }
+}
+
+fn write_diag(
+    core: lofi.core.Core,
+    usb: fw.usb.Usb,
+    worst_refill: u32,
+    worst_engine: u32,
+    last_refill: u32,
+    enable_cycle: u32,
+    peak_voices: u32,
+) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(DIAG_BLOCKS, core.blocks.to_u32())
+    fw.mmio.poke32(DIAG_WORST_REFILL, worst_refill)
+    fw.mmio.poke32(DIAG_WORST_ENGINE, worst_engine)
+    fw.mmio.poke32(DIAG_LAST_REFILL, last_refill)
+    fw.mmio.poke32(DIAG_ENABLE_CYCLE, enable_cycle)
+    fw.mmio.poke32(DIAG_PEAK_VOICES, peak_voices)
+    fw.mmio.poke32(DIAG_POT, core.pot)
+    fw.mmio.poke32(DIAG_LAST_NOTE, core.last_note.to_u32())
+    fw.mmio.poke32(DIAG_STATUS, core.status)
+    fw.mmio.poke32(DIAG_PRESET, core.preset_index)
+    fw.mmio.poke32(DIAG_VOICES, core.voice_count().to_u32())
+    fw.mmio.poke32(DIAG_HELD, core.held_count().to_u32())
+    let i: u32 = 0u32
+    while i < 7u32 {
+        let v: f32 = core.macro_value(i.to_u8())
+        let pct: u32 = (v * 100.0f32 + 0.5f32).to_u32()
+        fw.mmio.poke32(DIAG_MACROS + i * 4u32, pct)
+        i += 1u32
+    }
+    fw.mmio.poke32(DIAG_STORE_STATUS, 0u32)
+    fw.mmio.poke32(DIAG_STORE_SEQ, 0u32)
+    fw.mmio.poke32(DIAG_PRESET_COUNT, core.preset_count())
+    let mut_flags: u32 = 0u32
+    if core.hold { mut_flags = mut_flags | 1u32 }
+    if core.chord_enabled { mut_flags = mut_flags | 2u32 }
+    if core.drone { mut_flags = mut_flags | 4u32 }
+    if core.engine.repeatable { mut_flags = mut_flags | 8u32 }
+    if core.clock_follow { mut_flags = mut_flags | 16u32 }
+    if core.pad_learn { mut_flags = mut_flags | 32u32 }
+    if core.velocity_follow { mut_flags = mut_flags | 64u32 }
+    fw.mmio.poke32(DIAG_MODE_FLAGS, mut_flags)
+    fw.mmio.poke32(DIAG_CHORD_CFG, core.chord_type.to_u32() | (core.chord_scale.to_u32() << 8u32))
+    fw.mmio.poke32(DIAG_DRONE_BARS, core.drone_bars)
+    fw.mmio.poke32(DIAG_MIDI_CHANNEL, core.midi_channel.to_u32())
+    let cents_i: i32 = (core.tuning_cents + 0.5f32).to_i32()
+    fw.mmio.poke32(DIAG_TUNING_CENTS, cents_i.to_u32())
+    fw.mmio.poke32(DIAG_MIDI_BYTES, core.midi_bytes)
+    let bpm100: u32 = (core.engine.bpm * 100.0f32 + 0.5f32).to_u32()
+    fw.mmio.poke32(DIAG_MIDI_BPM, bpm100)
+    fw.mmio.poke32(DIAG_DRONE_LOOPS, core.drone_loops)
+    fw.mmio.poke32(DIAG_BED_TYPE, core.bed_type.to_u32())
+    fw.mmio.poke32(DIAG_PAGE, core.page.to_u32())
+    fw.mmio.poke32(DIAG_BAR, core.engine.bar)
+    let b100: u32 = (core.engine.beat * 100.0f32 + 0.5f32).to_u32()
+    fw.mmio.poke32(DIAG_BEAT100, b100)
+    fw.mmio.poke32(DIAG_ENGINE, core.engine_kind_index().to_u32())
+    fw.mmio.poke32(DIAG_VARIANT, core.variant.to_u32())
+    let mut_flags: u32 = 0u32
+    if usb.configured { mut_flags = mut_flags | 1u32 }
+    if usb.audio_active { mut_flags = mut_flags | 2u32 }
+    if usb.audio_armed { mut_flags = mut_flags | 4u32 }
+    if usb.audio_started { mut_flags = mut_flags | 8u32 }
+    fw.mmio.poke32(DIAG_USB_FLAGS, mut_flags)
+    fw.mmio.poke32(DIAG_USB_FRAMES, usb.frames_sent)
+    fw.mmio.poke32(DIAG_USB_PACKETS, usb.packets_sent)
+    fw.mmio.poke32(DIAG_USB_OVERRUNS, usb.overruns)
+    fw.mmio.poke32(DIAG_USB_UNDERRUNS, usb.underruns)
+    fw.mmio.poke32(DIAG_USB_MIDI_RX, usb.midi_rx_bytes)
+    fw.mmio.poke32(DIAG_USB_MIDI_TX, usb.midi_tx_bytes)
+    fw.mmio.poke32(DIAG_USB_SLIP, usb.slip_extra)
+    fw.mmio.poke32(DIAG_USB_RATE, usb.sample_rate)
+    fw.mmio.poke32(DIAG_USB_CTRL, usb.ctl_requests)
+    fw.mmio.poke32(DIAG_USB_FIFO, usb.fifo_frames)
+    fw.mmio.poke32(DIAG_USB_MIDI_PKTS, usb.midi_rx_packets)
+}
+
+// RAM-local retained safe state (same 48-byte format as fw.safe.State).
+
+fn load_ram_state() -> Option<fw.safe.State> needs { fw.mmio.Mmio } {
+    let bytes: [u8; 48] = [0u8; 48]
+    let i: u32 = 0u32
+    while i < 48u32 {
+        bytes[i.to_u64()] = fw.mmio.peek8(RAM_SAFE_ADDR + i)
+        i += 1u32
+    }
+    fw.safe.decode_state(bytes)
+}
+
+fn save_ram_state(s: fw.safe.State) needs { fw.mmio.Mmio } {
+    let bytes: [u8; 48] = [0u8; 48]
+    let _ = fw.safe.encode_state(s, mut bytes)
+    let i: u32 = 0u32
+    while i < 48u32 {
+        fw.mmio.poke8(RAM_SAFE_ADDR + i, bytes[i.to_u64()])
+        i += 1u32
+    }
+}
+
+fn clear_ram_state() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 48u32 {
+        fw.mmio.poke8(RAM_SAFE_ADDR + i, 0u8)
+        i += 1u32
+    }
+}
+
+fn begin_ram(keys: u64) -> fw.safe.Plan needs { fw.mmio.Mmio } {
+    let prev: Option<fw.safe.State> = load_ram_state()
+    let cause: u8 = fw.safe.read_reset_cause()
+    let t0: u32 = fw.mmio.peek32(RAM_TRAP_MAILBOX)
+    let t1: u32 = fw.mmio.peek32(RAM_TRAP_MAILBOX + 4u32)
+    let t2: u32 = fw.mmio.peek32(RAM_TRAP_MAILBOX + 8u32)
+    let i: u32 = 0u32
+    while i < 4u32 {
+        fw.mmio.poke32(RAM_TRAP_MAILBOX + i * 4u32, 0u32)
+        i += 1u32
+    }
+    let plan: fw.safe.Plan = fw.safe.plan_boot(prev, cause, keys, t0, t1, t2)
+    save_ram_state(plan.state)
+    plan
+}
+
+fn mark_success_ram() needs { fw.mmio.Mmio } {
+    let prev: Option<fw.safe.State> = load_ram_state()
+    let base: fw.safe.State = match prev {
+        .Some(p) => p
+        .None => fw.safe.State.empty()
+    }
+    save_ram_state(fw.safe.mark_success_state(base))
+}
+
+@overflow(wrap)
+fn write_half(mut usb: fw.usb.Usb, addr: u32, left: [f32], right: [f32]) needs { fw.mmio.Mmio } {
+    let push: bool = usb.audio_push_begin(128u32)
+    let i: u32 = 0u32
+    while i < fw.audio.AUDIO_FRAMES {
+        let li: u64 = i.to_u64()
+        let lw: u32 = lofi.pcm.pcm24_word(left[li])
+        let rw: u32 = lofi.pcm.pcm24_word(right[li])
+        fw.audio.write_frame(addr, i, lw, rw)
+        if push {
+            usb.push_pcm_frame(lw, rw)
+        }
+        i += 1u32
+    }
+}
+
+fn render_half(
+    mut core: lofi.core.Core,
+    mut usb: fw.usb.Usb,
+    addr: u32,
+    mut left: [f32],
+    mut right: [f32],
+) -> (u32, u32) needs { fw.mmio.Mmio } {
+    let t0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    core.render_block_front(mut left, mut right)
+    usb.poll()
+    core.render_block_back(mut left, mut right)
+    let t1: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    write_half(mut usb, addr, left, right)
+    let t2: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    (t1.wrapping_sub(t0), t2.wrapping_sub(t0))
+}
+
+fn apply_controls(mut core: lofi.core.Core, mut p: fw.panel.Panel, applied: u64) -> u64 {
+    let c: u64 = 0u64
+    while c < 41u64 {
+        let bit: u64 = 1u64 << c
+        let now_down: bool = (p.keys & bit) != 0u64
+        let was_down: bool = (applied & bit) != 0u64
+        if now_down != was_down {
+            let cu: u8 = c.to_u8()
+            if fw.panel.is_note_key(cu) {
+                let note: u8 = fw.panel.note_of_control(cu)
+                if now_down {
+                    let _ = core.note_on(note)
+                } else {
+                    let _ = core.note_off(note)
+                }
+            } else if now_down {
+                if cu == lofi.core.BTN_SAVE {
+                    // RAM build: no flash store. Show unavailable and never
+                    // set save_requested or touch user preset slots.
+                    core.preset_browse = false
+                    core.save_requested = false
+                    core.status = lofi.ram_ui.STATUS_SAVE_UNAVAILABLE
+                } else {
+                    core.button(cu)
+                }
+            }
+        }
+        c += 1u64
+    }
+    let e: u8 = 0u8
+    while e < 7u8 {
+        let clicks: i32 = p.take_encoder_clicks(e)
+        if clicks != 0i32 {
+            core.encoder(e, clicks)
+        }
+        e += 1u8
+    }
+    p.keys
+}
+
+fn poll_midi(mut core: lofi.core.Core, mut midi: fw.midi.Midi, mut usb: fw.usb.Usb) needs { fw.mmio.Mmio } {
+    let guard: u32 = 0u32
+    while guard < 128u32 {
+        if midi.poll_byte() is .Some(b) {
+            core.midi_byte(b)
+        } else {
+            break
+        }
+        guard += 1u32
+    }
+    let ug: u32 = 0u32
+    while ug < 128u32 {
+        if usb.pop_midi_byte() is .Some(b) {
+            core.midi_byte(b)
+        } else {
+            break
+        }
+        ug += 1u32
+    }
+}
+
+fn sync_usb_status(mut core: lofi.core.Core, usb: fw.usb.Usb) {
+    core.set_usb_status(lofi.core.UsbStatus {
+        configured: usb.configured
+        audio_active: usb.audio_active
+        audio_armed: usb.audio_armed
+        sample_rate: usb.sample_rate
+        midi_rx_bytes: usb.midi_rx_bytes
+        midi_tx_bytes: usb.midi_tx_bytes
+        audio_frames: usb.frames_sent
+        slip_extra: usb.slip_extra
+        overruns: usb.overruns
+        underruns: usb.underruns
+        fifo_frames: usb.fifo_frames
+        ctl_requests: usb.ctl_requests
+    })
+}
+
+/// Safe / Download screen loop: screen + panel only, no audio, no store.
+fn run_safe_screen(state: fw.safe.State, download: bool) needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < DIAG_WORDS {
+        fw.mmio.poke32(DIAG_BASE + i * 4u32, 0u32)
+        i += 1u32
+    }
+    if download {
+        fw.mmio.poke32(DIAG_STATUS, 0x101u32)
+    } else {
+        fw.mmio.poke32(DIAG_STATUS, 0x100u32)
+    }
+    fw.mmio.poke32(DIAG_PRESET, state.boot_count)
+
+    fw.screen.init_fast()
+    fw.screen.backlight(true)
+    let p: fw.panel.Panel = fw.panel.Panel.new()
+    p.scan(0u32)
+    let prev_keys: u64 = p.keys
+    let last_feed: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    let chunk: u32 = 0u32
+    let drawing: bool = true
+    while true {
+        p.scan(0u32)
+        if drawing {
+            let top: u32 = chunk * lofi.ui.CHUNK_ROWS
+            lofi.ui.render_safe_chunk(
+                fw.screen.STRIP_BASE,
+                top,
+                state.boot_count,
+                state.last_reset_cause,
+                state.crash_kind,
+                state.crash_detail,
+                state.crash_pc,
+                state.trap_kind,
+                state.trap_expr,
+                state.trap_fn,
+                download,
+            )
+            fw.screen.send_pixels(fw.screen.STRIP_BASE, lofi.ui.CHUNK_BYTES)
+            chunk += 1u32
+            if chunk >= lofi.ui.CHUNK_COUNT {
+                drawing = false
+                if download {
+                    fw.safe.request_download_mode()
+                }
+            }
+        }
+        last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(CORE_CYCLES_LO))
+        let play_down: bool = (p.keys & (1u64 << 12u64)) != 0u64
+        let was_play: bool = (prev_keys & (1u64 << 12u64)) != 0u64
+        if play_down && !was_play {
+            if !download {
+                clear_ram_state()
+            }
+            fw.safe.soft_reset()
+        }
+        prev_keys = p.keys
+    }
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        let dbg: u32 = fw.mmio.peek32(CORE_DBG_CON)
+        fw.mmio.poke32(CORE_DBG_CON, dbg | 7u32)
+
+        // run-ram may start us on the ROM's active watchdog; stop it first,
+        // then use the same early safe decision as the flash build.
+        fw.safe.stop_watchdog()
+        let boot_panel: fw.panel.Panel = fw.panel.Panel.new()
+        boot_panel.scan(0u32)
+        let plan: fw.safe.Plan = begin_ram(boot_panel.keys)
+        fw.safe.arm_watchdog()
+        fw.safe.feed_watchdog()
+        if plan.action is .Safe {
+            run_safe_screen(plan.state, false)
+            return 0u8
+        }
+        if plan.action is .Download {
+            run_safe_screen(plan.state, true)
+            return 0u8
+        }
+
+        clear_diag()
+
+        let core: lofi.core.Core = lofi.core.Core.new()
+        core.init(lofi.core.firmware_config())
+        let pot0: u16 = fw.panel.read_pot()
+        core.set_pot(pot0.to_u32())
+
+        let p: fw.panel.Panel = fw.panel.Panel.new()
+        let left: [f32; 128] = [0.0f32; 128]
+        let right: [f32; 128] = [0.0f32; 128]
+        let audio: fw.audio.Audio = fw.audio.Audio.new()
+
+        fw.screen.init_fast()
+        fw.screen.backlight(true)
+        let midi: fw.midi.Midi = fw.midi.Midi.new()
+        midi.init()
+        let usb: fw.usb.Usb = fw.usb.Usb.new()
+        usb.init()
+        poll_midi(mut core, mut midi, mut usb)
+
+        p.scan(0u32)
+        let applied: u64 = apply_controls(mut core, mut p, 0u64)
+
+        let worst_refill: u32 = 0u32
+        let worst_engine: u32 = 0u32
+        let last_refill: u32 = 0u32
+        let peak_voices: u32 = 0u32
+
+        let r0: (u32, u32) = render_half(mut core, mut usb, audio.base, mut left, mut right)
+        if r0.0 > worst_engine { worst_engine = r0.0 }
+        if r0.1 > worst_refill { worst_refill = r0.1 }
+        last_refill = r0.1
+        let r1: (u32, u32) = render_half(mut core, mut usb, audio.base + audio.half_bytes(), mut left, mut right)
+        if r1.0 > worst_engine { worst_engine = r1.0 }
+        if r1.1 > worst_refill { worst_refill = r1.1 }
+        last_refill = r1.1
+        audio.setup()
+        let enable_cycle: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+        audio.enable()
+        sync_usb_status(mut core, usb)
+        write_diag(core, usb, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices)
+
+        let drawing: bool = false
+        let chunk: u32 = 0u32
+        let next_frame_block: u64 = 0u64
+        let marked_success: bool = false
+        let last_feed: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+
+        while true {
+            usb.poll()
+            sync_usb_status(mut core, usb)
+            p.scan(0u32)
+            if (p.scans & POT_SCAN_MASK) == 0u32 {
+                let pot: u16 = fw.panel.read_pot()
+                core.set_pot(pot.to_u32())
+            }
+            last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(CORE_CYCLES_LO))
+            if audio.next_half() is .Some(addr) {
+                let tref0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+                usb.poll()
+                poll_midi(mut core, mut midi, mut usb)
+                let applied_now: u64 = apply_controls(mut core, mut p, applied)
+                applied = applied_now
+                let res: (u32, u32) = render_half(mut core, mut usb, addr, mut left, mut right)
+                let tref1: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+                let full_refill: u32 = tref1.wrapping_sub(tref0)
+                last_refill = full_refill
+                if res.0 > worst_engine { worst_engine = res.0 }
+                if full_refill > worst_refill { worst_refill = full_refill }
+                let vc: u32 = core.voice_count().to_u32()
+                if vc > peak_voices { peak_voices = vc }
+                sync_usb_status(mut core, usb)
+                write_diag(core, usb, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices)
+            } else if drawing {
+                let top: u32 = chunk * lofi.ui.CHUNK_ROWS
+                lofi.ram_ui.render_chunk(fw.screen.STRIP_BASE, top, core)
+                fw.screen.send_pixels(fw.screen.STRIP_BASE, lofi.ui.CHUNK_BYTES)
+                chunk += 1u32
+                if chunk >= lofi.ui.CHUNK_COUNT {
+                    drawing = false
+                    next_frame_block = core.blocks + UI_REFRESH_BLOCKS
+                    if !marked_success {
+                        mark_success_ram()
+                        marked_success = true
+                    }
+                }
+            } else if core.blocks >= next_frame_block {
+                fw.screen.begin_frame()
+                chunk = 0u32
+                drawing = true
+            }
+        }
+    }
+    0u8
+}

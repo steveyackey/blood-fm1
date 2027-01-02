@@ -1,0 +1,112 @@
+// RAM-app UI wrapper. Reuses lofi.ui for the whole frame, then overlays a
+// clear "SAVE: UNAVAILABLE" footer when the RAM build intercepts SAVE (there
+// is no flash store module in a RAM app). Pure drawing code, no allocation.
+
+namespace lofi.ram_ui
+
+pub const STATUS_SAVE_UNAVAILABLE: u32 = 0xE0u32
+
+const KEY_BG: u32 = 0x18E3u32
+const WARN: u32 = 0xF800u32
+const CHUNK_ROWS: u32 = 8u32
+
+fn put_pixel(addr: u32, top: u32, x: u32, y: u32, color: u32) needs { fw.mmio.Mmio } {
+    if x >= fw.screen.WIDTH || y < top || y >= top + CHUNK_ROWS {
+        return
+    }
+    let row: u32 = y - top
+    let word_index: u32 = row * 120u32 + (x >> 1u32)
+    let at: u32 = addr + word_index * 4u32
+    let word: u32 = fw.mmio.peek32(at)
+    let c: u32 = fw.screen.swap16(color)
+    let next: u32 = if (x & 1u32) == 0u32 {
+        (word & 0xFFFF0000u32) | c
+    } else {
+        (word & 0x0000FFFFu32) | (c << 16u32)
+    }
+    fw.mmio.poke32(at, next)
+}
+
+fn fill_rect(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    if y >= top + CHUNK_ROWS || y + h <= top || x >= fw.screen.WIDTH {
+        return
+    }
+    let yy: u32 = y
+    while yy < y + h {
+        if yy >= top && yy < top + CHUNK_ROWS {
+            let xx: u32 = x
+            while xx < x + w && xx < fw.screen.WIDTH {
+                put_pixel(addr, top, xx, yy, color)
+                xx += 1u32
+            }
+        }
+        yy += 1u32
+    }
+}
+
+fn draw_glyph(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    gi: u8,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    let bottom: u32 = y + lofi.font.GLYPH_H
+    if y >= top + CHUNK_ROWS || bottom <= top || gi == lofi.font.UNKNOWN {
+        return
+    }
+    let row: u32 = 0u32
+    while row < lofi.font.GLYPH_H {
+        let py: u32 = y + row
+        if py >= top && py < top + CHUNK_ROWS {
+            let col: u32 = 0u32
+            while col < lofi.font.GLYPH_W {
+                if lofi.font.glyph_is_pixel(gi, col, row) {
+                    put_pixel(addr, top, x + col, py, color)
+                }
+                col += 1u32
+            }
+        }
+        row += 1u32
+    }
+}
+
+fn draw_text(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    text: str,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    if y >= top + CHUNK_ROWS || y + lofi.font.GLYPH_H <= top {
+        return
+    }
+    let cx: u32 = x
+    let i: u64 = 0u64
+    while i < text.len() {
+        let gi: u8 = lofi.font.glyph_index(text.byte(i))
+        if gi != lofi.font.UNKNOWN {
+            draw_glyph(addr, top, cx, y, gi, color)
+        }
+        cx += 6u32
+        i += 1u64
+    }
+}
+
+pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
+    lofi.ui.render_chunk(addr, top, c)
+    if c.status == STATUS_SAVE_UNAVAILABLE && (top == 216u32 || top == 224u32) {
+        fill_rect(addr, top, 0u32, 218u32, 240u32, 14u32, KEY_BG)
+        draw_text(addr, top, 8u32, 222u32, "SAVE: UNAVAILABLE", WARN)
+    }
+}
