@@ -1,5 +1,7 @@
 # firmware: Blood-built FM-1 firmware
 
+What we plan to build with it is in [docs/firmware](../docs/firmware/README.md).
+
 Firmware here is written in **Blood** and built for the FM-1's pi32v2 CPU by
 `fm1 fw build`, which is itself Blood code (`emulator/fw.blood`). Blood cannot
 target pi32v2 directly yet, so the build uses Blood's LLVM IR output:

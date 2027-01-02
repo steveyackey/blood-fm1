@@ -5,7 +5,8 @@ emulator and custom firmware, managed with
 [blood-nix](https://github.com/steveyackey/blood-nix).
 
 All packages are placeholders for now. The plan for the emulator is in
-[docs/emulator](docs/emulator/README.md).
+[docs/emulator](docs/emulator/README.md). The plan for our own firmware is in
+[docs/firmware](docs/firmware/README.md).
 
 | Package | Contents |
 | --- | --- |
