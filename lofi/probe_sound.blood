@@ -1,0 +1,179 @@
+namespace lofi.probe_sound
+
+// Firmware probe for the generic `sound` package (not part of lofi.main).
+// Instantiates `sound.Engine`, configures pad/keys/grain variants, bed kinds
+// and all seven macros, pushes timestamped events, and renders 128-frame
+// blocks as two 64-frame halves (the firmware split used by lofi.main). It
+// writes a deterministic 24-bit PCM checksum per stage to RAM at 0x01C5F000
+// so `sound/check_fw_symbols.sh` can verify the linked ELF is free of
+// double/soft-float helpers and allocator symbols and that the probe ran.
+//
+// DIAG layout (u32):
+//   +0  magic 0x534E4450 ("SNDP")
+//   +4  1 once rendering finished
+//   +8  total frames rendered
+//  +12  pad stage checksum
+//  +16  keys stage checksum (EP/BELL/CHOIR)
+//  +20  grain stage checksum (VOX/STRINGS/GLASS/AIR)
+//  +24  bed stage checksum (VINYL/RAIN/HISS/ROOM/WIND)
+//  +28  voices active at end of keys stage
+
+const DIAG: u32 = 0x01C5F000u32
+const DIAG_MAGIC: u32 = 0x534E4450u32
+
+@inline
+fn q_pcm(s: f32) -> u32 {
+    let x: f32 = if s > 1.0f32 {
+        1.0f32
+    } else if s < -1.0f32 {
+        -1.0f32
+    } else {
+        s
+    }
+    let v: i32 = (x * 8388607.0f32).to_i32()
+    v.to_u32() & 0x00FFFFFFu32
+}
+
+@inline
+@overflow(wrap)
+fn fold(acc_in: u32, v: u32) -> u32 {
+    acc_in * 1664525u32 + v + 1013904223u32
+}
+
+@inline
+@overflow(wrap)
+fn fold_frame(acc_in: u32, l: f32, r: f32) -> u32 {
+    fold(fold(acc_in, q_pcm(l)), q_pcm(r))
+}
+
+/// Render `blocks` 128-frame blocks as two 64-frame halves each, folding the
+/// PCM output into `acc`. Returns (acc, frames rendered).
+fn render_blocks(mut e: sound.Engine, blocks: u32, acc_in: u32) -> (u32, u64) {
+    let acc: u32 = acc_in
+    let frames: u64 = 0u64
+    let left: [f32; 64] = [0.0f32; 64]
+    let right: [f32; 64] = [0.0f32; 64]
+    let b: u32 = 0u32
+    while b < blocks {
+        let n1: u64 = e.render(mut left, mut right)
+        let i: u64 = 0u64
+        while i < n1 {
+            acc = fold_frame(acc, left[i], right[i])
+            i += 1u64
+        }
+        frames += n1
+        let n2: u64 = e.render(mut left, mut right)
+        let j: u64 = 0u64
+        while j < n2 {
+            acc = fold_frame(acc, left[j], right[j])
+            j += 1u64
+        }
+        frames += n2
+        b += 1u32
+    }
+    (acc, frames)
+}
+
+fn publish(off: u32, v: u32) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(DIAG + off, v)
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        let e: sound.Engine = sound.Engine.new()
+        e.init(sound.Config {
+            sample_rate: sound.SAMPLE_RATE
+            repeatable: true
+            seed: 20270102u64
+        })
+        // Exercise all macro paths reached by init/events, including the
+        // tape cutoff (was std.f32.exp/f64) and tone (was std.f32.exp2).
+        e.set_macro(sound.MACRO_TONE, 0.63f32)
+        e.set_macro(sound.MACRO_MOVEMENT, 0.71f32)
+        e.set_macro(sound.MACRO_ATTACK, 0.25f32)
+        e.set_macro(sound.MACRO_RELEASE, 0.45f32)
+        e.set_macro(sound.MACRO_TAPE, 0.82f32)
+        e.set_macro(sound.MACRO_SPACE, 0.55f32)
+        e.set_macro(sound.MACRO_BED, 0.9f32)
+        e.set_bed_kind(sound.BED_RAIN)
+
+        // Pad: events drive Engine.render's apply_event -> set_macro/note_on/
+        // note_off paths sample-accurately.
+        let _ = e.push_event(sound.Event.clock(0u64, 0u32, 0.0f32, 120.0f32))
+        let _ = e.push_event(sound.Event.note_on(0u64, 0u32, 0.0f32, 60u8))
+        let _ = e.push_event(sound.Event.macro(32u64, 0u32, 0.5f32, sound.MACRO_TONE, 0.38f32))
+        let _ = e.push_event(sound.Event.macro(96u64, 0u32, 1.0f32, sound.MACRO_TAPE, 0.35f32))
+        let _ = e.push_event(sound.Event.note_off(160u64, 0u32, 2.0f32, 60u8))
+        let pr: (u32, u64) = render_blocks(mut e, 4u32, 0x11111111u32)
+        let pad_acc: u32 = pr.0
+        let mut_frames: u64 = pr.1
+        publish(12u32, pad_acc)
+        publish(8u32, mut_frames.to_u32())
+
+        // Keys: all three variants through the shared stereo effects chain.
+        e.set_kind(.Keys)
+        let kacc: u32 = 0x22222222u32
+        let kv: u8 = 0u8
+        while kv < sound.KEYS_VARIANT_COUNT {
+            e.set_variant(kv)
+            let _ = e.note_on(60u8)
+            let _ = e.note_on(64u8)
+            let kr: (u32, u64) = render_blocks(mut e, 2u32, kacc)
+            kacc = kr.0
+            mut_frames += kr.1
+            let _ = e.note_off(60u8)
+            let _ = e.note_off(64u8)
+            let kr2: (u32, u64) = render_blocks(mut e, 1u32, kacc)
+            kacc = kr2.0
+            mut_frames += kr2.1
+            kv += 1u8
+        }
+        publish(16u32, kacc)
+        publish(28u32, e.voice_count().to_u32())
+
+        // Grain: all four baked flash loop variants.
+        e.set_kind(.Grain)
+        let gacc: u32 = 0x33333333u32
+        let gv: u8 = 0u8
+        while gv < sound.GRAIN_VARIANT_COUNT {
+            e.set_variant(gv)
+            let _ = e.note_on(57u8)
+            let gr: (u32, u64) = render_blocks(mut e, 2u32, gacc)
+            gacc = gr.0
+            mut_frames += gr.1
+            let _ = e.note_off(57u8)
+            let gr2: (u32, u64) = render_blocks(mut e, 1u32, gacc)
+            gacc = gr2.0
+            mut_frames += gr2.1
+            gv += 1u8
+        }
+        publish(20u32, gacc)
+
+        // Bed: all five noise kinds with dry bypass on/off.
+        e.set_kind(.Pad)
+        e.set_dry(true)
+        let bacc: u32 = 0x44444444u32
+        let bk: u8 = 0u8
+        while bk < sound.BED_KIND_COUNT {
+            e.set_bed_kind(bk)
+            e.set_dry(bk == 0u8)
+            let br: (u32, u64) = render_blocks(mut e, 1u32, bacc)
+            bacc = br.0
+            mut_frames += br.1
+            bk += 1u8
+        }
+        publish(24u32, bacc)
+        publish(8u32, mut_frames.to_u32())
+        publish(0u32, DIAG_MAGIC)
+        publish(4u32, 1u32)
+        fw.mmio.barrier()
+        // Idle forever like a real firmware entry so the linked image has no
+        // export-exit cleanup path.
+        while true {
+            fw.mmio.barrier()
+        }
+    }
+    0u8
+}

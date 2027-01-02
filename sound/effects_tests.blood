@@ -21,6 +21,24 @@ priv fn fx_hi_energy(amt: f32) -> f32 {
     e
 }
 
+test "ring delay index uses u32 interpolation" {
+    let buf: [f32; 1024] = [0.0f32; 1024]
+    for i in 0..1024u64 {
+        buf[i] = i.to_f32()
+    }
+    // write=10, delay=2.5 -> floor 2, frac 0.5; i0=(10+1024-2)&1023=8,
+    // i1=7 -> buf[8] + (buf[7]-buf[8])*0.5 = 7.5.
+    let v: f32 = read_ring(buf, 10u64, 2.5f32, 1023u64)
+    assert fx_diff(v, 7.5f32) < 0.0001f32
+    // Delay is clamped below at 1: i0=9, i1=8, frac=0 -> buf[9] = 9.0.
+    let v1: f32 = read_ring(buf, 10u64, 0.25f32, 1023u64)
+    assert fx_diff(v1, 9.0f32) < 0.0001f32
+    // Wrap around index 0: write=1, delay=3 -> i0=(1+1024-3)&1023=1022,
+    // i1=1021, frac=0 -> buf[1022] = 1022.0.
+    let v2: f32 = read_ring(buf, 1u64, 3.0f32, 1023u64)
+    assert fx_diff(v2, 1022.0f32) < 0.0001f32
+}
+
 test "chorus creates stereo spread and stays finite" {
     let c = Chorus.new()
     c.configure(0.7f32, 44100.0f32)
@@ -42,6 +60,18 @@ test "chorus creates stereo spread and stays finite" {
 }
 
 test "tape drive lowpass and hiss behave" {
+    // Tape cutoff uses pure-f32 exp2; lp_alpha matches previous std.f32.exp
+    // values at 44.1 kHz (amount 0, default 0.45, 1).
+    let tc0 = Tape.new()
+    tc0.configure(0.0f32, 44100.0f32)
+    assert fx_diff(tc0.lp_alpha, 0.853894f32) < 0.0001f32
+    let tc1 = Tape.new()
+    tc1.configure(0.45f32, 44100.0f32)
+    assert fx_diff(tc1.lp_alpha, 0.620310f32) < 0.0001f32
+    let tc2 = Tape.new()
+    tc2.configure(1.0f32, 44100.0f32)
+    assert fx_diff(tc2.lp_alpha, 0.342039f32) < 0.0001f32
+
     // Zero input: amount 0 is silent, amount high has hiss.
     let t0 = Tape.new()
     t0.configure(0.0f32, 44100.0f32)

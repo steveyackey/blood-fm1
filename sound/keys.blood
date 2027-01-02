@@ -10,8 +10,8 @@
 //   KEYS_CHOIR - detuned formant wavetable pair with integer-table vibrato
 // Tone maps to the shared engine low-pass (and EP/bell brightness); Movement
 // sets choir detune/vibrato and drives the shared chorus; Attack/Release are
-// envelopes. Start functions take a precomputed frequency so the firmware
-// path uses lofi.math.note_hz instead of libm.
+// envelopes. Start functions take a precomputed frequency so callers use
+// sound.note_to_hz/exp2_f32 (or lofi.math.note_hz) instead of libm.
 
 namespace sound
 

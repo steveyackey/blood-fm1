@@ -3,14 +3,15 @@
 Step 1 of the custom firmware plan ([`docs/firmware/README.md`](../docs/firmware/README.md)).
 `caps: []`, single-precision `f32` only (no `f64`), deterministic, no
 allocation after `Engine.init`, and no hardware access. The same package runs
-on the host and is intended to run on the FM-1 once `fw/` exists.
+on the host and links cleanly into FM-1 firmware with no double/soft-float or
+allocator helpers (verified by `check_fw_symbols.sh` on `pi32v2`).
 
 ## Layout
 
 | File | Holds |
 | --- | --- |
 | `types.blood` | `Event`, `EventKind`, `Config`, seven macro indices, `DEFAULT_MACROS` |
-| `dsp.blood` | `clamp`, finite sanitizing, `soft_sat` / `soft_limit`, cheap LFO sine, polyBLEP saw/pulse, note-to-Hz, seeded RNG and phase derivation |
+| `dsp.blood` | `clamp`, finite sanitizing, deterministic table-based `exp2_f32`, `soft_sat` / `soft_limit`, cheap LFO sine, polyBLEP saw/pulse, note-to-Hz, seeded RNG and phase derivation |
 | `pool.blood` | host-owned `VoicePool` (12 slots), deterministic allocation and oldest-voice stealing |
 | `pad.blood` | `PadVoice`: three detuned band-limited saws, resonant TPT low-pass, slow ADSR envelope |
 | `keys.blood` | `KeysVoice`: fixed-point wavetable electric piano (EP), inharmonic additive bells (BELL) and detuned formant-table tape choir (CHOIR) |
@@ -18,9 +19,10 @@ on the host and is intended to run on the FM-1 once `fw/` exists.
 | `grain.blood` | `GrainVoice`: two overlapping windowed grains per note reading flash loops forward/reverse with seeded respawns |
 | `grain_data.blood` | Generated flash loops: four seamless 8192-sample f32 loops VOX/STRINGS/GLASS/AIR (from `gen_grain_samples.py`) |
 | `gen_grain_samples.py`, `gen_keys_waves.py` | Deterministic generators for the baked tables (`--check` verifies committed output) |
-| `effects.blood` | `Chorus` (three-phase stereo), `Tape` (drive, wow, flutter, low-pass, hiss), `Reverb` (four delay lines, 64 KiB) |
+| `effects.blood` | `Chorus` (three-phase stereo), `Tape` (drive, wow, flutter, low-pass, hiss), `Reverb` (four delay lines, 64 KiB); pure-f32 table `exp2` cutoff and `u32` ring indices |
 | `engine.blood` | `Engine` interface, timestamped event queue, musical position, dry bypass, output limiter |
 | `bed.blood` | `Bed` noise/texture source: VINYL, RAIN, HISS, ROOM, WIND; seeded xorshift32, fixed state, wet-only |
+| `check_fw_symbols.sh` | Builds `lofi.probe_sound.entry` + `fw.demo_sound_pad.entry` with `fm1 fw build`, checks linked `pi32v2` ELF symbols, and runs the probe in the emulator |
 
 ## API
 
@@ -121,6 +123,14 @@ let frames = e.render(mut left_block, mut right_block) // stereo f32 slices, equ
   injection and stereo output. Line lengths 1931/2417/3163/4027 samples
   (43.8/54.8/71.7/91.3 ms at 44.1 kHz). `Space` controls wet mix and decay
   (RT60 roughly 2–4 s), output is summed with tape dry.
+- **Deterministic single-precision math**: `dsp.exp2_f32` is a 65-entry
+  `2^(i/64)` table with linear interpolation and exact power-of-two scaling
+  (clamped to `[-16, 16]`, relative error ~1e-5). It replaces
+  `std.f32.exp2`/`exp` in note/pad/engine/tape tuning and has no f64 slow
+  path. Delay ring interpolation converts `delay` with `f32.to_u32()` and uses
+  `u32` indices; the chorus tap loop uses a `u32` counter so no
+  `f32<->u64` compiler-rt helpers (`__fixunssfdi`, `__floatundisf`) or
+  double-precision helpers are linked.
 
 ## Host renderer
 
@@ -149,10 +159,10 @@ Metrics from the current render (engine metrics before WAV quantization):
 
 | File | Frames | Duration | Peak | RMS | Stereo width (diff/rms) | Non-silent |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pad_four_chords_44100.wav` | 758,520 | 17.2 s | 0.5204 (-5.67 dBFS) | 0.1168 (-18.65 dBFS) | 0.333 | 99.99% |
-| `pad_four_chords_44100_dry.wav` | 758,520 | 17.2 s | 0.5904 (-4.58 dBFS) | 0.1261 (-17.98 dBFS) | 0.0 (mono) | 99.98% |
-| `pad_four_chords_44118.wav` | 758,821 | 17.2 s | 0.5223 (-5.64 dBFS) | 0.1170 (-18.64 dBFS) | 0.332 | 99.99% |
-| `pad_four_chords_44118_dry.wav` | 758,821 | 17.2 s | 0.5920 (-4.55 dBFS) | 0.1262 (-17.98 dBFS) | 0.0 (mono) | 99.98% |
+| `pad_four_chords_44100.wav` | 758,520 | 17.2 s | 0.5217 (-5.65 dBFS) | 0.1167 (-18.66 dBFS) | 0.333 | 99.996% |
+| `pad_four_chords_44100_dry.wav` | 758,520 | 17.2 s | 0.5968 (-4.48 dBFS) | 0.1261 (-17.99 dBFS) | 0.0 (mono) | 99.98% |
+| `pad_four_chords_44118.wav` | 758,821 | 17.2 s | 0.5158 (-5.75 dBFS) | 0.1170 (-18.64 dBFS) | 0.332 | 99.996% |
+| `pad_four_chords_44118_dry.wav` | 758,821 | 17.2 s | 0.5985 (-4.46 dBFS) | 0.1262 (-17.98 dBFS) | 0.0 (mono) | 99.98% |
 
 ## Budgets and estimates
 
@@ -167,7 +177,7 @@ the linked firmware.
 | Tape delay lines | 2 × 1024 × 4 B = 8,192 B (8 KiB) | fixed arrays |
 | `Engine` state | **about 96 KiB** (80 KiB delay lines + voices 768 B + pool ~0.4 KiB + 64 events ~2 KiB + scalar/effect state ~1.5 KiB) | 400 KB RAM limit including stacks and delay lines; leaves >300 KB. Place `Engine` in static/BSS on device (95 KiB stack local is for host only) |
 | Heap allocation after `init` | **0 bytes** | Budget: none after startup |
-| Double-precision helpers | **0** (`sound/` has no `f64`; only `f32` arithmetic, `std.f32.exp2`/`exp` for note/kb changes, and host-only metrics use `f32` too) | Budget: none in linked program; verify on device that `exp2`/`exp` link single-precision helpers only |
+| Double/soft-float helpers | **0**: `sound/` non-test sources are `f32`/integer only; `exp2_f32` replaces `std.f32.exp2`/`exp`; delay indices and chorus taps are `u32`; verified in the linked `pi32v2` ELF by `check_fw_symbols.sh` | Budget: none in linked program (no `__*df*`/`__*sf*`, `std.f32` helpers or allocator symbols) |
 | Worst 12-voice block, estimated | **~85–110k instructions per 64 frames** (~18–24% of a 64-frame block at 320 MHz) | 35% budget = ~162k instructions at 320 MHz (~464k cycles/64 frames), so roughly 1.5–1.9× headroom; near the ~77.5k trial target |
 
 Breakdown of the estimate per 64 frames (12 active voices): pad voices
@@ -185,11 +195,12 @@ deciding.
 
 `blood test sound` / `blood test sound_render` cover:
 
-- `dsp_tests.blood`: clamp/finite/soft limiter, LFO, polyBLEP, note Hz, RNG,
-  seed phase determinism.
+- `dsp_tests.blood`: clamp/finite/soft limiter, `exp2_f32` reference values
+  and edge cases, LFO, polyBLEP, note Hz, RNG, seed phase determinism.
 - `pool_tests.blood`: allocation, free-slot reuse, deterministic oldest
   stealing, note-off release, reset.
-- `effects_tests.blood`: chorus stereo spread/finite, tape silence/hiss/
+- `effects_tests.blood`: u32 ring interpolation, tape cutoff `lp_alpha`
+  reference values, chorus stereo spread/finite, tape silence/hiss/
   low-pass/drive bounds, reverb decaying stereo tail, full dry bypass with no
   tail.
 - `engine_tests.blood`: sorted timestamped events and exact sample timing,
@@ -230,17 +241,59 @@ the linked firmware (see `lofi/README.md` and `docs/firmware/lofi.md`):
 - Firmware `.bin` `214,260 B`, `.fwsc` `234,516 B`; baked tables `147,712 B`
   live in flash `.rodata`, not RAM. ELF has no double/soft-float helpers and
   no allocator symbols; `Engine`/`Core` state + stack estimate ~219 KB < 400 KB.
-- `sound.Engine` still carries the host-side `std.f32.exp`/exp2 path in
-  `Tape.configure`/`PadVoice.set_tone`; the `lofi` firmware uses its local
-  f32-only render path (`lofi.fx`, `lofi.math`, `lofi.core`) and does not link
-  those helpers.
+- `sound.Engine` is firmware-safe: the former `std.f32.exp`/`std.f32.exp2`,
+  `f32<->u64` ring conversions and `u64->f32` chorus tap conversion are gone
+  (see Firmware safety below). The `lofi` firmware still uses its local
+  f32-only render path (`lofi.fx`, `lofi.math`, `lofi.core`) for byte-identical
+  parity; it no longer needs the workaround.
+
+## Firmware safety (single-precision, no allocator)
+
+Audit and replacements in `sound/`:
+
+- `std.f32.exp` in `Tape.configure` and `std.f32.exp2` in `note_to_hz`,
+  `PadVoice.set_tone` and `engine_tone_alpha` -> `dsp.exp2_f32` (table +
+  linear interpolation; pure f32, deterministic, clamped `[-16, 16]`).
+- `effects.read_ring` `f32.to_u64()` / `u64.to_f32()` -> `u32` conversions and
+  ring indices (removes `__fixunssfdi` / `__floatundisf`).
+- Chorus tap loop `u64.to_f32()` -> `u32` loop counter (removes the last
+  `__floatundisf`).
+- Remaining `std.f32.*` calls are `is_finite`, `max`, `min` and `floor`, which
+  lower inline/no helper on `pi32v2`. Non-test `sound/*.blood` has no `f64`
+  type and no allocation/`Vec`/`String` path.
+
+Probe and linked-symbol proof (`sound/check_fw_symbols.sh`):
+
+```sh
+nix develop -c sh -c 'FM1=/tmp/fm1-sound sh sound/check_fw_symbols.sh'
+```
+
+- Builds `lofi.probe_sound.entry` (`lofi/probe_sound.blood`): `sound.Engine`
+  with repeatable config, all seven macros, all bed kinds, pad/keys/three
+  variants/grain/four variants, timestamped `Clock`/`NoteOn`/`NoteOff`/`Macro`
+  events, dry/wet, 128-frame blocks rendered as two 64-frame halves (3,840
+  frames). It writes 24-bit PCM checksums to `0x01C5F000`
+  (`frames=3840`, `pad=3b86d5ce`, `keys=cdcf3245`, `grain=7b48d47a`,
+  `bed=11d20f34`, `active_voices=6`).
+- Also builds existing `fw.demo_sound_pad.entry` directly against
+  `sound.Engine`.
+- `pi32v2-nm` confirms both ELFs contain no double/soft-float helpers
+  (`__adddf3`, `__muldf3`, `__subdf3`, `__divdf3`, `__addsf3`, `__mulsf3`,
+  `__divsf3`, `__extendsfdf2`, `__truncdfsf2`, `__fix*`, `__float*`,
+  `__*sf2`, `std.f32*`) and no allocator/export-cleanup symbols
+  (`malloc`, `calloc`, `realloc`, `free`, `__blood_wasm_alloc`,
+  `__blood_wasm_free`, `__blood_arena_foreign_exit`, `__blood_arena_restore`).
+- `blood test sound lofi lofi_render` passes (73 tests); lofi parity hashes
+  are unchanged (`79fff44f...`, `3bed1a69...`, `cff751b5...`, `c97f160c...`).
 
 ## Remaining work
 
 - Real-hardware verification of the step 8 keys/grain timing, especially
   flash cache misses for the 128 KiB grain table; emulator cycle counts do not
   include flash cache misses yet.
-- Remove the local `lofi.fx`/`lofi.math` workaround once `sound` exposes an
-  f32-only init/render/tape-configure path and u32 delay indices.
+- Optional cleanup: `lofi.core` still keeps its local `lofi.fx`/`lofi.math`
+  render path (the historical workaround). `sound.Engine` is now firmware-safe
+  and can replace it, but migrating would need re-validating the existing WAV
+  parity hashes; the local path was left untouched to keep them byte-identical.
 - Optional: more grain source loops / per-grain stereo panning, runtime
   variant selection UI, and hardware-verified flash sample loading.

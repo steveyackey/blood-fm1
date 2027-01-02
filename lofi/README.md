@@ -16,13 +16,14 @@ startup, and runs the same code on the host and the FM-1.
 | --- | --- |
 | `preset.blood` | Eight built-in presets per engine (24 total: pad, keys, grain), variant mapping, 16 user slots (`USER 01`..`USER 16`) storing engine/variant/macros/dry, macro names, fixed ASCII name helper |
 | `core.blood` | Pure `Core`: `sound.Engine` + Bed/keys/grain state, engine switch/variant, init/reset, macros, presets, note/chord/hold/drone routing, MIDI byte parser and clock follow, pad map/learn, GLO settings/tuning, save request, event queue, block render, scope/peak/diagnostics values |
-| `fx.blood` | Local f32-only chorus/tape processing and tape configure over `sound` effect structs with u32 delay indices |
-| `math.blood` | Deterministic single-precision `exp2`, `note_hz` (65-entry table + interpolation) |
+| `fx.blood` | Local f32-only chorus/tape processing and tape configure over `sound` effect structs with u32 delay indices (historical workaround kept for byte-identical parity; `sound` is now f32-only too) |
+| `math.blood` | Deterministic single-precision `exp2`, `note_hz` (65-entry table + interpolation; same table now lives in `sound.exp2_f32`) |
 | `pcm.blood` | Sign-extended 24-bit ALNK word conversion and 16-bit WAV sample conversion shared with `lofi_render` |
 | `font.blood` | 5×7 bitmap font (A–Z, 0–9, space, `- . : /`) |
 | `ui.blood` | 240×240 ST7789 UI in 240×8-pixel chunks, plus safe/download screen chunks |
 | `main.blood` | `lofi.main.entry` (`@export("fw_entry")`): safe boot plan/watchdog, store load/save, panel scan, ALNK0 halves, UI scheduler, diagnostics |
 | `probe_store.blood`, `probe_safe.blood` | Small emulator test firmware entries (`lofi.probe_store.entry`, `lofi.probe_safe.entry`) used only by `emulator_step5_check.sh` |
+| `probe_sound.blood` | Firmware probe (`lofi.probe_sound.entry`) driving `sound.Engine` directly through pad/keys/grain/bed/macros/events in 128-frame blocks as 64-frame halves; used by `sound/check_fw_symbols.sh` to prove the generic `sound` package links with no double/soft-float or allocator helpers |
 | `core_tests.blood`, `font_tests.blood`, `pcm_tests.blood` | Host tests for the pure modules |
 | `parity_check.sh` | Step 5 device/host parity script (105 blocks) |
 | `step7_parity_check.sh` | Step 7 device/host parity script (progression + MIDI + clock + GLO repeatable) |
@@ -305,27 +306,34 @@ only used before audio/screen initialization, and retained safe state was
 moved to low RAM (`0x01C1F000`) precisely because that transient overlaps
 `0x01C516AC..0x01C66558` in the fixed DMA/scratch window.
 
-### Single-precision workaround for `sound`
+### Single-precision `sound` and the historical `lofi` workaround
 
-`sound` currently cannot be linked into a firmware without double-precision
-helpers: `Engine.init`/`Engine.set_macro` call `Tape.configure`, and
-`Engine.render`'s event path references `Engine.set_macro`; `Tape.configure`
-uses `std.f32.exp`, whose subnormal cold path calls `std.f64.exp` and pulls
-compiler-rt `__adddf3`/`__muldf3`/`__extendsfdf2`/`__truncdfsf2`. Also
-`sound.effects.read_ring` converts `f32.to_u64()`/`u64.to_f32()`, lowering to
-`__fixunssfdi`/`__floatundisf`, and `__fixunssfdi` itself pulls double helpers.
+**Resolved in `sound`**: the generic `sound.Engine`/effects path is now
+pure single-precision and firmware-safe. Originally `Tape.configure` used
+`std.f32.exp` (whose subnormal cold path calls `std.f64.exp` and pulls
+`__adddf3`/`__muldf3`/`__extendsfdf2`/`__truncdfsf2`),
+`note_to_hz`/`PadVoice.set_tone`/`engine_tone_alpha` used `std.f32.exp2`,
+`sound.effects.read_ring` converted `f32.to_u64()`/`u64.to_f32()`
+(`__fixunssfdi`/`__floatundisf`), and the chorus tap loop converted
+`u64.to_f32()` (`__floatundisf`). `sound` now uses deterministic table-based
+`dsp.exp2_f32`, `u32` ring indices/conversions and a `u32` chorus tap counter.
+`sound/check_fw_symbols.sh` builds `lofi.probe_sound.entry` (all
+engines/macros/bed/events, 3,840 frames in 64-frame halves) and the existing
+`fw.demo_sound_pad.entry`, runs the probe, and verifies with `pi32v2-nm` that
+both linked ELFs contain no double/soft-float helpers, no `std.f32` helpers
+and no allocator/export-cleanup symbols. Probe checksums: `pad=3b86d5ce`,
+`keys=cdcf3245`, `grain=7b48d47a`, `bed=11d20f34`.
 
-Exact need in `sound`: a pure-f32 `std.f32.exp`/`Tape.configure` path with no
-f64 cold branch, and u32 delay indices/conversions in `effects.blood` (or a
-single-precision `Engine` init/render path). Local workaround in `lofi`:
-`Core` keeps `sound.Engine` state and uses `sound`'s `PadVoice.next`,
-`Chorus`, `Tape`, `Reverb`, `VoicePool`, RNG, `PadVoice.release` and
-`sound.soft_limit`, but implements engine init/set-macro/render in
-`lofi.core`; `lofi.fx` uses u32 delay indices for chorus/tape; `lofi.math`
-uses a table-based f32 `exp2` instead of `std.f32.exp2`; `fw.store` stores
-macros as u16 fixed point rather than bitcasting f32. The local render
-matches `sound.Engine.render` closely (dry and wet host tests compare it to
-`sound.Engine`); the final linked ELF has no soft-float helper symbols.
+**Historical local workaround kept in `lofi`**: `Core` keeps `sound.Engine`
+state and uses `sound`'s `PadVoice.next`, `Chorus`/`Tape`/`Reverb`,
+`VoicePool`, RNG, `PadVoice.release` and `sound.soft_limit`, but still
+implements engine init/set-macro/render in `lofi.core`; `lofi.fx` uses u32
+delay indices for chorus/tape; `lofi.math` uses a table-based f32 `exp2`
+instead of `std.f32.exp2`; `fw.store` stores macros as u16 fixed point rather
+than bitcasting f32. The local render matches `sound.Engine.render` closely
+(dry and wet host tests compare it to `sound.Engine`). It is left untouched so
+the existing device/host parity hashes stay byte-identical; `sound.Engine`
+can now be called directly in firmware (see above).
 
 ## Verification
 
@@ -392,8 +400,11 @@ Commands and results from the final build (`/tmp/fm1-lofi`, `/tmp/fm1-step5`):
 - Master pot is displayed but not applied to audio yet; keys are fixed
   velocity (no velocity/pressure).
 - One main page only: EDIT/FX/ENV/LFO/GLO pages from the plan come later.
-- Local `lofi.fx`/`lofi.math` workaround should be removed once `sound`
-  exposes an f32-only init/render/tape-configure path and u32 delay indices.
+- `sound` is now f32-only and firmware-safe (no double/soft-float helpers or
+  allocation; verified by `sound/check_fw_symbols.sh` and `lofi/probe_sound`).
+  `lofi` still uses its local `lofi.fx`/`lofi.math` render path to keep the
+  existing parity hashes byte-identical; migrating `lofi.core` to call
+  `sound.Engine`/`Tape.configure` directly is optional future cleanup.
 - Nothing here has run on a real FM-1; cycle estimates are from the emulator's
   compat-240 instruction count, not hardware.
 

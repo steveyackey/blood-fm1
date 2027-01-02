@@ -70,7 +70,7 @@ pub fn PadVoice.set_tone(mut v: PadVoice, tone: f32, rate: f32) {
     let t: f32 = clamp01(tone)
     let freq: f32 = note_to_hz(v.note)
     // Roughly 200 Hz at 0 to 8 kHz at 1, with gentle high-note tracking.
-    let base: f32 = 210.0f32 * std.f32.exp2(t * 5.55f32)
+    let base: f32 = 210.0f32 * exp2_f32(t * 5.55f32)
     let track: f32 = clamp_f32(0.65f32 + 0.35f32 * (freq / 261.63f32), 0.55f32, 2.1f32)
     let max_c: f32 = rate * 0.27f32
     let cutoff: f32 = clamp_f32(base * track, 80.0f32, max_c)

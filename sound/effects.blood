@@ -13,6 +13,7 @@ const RING_MASK: u64 = 1023u64
 const REV_LEN: u64 = 4096u64
 const REV_MASK: u64 = 4095u64
 const TAU_F32: f32 = 6.2831853f32
+const LOG2_E: f32 = 1.4426950408889634f32
 
 const REV_LINE0: u64 = 1931u64
 const REV_LINE1: u64 = 2417u64
@@ -20,17 +21,22 @@ const REV_LINE2: u64 = 3163u64
 const REV_LINE3: u64 = 4027u64
 
 @inline
-fn read_ring(buf: [f32], write: u64, delay: f32, mask: u64) -> f32 {
-    let size: u64 = mask + 1u64
-    let max_d: f32 = (mask - 1u64).to_f32()
+fn read_ring(buf: [f32], write_u64: u64, delay: f32, mask_u64: u64) -> f32 {
+    // Use 32-bit ring indices/conversions: f32<->u64 lowers to compiler-rt
+    // __fixunssfdi/__floatundisf on pi32v2, which pull in double helpers.
+    // Ring lengths are <= 4096, so u32 is exact.
+    let mask: u32 = mask_u64.to_u32()
+    let size: u32 = mask + 1u32
+    let max_d: f32 = (mask - 1u32).to_f32()
     let d: f32 = clamp_f32(delay, 1.0f32, max_d)
-    let di: u64 = d.to_u64()
+    let di: u32 = d.to_u32()
     let di_f: f32 = di.to_f32()
     let frac: f32 = d - di_f
-    let i0: u64 = (write + size - di) & mask
-    let i1: u64 = (i0 + size - 1u64) & mask
-    let a: f32 = buf[i0]
-    let b: f32 = buf[i1]
+    let w: u32 = write_u64.to_u32()
+    let i0: u32 = (w + size - di) & mask
+    let i1: u32 = (i0 + size - 1u32) & mask
+    let a: f32 = buf[i0.to_u64()]
+    let b: f32 = buf[i1.to_u64()]
     a + (b - a) * frac
 }
 
@@ -108,17 +114,19 @@ pub fn Chorus.process(mut c: Chorus, in_l: f32, in_r: f32) -> (f32, f32) {
     let out_l: f32 = 0.0f32
     let out_r: f32 = 0.0f32
     // Three taps at 0, 120 and 240 degrees, spread across the stereo field.
-    for tap in 0..3u64 {
+    // u32 loop counter so `.to_f32()` uses a 32-bit conversion (u64->f32
+    // lowers to compiler-rt __floatundisf on pi32v2).
+    for tap in 0..3u32 {
         let off: f32 = tap.to_f32() * (1.0f32 / 3.0f32)
         let slow: f32 = lfo_sin(c.phase_slow + off) * c.depth_slow
         let fast: f32 = lfo_sin(c.phase_fast + off) * c.depth_fast
         let d: f32 = c.base + slow + fast
         let tl: f32 = read_ring(c.buf_l, w, d, RING_MASK)
         let tr: f32 = read_ring(c.buf_r, w, d, RING_MASK)
-        if tap == 0u64 {
+        if tap == 0u32 {
             out_l += 0.50f32 * tl
             out_r += 0.20f32 * tr
-        } else if tap == 1u64 {
+        } else if tap == 1u32 {
             out_l += 0.20f32 * tl
             out_r += 0.50f32 * tr
         } else {
@@ -206,9 +214,9 @@ pub fn Tape.configure(mut t: Tape, amount: f32, rate: f32) {
     t.wow_inc = 0.55f32 / rate
     t.flut_inc1 = 6.1f32 / rate
     t.flut_inc2 = 10.7f32 / rate
-    let fc_raw: f32 = 13500.0f32 * std.f32.exp2(-2.2f32 * a)
+    let fc_raw: f32 = 13500.0f32 * exp2_f32(-2.2f32 * a)
     let fc: f32 = clamp_f32(fc_raw, 1200.0f32, std.f32.min(18000.0f32, rate * 0.42f32))
-    t.lp_alpha = 1.0f32 - std.f32.exp(-TAU_F32 * fc / rate)
+    t.lp_alpha = 1.0f32 - exp2_f32((-TAU_F32 * fc / rate) * LOG2_E)
     t.hiss = 0.013f32 * a
 }
 

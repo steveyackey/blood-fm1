@@ -220,9 +220,11 @@ per-session JSON summaries (`step7_*.json`).
   velocity mode) are global runtime settings, not part of the 16 stored user
   presets.
 - `lofi.main` still uses the local f32-only `lofi.fx`/`lofi.math` render path
-  (plus `sound.Bed` and `sound.PadVoice.next`) to keep the linked firmware
-  free of double-precision helpers; changing `sound.Engine`/`Tape.configure`
-  itself to be f32-only remains future cleanup.
+  (plus `sound.Bed` and `sound.PadVoice.next`) to keep the existing parity
+  hashes byte-identical. `sound.Engine`/`Tape.configure` itself is now
+  f32-only and firmware-safe (proven by `sound/check_fw_symbols.sh` with
+  `lofi.probe_sound.entry`); simplifying `lofi.core` to call it directly is
+  optional future cleanup.
 
 
 ## Step 8: `keys`, `grain`, engine switching and presets
@@ -261,9 +263,11 @@ per-session JSON summaries (`step7_*.json`).
 - **Shared engine state**: `sound.Engine` now carries `keys_voices[12]`,
   `grain_voices[12]`, fixed kind/variant fields and the two one-pole tone
   filter states. `lofi.core` uses the same structs through the local f32-only
-  render path (`lofi.fx`/`lofi.math`) so the linked ELF still has no
-  double/soft-float helpers. `sound.EngineKind` (`Pad`, `Keys`, `Grain`) and
-  helpers `engine_kind_index/of/name` are shared by host and device.
+  render path (`lofi.fx`/`lofi.math`) to keep parity hashes unchanged; the
+  generic `sound` path itself is now f32-only/firmware-safe too (see
+  "Single-precision `sound` engine" below). `sound.EngineKind` (`Pad`, `Keys`,
+  `Grain`) and helpers `engine_kind_index/of/name` are shared by host and
+  device.
 - **Engine switching**: OCT-/OCT+ cycle engines; switching clears the voice
   pool and input bits, resets the tone filter and loads built-in preset 0 of
   the new engine. Notes never overlap across engines.
@@ -368,6 +372,45 @@ Artifacts under `build/lofi/` (gitignored): `step8_keys_{ep,bell,choir}.wav`,
 - Step 8 presets are fixed built-ins; editing macros/variant and saving goes
   through the existing 16 user slots (engine/variant stored). Pad/keys/grain
   presets share the same seven macro knobs.
+
+### Single-precision `sound` engine on firmware (workaround resolved)
+
+The generic `sound` package no longer needs the local `lofi.fx`/`lofi.math`
+workaround to link cleanly on `pi32v2`:
+
+- Replaced `std.f32.exp` (`Tape.configure`) and `std.f32.exp2`
+  (`note_to_hz`, `PadVoice.set_tone`, `engine_tone_alpha`) with deterministic
+  table-based `sound.exp2_f32` (pure f32, clamped `[-16, 16]`, ~1e-5 relative
+  error).
+- `sound.effects.read_ring` now uses `u32` delay conversions and ring indices
+  (removes `__fixunssfdi`/`__floatundisf`); the chorus tap loop uses a `u32`
+  counter (removes `u64->f32` `__floatundisf`).
+- Non-test `sound/*.blood` has no `f64` and no allocation path; remaining
+  `std.f32.is_finite`/`max`/`min`/`floor` lower inline without helpers.
+
+Evidence (`sound/check_fw_symbols.sh` with release `/tmp/fm1-sound` built from
+this tree):
+
+- `lofi/probe_sound.blood` (`lofi.probe_sound.entry`) instantiates
+  `sound.Engine`, configures repeatable config, all seven macros, all bed
+  kinds, pad/keys (EP/BELL/CHOIR), grain (VOX/STRINGS/GLASS/AIR), timestamped
+  `Clock`/`NoteOn`/`NoteOff`/`Macro` events and dry/wet, rendering 128-frame
+  blocks as two 64-frame halves. It completed 3,840 frames and wrote PCM
+  checksums at `0x01C5F000`: `pad=3b86d5ce`, `keys=cdcf3245`,
+  `grain=7b48d47a`, `bed=11d20f34` (`active_voices=6`).
+- `pi32v2-nm` on both `lofi.probe_sound.elf` and the existing
+  `fw.demo_sound_pad.elf` (which directly uses `sound.Engine`) finds no
+  double/soft-float helpers (`__adddf3`, `__muldf3`, `__subdf3`, `__divdf3`,
+  `__addsf3`, `__mulsf3`, `__divsf3`, `__extendsfdf2`, `__truncdfsf2`,
+  `__fix*`, `__float*`, `__*sf2`, `std.f32*`) and no allocator/cleanup symbols
+  (`malloc`, `calloc`, `realloc`, `free`, `__blood_wasm_alloc`,
+  `__blood_wasm_free`, `__blood_arena_foreign_exit`, `__blood_arena_restore`).
+- `lofi` keeps its local `lofi.fx`/`lofi.math` path unchanged; the fresh
+  lofi firmware ELF still has no helper symbols and Step 5/7/8 parity hashes
+  are unchanged: `79fff44f...` (105 blocks), `3bed1a69...` (226),
+  `cff751b5...` / `c97f160c...` (181 each). Host `sound` tests include
+  `exp2_f32` reference/edge values, u32 ring interpolation and tape cutoff
+  `lp_alpha` values; `blood test sound lofi lofi_render` passes (73 tests).
 
 
 ## Step 9: USB MIDI + USB audio

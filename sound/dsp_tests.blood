@@ -50,6 +50,45 @@ test "dsp lfo and blep helpers" {
     assert dsp_near(note_to_hz(57u8), 220.0f32, 0.001f32)
 }
 
+test "dsp exp2 helper matches previous values and edges" {
+    // Exact powers of two.
+    assert exp2_f32(0.0f32) == 1.0f32
+    assert exp2_f32(1.0f32) == 2.0f32
+    assert exp2_f32(-1.0f32) == 0.5f32
+    assert exp2_f32(2.0f32) == 4.0f32
+    assert exp2_f32(10.0f32) == 1024.0f32
+    assert exp2_f32(-10.0f32) == 0.0009765625f32
+    // Fractional values stay within the table interpolation error (~1e-5
+    // relative) of true 2^x / the old std.f32.exp2/exp results.
+    assert dsp_near(exp2_f32(0.5f32), 1.41421356f32, 0.0001f32)
+    assert dsp_near(exp2_f32(-0.75f32), 0.59460356f32, 0.0001f32)
+    assert dsp_near(exp2_f32(-2.2f32), 0.21763764f32, 0.00001f32)
+    assert dsp_near(exp2_f32(5.2f32), 36.758347f32, 0.001f32)
+    assert dsp_near(exp2_f32(5.55f32), 46.850742f32, 0.001f32)
+    // Clamps and finite sanitizing.
+    assert exp2_f32(16.0f32) == 65536.0f32
+    assert exp2_f32(100.0f32) == 65536.0f32
+    assert exp2_f32(-16.0f32) == 0.0f32
+    assert exp2_f32(-100.0f32) == 0.0f32
+    assert exp2_f32(std.f32.NAN) == 1.0f32
+    // Monotone across the engine's note/tone range.
+    let prev: f32 = 0.0f32
+    let i: i32 = -80i32
+    let ok: bool = true
+    while i <= 80i32 {
+        let v: f32 = exp2_f32(i.to_f32() * 0.125f32)
+        if v < prev { ok = false }
+        prev = v
+        i += 1i32
+    }
+    assert ok
+    // note_to_hz keeps A4/octave identities and C4 value.
+    assert note_to_hz(69u8) == 440.0f32
+    assert dsp_near(note_to_hz(57u8), 220.0f32, 0.001f32)
+    assert dsp_near(note_to_hz(81u8), 880.0f32, 0.002f32)
+    assert dsp_near(note_to_hz(60u8), 261.625565f32, 0.01f32)
+}
+
 test "dsp rng and seed phases" {
     let a = Rng.new(12345u64)
     let b = Rng.new(12345u64)

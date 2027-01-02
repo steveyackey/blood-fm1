@@ -131,9 +131,9 @@ const ENG_LOG2E: f32 = 1.4426950408889634f32
 /// Engine tone low-pass coefficient shared by keys and grain (host side).
 pub fn engine_tone_alpha(tone: f32, rate: f32) -> f32 {
     let t: f32 = clamp01(tone)
-    let raw: f32 = 450.0f32 * std.f32.exp2(5.2f32 * t)
+    let raw: f32 = 450.0f32 * exp2_f32(5.2f32 * t)
     let fc: f32 = clamp_f32(raw, 120.0f32, rate * 0.42f32)
-    let e: f32 = std.f32.exp2((-ENG_TAU * fc / rate) * ENG_LOG2E)
+    let e: f32 = exp2_f32((-ENG_TAU * fc / rate) * ENG_LOG2E)
     1.0f32 - e
 }
 
