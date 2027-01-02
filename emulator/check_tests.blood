@@ -550,7 +550,8 @@ test "check gates expected silence dropouts unknown resets exceptions" {
     )
     assert partial_gate.is_empty()
 
-    // Dropouts fail even when the hash matched, with count/cycle/half.
+    // Dropouts with a full pinned hash match are faithful reference behavior
+    // (fmlarynx: 21 starved halves) and pass; without a hash match they fail.
     let drop_audio: CheckAudioInfo = evaluate_check_audio(
         info,
         "pkgprefix",
@@ -580,9 +581,38 @@ test "check gates expected silence dropouts unknown resets exceptions" {
         0u64,
         "",
     )
-    assert drop_gate.contains("audio dropouts: 21")
-    assert drop_gate.contains("last half cycle 4242")
-    assert drop_gate.contains("next half 1")
+    assert drop_gate.is_empty()
+    let drop_bad: CheckAudioInfo = evaluate_check_audio(
+        info,
+        "pkgprefix",
+        8000u64,
+        an,
+        silence.view_of(),
+        21u64,
+        4242u64,
+        1u64,
+        2u64,
+        4u64,
+        0u64,
+        false,
+    )
+    drop_bad.status = "mismatch"
+    let drop_bad_gate: str = check_gate_reasons(
+        sc,
+        drop_bad,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        0u64,
+        0u8,
+        0u64,
+        "",
+    )
+    assert drop_bad_gate.contains("audio dropouts: 21")
+    assert drop_bad_gate.contains("last half cycle 4242")
+    assert drop_bad_gate.contains("next half 1")
 
     // Unknown accesses, resets and exceptions are all explicit gate failures.
     let sample = Vec.new<str>()

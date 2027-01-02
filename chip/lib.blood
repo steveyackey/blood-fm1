@@ -344,6 +344,11 @@ pub struct Chip {
     pub hweq_pending: bool
     pub hweq_done_at: u64
     pub hweq_runs: u64
+    /// f64 section states kept beside the EQ's own words, by slot address
+    /// (the chip keeps them in a wider format than the f32 words hold).
+    pub hweq_state_addrs: Vec<u32>
+    pub hweq_state_s1: Vec<f64>
+    pub hweq_state_s2: Vec<f64>
 
     // Resampler (0x14300..0x14323).
     pub hwsrc_regs: Vec<u32>
@@ -566,6 +571,9 @@ pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
         hweq_pending: false,
         hweq_done_at: 0u64,
         hweq_runs: 0u64,
+        hweq_state_addrs: Vec.new<u32>(),
+        hweq_state_s1: Vec.new<f64>(),
+        hweq_state_s2: Vec.new<f64>(),
         hwsrc_regs: Vec.filled<u32>(9u64, 0u32),
         hwsrc_pending: false,
         hwsrc_done_at: 0u64,

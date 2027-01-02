@@ -146,6 +146,10 @@ pub struct MachineBus {
     pub compat_c1_polls: bool
     pub compat_mode: bool
     pub compat_adc_noise: u32
+    /// Compat only: fm1-emu's Machine.pending_tick: a cycle already ticked for
+    /// the next core 0 instruction (spent when run_fast returned with a tick
+    /// due), whose due events are serviced before that instruction.
+    pub compat_pending_tick: bool
     /// Reference-like icache occupancy (compat only): bits for fetched XIP
     /// and RAM instruction addresses, so block lookahead's flags_read_later
     /// bus peeks run once per instruction as in fm1-emu's fetch_at.
@@ -170,6 +174,7 @@ pub fn MachineBus.new(move chip: chip.Chip, move board: board.Board) -> MachineB
         compat_c1_polls: false,
         compat_mode: false,
         compat_adc_noise: 1u32,
+        compat_pending_tick: false,
         ref_fetched: Vec.new<u8>(),
     }
 }
@@ -192,6 +197,7 @@ pub fn MachineBus.with_watches(move chip: chip.Chip, move board: board.Board, mo
         compat_c1_polls: false,
         compat_mode: false,
         compat_adc_noise: 1u32,
+        compat_pending_tick: false,
         ref_fetched: Vec.new<u8>(),
     }
 }
@@ -859,7 +865,9 @@ fn service_chip_reset(mut m: Machine) {
             m.lock_owner = LOCK_NONE
             m.slice_used = 0u32
             m.slice_start_cycle = m.bus.chip.cycles
-            m.compat_chunk_done = 0u32
+            // Reference run_dual carries its done count across a chip reset
+            // within the same m.run(100000) call (only the 4 KiB solo rounding
+            // applies on the next release).
             m.compat_slice_len = MACHINE_CORE_SLICE
             m.last_irq1 = -1i32
             m.bus.hit = empty_watch_hit()
@@ -873,6 +881,7 @@ fn service_chip_reset(mut m: Machine) {
             m.pair_aux = cpu.empty_split_pair_pending()
             m.pair_aux1 = cpu.empty_split_pair_pending()
             m.bus.compat_adc_noise = 1u32
+            m.bus.compat_pending_tick = false
             write_boot_params(mut m)
             m.bus.sync()
         }
@@ -1248,6 +1257,22 @@ fn ref_is_branch_id(id: str) -> bool {
         || id.starts_with("bc.") || id.starts_with("bunknown.")
 }
 
+/// Whether a core 1 instruction ends a fast block in fm1-emu's block
+/// builder: control transfers, calls and predicated if-blocks (Fast::may_jump).
+fn form_may_jump(form: u16) -> bool {
+    let id: str = isa.form_id(form)
+    if id.starts_with("if.") || id.starts_with("ifs.") || id.starts_with("iff.") {
+        return true
+    }
+    if id.starts_with("goto.") || id.starts_with("gotoss") || id.starts_with("call.")
+        || id.starts_with("callns.") || id == "rts" || id == "rti" || id == "rtx"
+        || id == "rte" || id == "rthw" || id == "rtss" || id == "rtns"
+        || id == "tbb" || id == "tbh" || id.starts_with("pop.pc") || id.starts_with("pop.ret") {
+        return true
+    }
+    ref_is_branch_id(id)
+}
+
 fn ref_successors(dec: isa.Decoded, pc: u32) -> (bool, Option<u32>) {
     let id: str = isa.form_id(dec.form)
     if id.starts_with("if.") || id.starts_with("iff.") {
@@ -1400,8 +1425,24 @@ fn step_core0_compat(mut m: Machine, mut cache: cpu.DecodeCache) -> Core0Outcome
             compat_ref_prefetch(mut m.bus, pc_now)
         }
     }
-    compat_tick(mut m)
+    if m.bus.compat_pending_tick {
+        m.bus.compat_pending_tick = false
+        m.bus.chip.tick(0u64)
+        m.bus.after_tick()
+        m.apply_due_events()
+    } else {
+        compat_tick(mut m)
+    }
+    let resets_before: u32 = m.bus.chip.resets
     service_chip_reset(mut m)
+    if m.bus.chip.resets != resets_before {
+        // Reference breaks run_blocks for the reset, then the next run0 call
+        // pays the boot instruction's tick before executing it.
+        m.bus.compat_pending_tick = false
+        m.bus.chip.tick(1u64)
+        m.bus.after_tick()
+        m.apply_due_events()
+    }
     let _started: bool = m.core1_start()
     let pc0: u32 = m.cpu.pc
     if m.core1_active && m.bus.chip.paused0 {
@@ -1599,6 +1640,26 @@ fn step_core1_once(mut m: Machine, mut cache: cpu.DecodeCache) -> Core1Outcome {
     }
 }
 
+/// Static instruction slots skipped by a predicated/if jump from `from` to `to`.
+fn count_static_skips(c: chip.Chip, from_in: u32, to: u32) -> u64 {
+    let n: u64 = 0u64
+    let p: u32 = from_in
+    while p < to {
+        let lo: u32 = chip.Chip.fetch32(c, p)
+        let hi: u32 = chip.Chip.fetch32(c, p.wrapping_add(4u32))
+        let win: u64 = lo.to_u64() | (hi.to_u64() << 32u64)
+        let dec: isa.Decoded = try { isa.decode_window(win)? } catch { isa.DecodeError { .. } => {
+            return n
+        } }
+        if dec.length == 0u8 {
+            return n
+        }
+        p = p.wrapping_add(dec.length.to_u32())
+        n = n + 1u64
+    }
+    n
+}
+
 /// fm1-emu `Periph::any_pending`: any peripheral interrupt source pending
 /// (regardless of whether core 1 has it enabled). A careful construct ending
 /// while this is set makes core 1's run_fast return, where run_cpu1 checks
@@ -1632,9 +1693,13 @@ fn run_core1_slice_internal(
         return 0u64
     }
     if m.core1_idle {
-        match m.bus.chip.pending_irq_for(1u8) {
-            .Some(_) => { m.core1_idle = false }
-            .None => { return 0u64 }
+        if chip_any_pending(m.bus.chip) {
+            match m.bus.chip.pending_irq_for(1u8) {
+                .Some(_) => { m.core1_idle = false }
+                .None => { return 0u64 }
+            }
+        } else {
+            return 0u64
         }
     }
     let budget: u64 = budget_in
@@ -1648,14 +1713,20 @@ fn run_core1_slice_internal(
     let probe_sp: u32 = m.cpu1.sp
     let probe_regs: [u32; 16] = m.cpu1.regs
     let ran: u64 = 0u64
-    let probe_left: u64 = 512u64
-    let fast_run: u64 = 0u64
+    let probing: u64 = if wait_kind == WAIT_NONE { 512u64 } else { 0u64 }
+    let block_instr: u64 = 0u64
+    let block_ops: u64 = 0u64
+    let skip_debt: u64 = 0u64
+    let busy_instr: u64 = 0u64
+    let busy_limit: u64 = 256u64
+    let probe_mode: bool = probing > 0u64
     while ran < budget {
         if m.bus.chip.reset_pending || m.bus.chip.paused1 || m.core1_faulted {
             break
         }
-        let slow_now: bool = m.compat_mode && !cpu.fast_at(mut m.bus, m.cpu1.pc)
-        if m.compat_mode && probe_left == 0u64 && slow_now && fast_run > 0u64 {
+        let pair_active: bool = m.cpu1.pair_pending
+        let slow_now: bool = m.compat_mode && !pair_active && !cpu.fast_at(mut m.bus, m.cpu1.pc)
+        if m.compat_mode && !probe_mode && slow_now && busy_instr > 0u64 {
             // fm1-emu's run_fast ends its fast run before a slow instruction;
             // run_cpu1 checks the probe there before stepping the slow one.
             let same: bool = m.cpu1.pc == probe_pc && m.cpu1.sp == probe_sp
@@ -1672,15 +1743,27 @@ fn run_core1_slice_internal(
             if same {
                 break
             }
-            fast_run = 0u64
+            busy_instr = 0u64
+            let left: u64 = if budget > ran { budget - ran } else { 0u64 }
+            busy_limit = if left < 256u64 { left } else { 256u64 }
         }
+        let step_pc: u32 = m.cpu1.pc
         deliver_irq_core1(mut m)
         let careful_before: bool = m.cpu1.pair_pending
             || m.cpu1.pred_skips.len() != 0u64 || m.cpu1.rep_end != 0u32
         let o: Core1Outcome = step_core1_once(mut m, mut cache1)
+        let skip_step: bool = o.sr.taken && !form_may_jump(o.sr.form)
+            && m.cpu1.pc > step_pc.wrapping_add(o.sr.length.to_u32())
+        let skip_static: u64 = if skip_step {
+            count_static_skips(m.bus.chip, step_pc.wrapping_add(o.sr.length.to_u32()), m.cpu1.pc)
+        } else { 0u64 }
+        if skip_step {
+            skip_debt = skip_debt + skip_static
+        }
         let careful_after: bool = m.cpu1.pair_pending
             || m.cpu1.pred_skips.len() != 0u64 || m.cpu1.rep_end != 0u32
-        let careful_end: bool = careful_before && !careful_after
+        let pair_glued_end: bool = !m.cpu1.pair_pending && m.cpu1.last_pair_glued
+        let careful_end: bool = careful_before && !careful_after && !pair_glued_end
         ran += 1u64
         if o.faulted {
             break
@@ -1698,30 +1781,60 @@ fn run_core1_slice_internal(
                 m.bus.compat_c1_polls = false
                 break
             }
-            // fm1-emu's run_cpu1_in checks the way back to its start after every
-            // fast run (which ends before a slow instruction or a careful construct
-            // with an interrupt pending, or at its 256-instruction busy budget), and
-            // after each slow instruction stepped on its own.
             let check_same: bool = false
-            if probe_left > 0u64 {
-                probe_left = if probe_left > 1u64 { probe_left - 1u64 } else { 0u64 }
-                check_same = true
-                if probe_left == 0u64 {
-                    fast_run = 0u64
+            let pair_pending_now: bool = m.cpu1.pair_pending
+            if probe_mode {
+                block_instr = block_instr + 1u64
+                if !pair_active {
+                    block_ops = block_ops + 1u64
                 }
-            } else if slow_now {
-                check_same = true
-                fast_run = 0u64
+                if pair_glued_end {
+                    block_ops = block_ops + 1u64
+                }
+                block_ops = block_ops + skip_static
+                let at_probe_raw: bool = m.cpu1.pc == probe_pc
+                let probe_skipped: bool = at_probe_raw && skip_debt > 0u64
+                if probe_skipped {
+                    skip_debt = skip_debt - 1u64
+                }
+                let at_probe_pc: bool = at_probe_raw && !probe_skipped
+                if !probe_skipped && (at_probe_pc || !pair_pending_now) {
+                    let boundary: bool = at_probe_pc
+                        || slow_now || (o.sr.taken && !skip_step) || form_may_jump(o.sr.form)
+                        || block_ops >= 32u64
+                        || !cpu.fast_at(mut m.bus, m.cpu1.pc)
+                        || (careful_end && chip_any_pending(m.bus.chip))
+                    if boundary {
+                        probing = if probing > block_instr { probing - block_instr } else { 0u64 }
+                        block_instr = 0u64
+                        block_ops = 0u64
+                        skip_debt = 0u64
+                        check_same = true
+                        if probing == 0u64 {
+                            probe_mode = false
+                            busy_instr = 0u64
+                            let left: u64 = if budget > ran { budget - ran } else { 0u64 }
+                            busy_limit = if left < 256u64 { left } else { 256u64 }
+                        }
+                    }
+                }
             } else {
-                fast_run = fast_run + 1u64
-                if fast_run >= 256u64 {
+                if slow_now {
                     check_same = true
-                    fast_run = 0u64
+                    busy_instr = 0u64
+                } else {
+                    busy_instr = busy_instr + 1u64
+                    if !pair_pending_now && busy_instr >= busy_limit {
+                        check_same = true
+                        busy_instr = 0u64
+                    }
                 }
+                let left: u64 = if budget > ran { budget - ran } else { 0u64 }
+                busy_limit = if left < 256u64 { left } else { 256u64 }
             }
-            if careful_end && chip_any_pending(m.bus.chip) {
+            if careful_end && chip_any_pending(m.bus.chip) && !probe_mode {
                 check_same = true
-                fast_run = 0u64
+                busy_instr = 0u64
             }
             if check_same {
                 let same: bool = m.cpu1.pc == probe_pc && m.cpu1.sp == probe_sp
@@ -1764,9 +1877,13 @@ pub fn Machine.step_core1(mut m: Machine, mut cache1: cpu.DecodeCache) -> cpu.St
         return skipped_result(m.cpu1.pc, true)
     }
     if m.core1_idle {
-        match m.bus.chip.pending_irq_for(1u8) {
-            .Some(_) => { m.core1_idle = false }
-            .None => { return skipped_result(m.cpu1.pc, true) }
+        if chip_any_pending(m.bus.chip) {
+            match m.bus.chip.pending_irq_for(1u8) {
+                .Some(_) => { m.core1_idle = false }
+                .None => { return skipped_result(m.cpu1.pc, true) }
+            }
+        } else {
+            return skipped_result(m.cpu1.pc, true)
         }
     }
     deliver_irq_core1(mut m)
@@ -1815,6 +1932,13 @@ fn after_core0_step(mut m: Machine, mut cache1: cpu.DecodeCache, o: Core0Outcome
         if !was_active {
             // Release instruction: reference run_dual rounds the solo call's
             // done up to SOLO_CHUNK, then slices the rest of its 100,000.
+            // The release SFR write sets next_due = 0, so run_fast pre-ticks
+            // the next instruction before run_blocks breaks on cpu1_release;
+            // that tick is carried (pending) into the first slice.
+            if !o.sr.taken && !m.bus.chip.reset_pending {
+                m.bus.chip.cycles = m.bus.chip.cycles.wrapping_add(1u64)
+                m.bus.compat_pending_tick = true
+            }
             m.compat_chunk_done = m.compat_chunk_done + 1u32
             let rounded: u32 = ((m.compat_chunk_done + MACHINE_SOLO_CHUNK - 1u32)
                 / MACHINE_SOLO_CHUNK) * MACHINE_SOLO_CHUNK
@@ -1861,6 +1985,13 @@ fn after_core0_step(mut m: Machine, mut cache1: cpu.DecodeCache, o: Core0Outcome
                 m.slice_used = m.slice_used + add
                 m.compat_chunk_done = m.compat_chunk_done + add
             }
+        }
+        if m.bus.chip.reset_pending {
+            // Reference run_blocks ticks once at the top of its next iteration
+            // (servicing due events), then resets before the boot instruction.
+            m.bus.chip.tick(1u64)
+            m.bus.after_tick()
+            m.apply_due_events()
         }
         service_chip_reset(mut m)
         if m.core1_active && m.slice_used >= m.compat_slice_len {
@@ -2115,6 +2246,7 @@ pub fn append_machine_state(st: MachineState, mut out: std.bytes.Bytes) {
         out.push_u32_le(m.bus.compat_c1_cnt_reads)
         out.push_u32_le(m.compat_chunk_done)
         out.push_u32_le(m.compat_slice_len)
+        out.push_byte(if m.bus.compat_pending_tick { 1u8 } else { 0u8 })
         out.push_byte(if m.pair_aux.active { 1u8 } else { 0u8 })
         out.push_u32_le(m.pair_aux.head_pc)
         out.push_byte(m.pair_aux.pre_flags)
@@ -2308,6 +2440,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     let compat_c1_cnt_reads: u32 = 0u32
     let compat_chunk_done: u32 = 0u32
     let compat_slice_len: u32 = MACHINE_CORE_SLICE
+    let compat_pending_tick: bool = false
     let pair_aux: cpu.SplitPairPending = cpu.empty_split_pair_pending()
     let pair_aux1: cpu.SplitPairPending = cpu.empty_split_pair_pending()
     let compat_adc_noise: u32 = 1u32
@@ -2330,6 +2463,11 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
         compat_c1_cnt_reads = m_u32(mut r)?
         compat_chunk_done = m_u32(mut r)?
         compat_slice_len = m_u32(mut r)?
+        let cpt_b: u8 = m_u8(mut r)?
+        if cpt_b > 1u8 {
+            fail MachineDecodeError.Section { reason: "compat pending_tick flag is not 0 or 1" }
+        }
+        compat_pending_tick = cpt_b == 1u8
         let pa_active_b: u8 = m_u8(mut r)?
         if pa_active_b > 1u8 {
             fail MachineDecodeError.Section { reason: "pair_aux active flag is not 0 or 1" }
@@ -2430,6 +2568,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     bus.compat_c1_cnt_at = compat_c1_cnt_at
     bus.compat_c1_cnt_reads = compat_c1_cnt_reads
     bus.compat_c1_polls = false
+    bus.compat_pending_tick = compat_pending_tick
     bus.ref_fetched = ref_fetched
     let m: Machine = Machine {
         cpu: core_dec.cpu,

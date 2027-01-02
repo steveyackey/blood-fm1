@@ -52,6 +52,9 @@ pub struct Cpu {
     // write masks and flag write mask used for pair write-first-wins merge.
     // Excluded from the canonical state and hash.
     pub reg_wmask: [u32; 16]
+    /// Transient: the split pair just finished was glued (disjoint head writes
+    /// and partner reads/writes), as fm1-emu's block builder decides.
+    pub last_pair_glued: bool
     pub flag_wmask: u8
 }
 
@@ -174,6 +177,7 @@ pub fn Cpu.new(core_id: u8) -> Cpu {
         stuck_on: 0xFFFFu32,
         gap_count: 0u64,
         reg_wmask: [0u32; 16],
+        last_pair_glued: false,
         flag_wmask: 0u8,
     }
 }
@@ -211,6 +215,7 @@ pub fn Cpu.reset(mut cpu: Cpu) {
     cpu.stuck_on = 0xFFFFu32
     cpu.gap_count = 0u64
     cpu.reg_wmask = [0u32; 16]
+    cpu.last_pair_glued = false
     cpu.flag_wmask = 0u8
 }
 

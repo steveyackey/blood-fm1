@@ -438,6 +438,14 @@ pub fn Chip.append_state(c: Chip, mut out: std.bytes.Bytes) {
     wb(mut out, c.hweq_pending)
     out.push_u64_le(c.hweq_done_at)
     out.push_u64_le(c.hweq_runs)
+    out.push_u32_le(c.hweq_state_addrs.len().to_u32())
+    let hsi: u64 = 0u64
+    while hsi < c.hweq_state_addrs.len() {
+        out.push_u32_le(c.hweq_state_addrs[hsi])
+        out.push_u64_le(std.f64.to_bits(c.hweq_state_s1[hsi]))
+        out.push_u64_le(std.f64.to_bits(c.hweq_state_s2[hsi]))
+        hsi = hsi + 1u64
+    }
 
     wvec_u32(mut out, c.hwsrc_regs.view_of())
     wb(mut out, c.hwsrc_pending)
@@ -753,6 +761,17 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
     let hweq_pending: bool = r.bool("chip.hweq_pending")?
     let hweq_done_at: u64 = r.u64()?
     let hweq_runs: u64 = r.u64()?
+    let hweq_state_n: u64 = r.len_u32(16384u64)?
+    let hweq_state_addrs = Vec.with_capacity<u32>(hweq_state_n)
+    let hweq_state_s1 = Vec.with_capacity<f64>(hweq_state_n)
+    let hweq_state_s2 = Vec.with_capacity<f64>(hweq_state_n)
+    let hsi: u64 = 0u64
+    while hsi < hweq_state_n {
+        hweq_state_addrs.push(r.u32()?)
+        hweq_state_s1.push(std.f64.from_bits(r.u64()?))
+        hweq_state_s2.push(std.f64.from_bits(r.u64()?))
+        hsi = hsi + 1u64
+    }
 
     let hwsrc_regs: Vec<u32> = r.vec_u32(1024u64)?
     rlen_exact(hwsrc_regs.len(), 9u64, "chip.hwsrc_regs")?
@@ -906,6 +925,9 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
         hweq_pending: hweq_pending,
         hweq_done_at: hweq_done_at,
         hweq_runs: hweq_runs,
+        hweq_state_addrs: hweq_state_addrs,
+        hweq_state_s1: hweq_state_s1,
+        hweq_state_s2: hweq_state_s2,
         hwsrc_regs: hwsrc_regs,
         hwsrc_pending: hwsrc_pending,
         hwsrc_done_at: hwsrc_done_at,

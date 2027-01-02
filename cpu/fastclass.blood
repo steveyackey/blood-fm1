@@ -57,5 +57,57 @@ pub fn fast_at<B: Bus>(mut bus: B, pc: u32) -> bool {
     let dec: isa.Decoded = try { isa.decode_window(win)? } catch { isa.DecodeError { .. } => {
         return false
     } }
-    form_has_fast(dec.form)
+    let id: str = isa.form_id(dec.form)
+    // Reference fast_of guards some micro-ops on their operands. The
+    // generated coverage table conservatively marks guarded forms 0 (the
+    // 2-byte post-increment loads), and the 4-byte ones 1: evaluate the
+    // same guard for both.
+    if id.starts_with("ld.") && (id.contains(".pi") || id.contains(".pin")) {
+        let d_name: u8 = if id.ends_with(".l") { 114u8 } else { 100u8 }
+        let b_name: u8 = if id.ends_with(".l") { 115u8 } else { 98u8 }
+        match isa.field_value_named(dec, d_name) {
+            .Some(dv) => {
+                match isa.field_value_named(dec, b_name) {
+                    .Some(bv) => { return dv != bv }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    // Reference predecode/window moves for the special registers it gives a
+    // micro-op: cnum (6), icfg (11), sp (14).
+    if id == "mov.r_sr" || id == "mov.r_sr.p" {
+        match isa.field_value_named(dec, 115u8) {
+            .Some(sv) => {
+                if sv == 6i64 || sv == 11i64 || sv == 14i64 { return true }
+            }
+            .None => {}
+        }
+        return false
+    }
+    // Raw route 39 (saturating add/sub) and the guarded/immediate shift forms
+    // have micro-ops in fm1-emu even where the coverage table is 0.
+    if id == "add.rrre" || id == "sub.rrre" || id == "add.rrre.p" || id == "sub.rrre.p" {
+        return true
+    }
+    if id == "lsl.rri.l" || id == "lsr.rri.l" || id == "asr.rri.l"
+        || id == "lsl.rri.p" || id == "lsr.rri.p" || id == "asr.rri.p"
+        || id == "lsl.rri" || id == "lsr.rri" || id == "asr.rri" {
+        match isa.field_value_named(dec, 110u8) {
+            .Some(n) => {
+                if id.ends_with(".l") || id.ends_with(".p") {
+                    return n >= 1i64 && n < 32i64
+                }
+                return n < 32i64
+            }
+            .None => {}
+        }
+    }
+    if form_has_fast(dec.form) {
+        return true
+    }
+    // fm1-emu's fetch_at gives route-14 predicated blocks a Fast::IfBlk
+    // micro-op even though the table's predecode coverage marks them 0.
+    id.starts_with("if.") || id.starts_with("ifs.") || id.starts_with("iff.")
 }

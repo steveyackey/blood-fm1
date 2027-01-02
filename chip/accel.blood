@@ -157,8 +157,9 @@ priv fn fft_cycles(con: u32) -> u64 {
         i = i + 1u64
     }
     let nn: u64 = if n < 2u64 { 2u64 } else { n }
+    // floor(log2(n)) + 1, as fm1-emu's usize::BITS - leading_zeros()
     let lg: u64 = 0u64
-    let t: u64 = nn - 1u64
+    let t: u64 = nn
     while t > 0u64 {
         lg = lg + 1u64
         t = t >> 1u64
@@ -211,23 +212,17 @@ priv fn dft(xr: [f64], xi: [f64], inverse: bool) -> (Vec<f64>, Vec<f64>) {
     let s: f64 = if inverse { 1.0f64 } else { -1.0f64 }
     let kk: u64 = 0u64
     while kk < n {
-        let ang: f64 = s * 2.0f64 * std.f64.PI * kk.to_f64() / n.to_f64()
-        let wr: f64 = ang.cos()
-        let wi: f64 = ang.sin()
-        let cr: f64 = 1.0f64
-        let ci: f64 = 0.0f64
         let re: f64 = 0.0f64
         let im: f64 = 0.0f64
         let rr: u64 = 0u64
         while rr < pp {
+            let a: f64 = s * 2.0f64 * std.f64.PI * (rr * kk).to_f64() / n.to_f64()
+            let c: f64 = a.cos()
+            let sn: f64 = a.sin()
             let fr: f64 = sub_r[rr * m + (kk % m)]
             let fi: f64 = sub_i[rr * m + (kk % m)]
-            re = re + (fr * cr - fi * ci)
-            im = im + (fr * ci + fi * cr)
-            let nr: f64 = cr * wr - ci * wi
-            let ni: f64 = cr * wi + ci * wr
-            cr = nr
-            ci = ni
+            re = re + (fr * c - fi * sn)
+            im = im + (fr * sn + fi * c)
             rr = rr + 1u64
         }
         out_r[kk] = re
@@ -319,13 +314,13 @@ priv fn fft_transform(con: u32, input: [i64]) -> Vec<u32> {
 }
 
 @overflow(wrap)
-priv fn fft_job(mut c: Chip, d: u32, mut room: u64) -> u64 {
+priv fn fft_job(mut c: Chip, d: u32, mut room: u64) -> (u64, u64) {
     let con: u32 = hw_rd32(mut c, d)
     let npts: u64 = ((con >> 16u32) & 0xFFFu32).to_u64()
     let work: u64 = fft_work(npts)
     let limit: u64 = if HWDSP_FFT_WORK < room { HWDSP_FFT_WORK } else { room }
     if work > limit {
-        return fft_cycles(con)
+        return (fft_cycles(con), room)
     }
     room = room - work
     let iadr: u32 = hw_rd32(mut c, d.wrapping_add(4u32))
@@ -347,7 +342,7 @@ priv fn fft_job(mut c: Chip, d: u32, mut room: u64) -> u64 {
         hw_wr32(mut c, at.wrapping_add((4u64 * w).to_u32()), out[w])
         w = w + 1u64
     }
-    fft_cycles(con)
+    (fft_cycles(con), room)
 }
 
 @overflow(wrap)
@@ -441,7 +436,7 @@ priv fn dsp_rnd(x: i64, q: i32) -> i64 {
 }
 
 @overflow(wrap)
-priv fn dsp_vector(mut c: Chip, d: u32, cnst: u32, mut room: u64) -> u64 {
+priv fn dsp_vector(mut c: Chip, d: u32, cnst: u32, mut room: u64) -> (u64, u64) {
     let con: u32 = hw_rd32(mut c, d)
     let xa: u32 = hw_rd32(mut c, d.wrapping_add(4u32))
     let ya: u32 = hw_rd32(mut c, d.wrapping_add(8u32))
@@ -466,7 +461,7 @@ priv fn dsp_vector(mut c: Chip, d: u32, cnst: u32, mut room: u64) -> u64 {
     let per: u64 = if (con & (1u32 << 15u32)) != 0u32 { 45u64 } else { 33u64 }
     let cycles: u64 = 30u64 + nlen.to_u64() * nloop.to_u64() * per / 10u64
     if nlen.to_u64() * nloop.to_u64() > room {
-        return cycles
+        return (cycles, room)
     }
     room = room - nlen.to_u64() * nloop.to_u64()
     let l: u32 = 0u32
@@ -581,7 +576,7 @@ priv fn dsp_vector(mut c: Chip, d: u32, cnst: u32, mut room: u64) -> u64 {
         }
         l = l + 1u32
     }
-    cycles
+    (cycles, room)
 }
 
 pub fn Chip.read_hwdsp(c: Chip, a: u32) -> u32 {
@@ -628,9 +623,13 @@ pub fn Chip.write_hwdsp(mut c: Chip, a: u32, v: u32) {
             let i: u32 = 0u32
             while i < n {
                 if vec_mode {
-                    cost = cost + dsp_vector(mut c, cadr.wrapping_add(32u32.wrapping_mul(i)), cnst, mut room)
+                    let res: (u64, u64) = dsp_vector(mut c, cadr.wrapping_add(32u32.wrapping_mul(i)), cnst, mut room)
+                    cost = cost + res.0
+                    room = res.1
                 } else {
-                    cost = cost + fft_job(mut c, cadr.wrapping_add(16u32.wrapping_mul(i)), mut room)
+                    let res: (u64, u64) = fft_job(mut c, cadr.wrapping_add(16u32.wrapping_mul(i)), mut room)
+                    cost = cost + res.0
+                    room = res.1
                 }
                 i = i + 1u32
             }
@@ -745,6 +744,17 @@ priv fn eq_store(mut c: Chip, a: u32, f: u32, v: f64) {
     }
 }
 
+priv fn eq_state_find(c: Chip, addr: u32) -> i64 {
+    let i: u64 = 0u64
+    while i < c.hweq_state_addrs.len() {
+        if c.hweq_state_addrs[i] == addr {
+            return i.to_i64()
+        }
+        i = i + 1u64
+    }
+    -1i64
+}
+
 @overflow(wrap)
 priv fn eq_run(mut c: Chip) -> u64 {
     let con: u32 = c.hweq_regs[0]
@@ -779,11 +789,20 @@ priv fn eq_run(mut c: Chip) -> u64 {
             let c3: f64 = std.f32.from_bits(eq_slot_word(mut c, j, 3u32)).to_f64()
             let c4: f64 = std.f32.from_bits(eq_slot_word(mut c, j, 4u32)).to_f64()
             let tag: u32 = eq_slot_word(mut c, j, 7u32)
+            let at_abs: u32 = if j < HWEQ_RAM_SLOTS {
+                HWEQ_RAM_BASE + 32u32 * j
+            } else {
+                c.hweq_regs[7].wrapping_add(32u32 * (j - HWEQ_RAM_SLOTS))
+            }
             let s1: f64 = 0.0f64
             let s2: f64 = 0.0f64
             if tag == HWEQ_STATE_TAG {
-                s1 = std.f32.from_bits(eq_slot_word(mut c, j, 6u32)).to_f64()
-                s2 = std.f32.from_bits(eq_slot_word(mut c, j, 5u32)).to_f64()
+                let si: i64 = eq_state_find(c, at_abs)
+                if si >= 0i64 {
+                    let idx: u64 = si.to_u64()
+                    s1 = c.hweq_state_s1[idx]
+                    s2 = c.hweq_state_s2[idx]
+                }
             } else {
                 let q: f64 = 1.0f64 / 4294967296.0f64
                 s1 = eq_slot_word(mut c, j, 6u32).to_i32().to_f64() * q
@@ -797,6 +816,21 @@ priv fn eq_run(mut c: Chip) -> u64 {
                 s2 = g * c2 * xi + c1 * y
                 x[ia2.to_u64()] = y
                 ia2 = ia2 + 1u32
+            }
+            let old: i64 = eq_state_find(c, at_abs)
+            if old >= 0i64 {
+                let idx: u64 = old.to_u64()
+                c.hweq_state_s1[idx] = s1
+                c.hweq_state_s2[idx] = s2
+            } else {
+                if c.hweq_state_addrs.len() >= 16384u64 {
+                    c.hweq_state_addrs.clear()
+                    c.hweq_state_s1.clear()
+                    c.hweq_state_s2.clear()
+                }
+                c.hweq_state_addrs.push(at_abs)
+                c.hweq_state_s1.push(s1)
+                c.hweq_state_s2.push(s2)
             }
             eq_slot_store(mut c, j, 5u32, s2.to_f32().to_bits())
             eq_slot_store(mut c, j, 6u32, s1.to_f32().to_bits())
@@ -860,19 +894,22 @@ pub fn Chip.peek_hwsrc(c: Chip, a: u32) -> u32 {
     Chip.read_hwsrc(c, a)
 }
 
+priv fn src_kernel_at(i: i64) -> f64 {
+    if i < 0i64 || i >= 6145i64 {
+        return 0.0f64
+    }
+    HWSRC_KERNEL[i.to_u64()].to_f64() / 1073741824.0f64
+}
+
 priv fn src_h(u: f64) -> f64 {
-    if u < 0.0f64 && u > -1.0f64 {
+    let q: f64 = u * 256.0f64
+    let jf: f64 = q.floor()
+    let j: i64 = jf.to_i64()
+    let w: f64 = q - jf
+    if j < 0i64 {
         return 0.0f64
     }
-    let center: f64 = 12.0f64
-    let x: f64 = u - center
-    if x + 12.0f64 < 0.0f64 || x >= 12.0f64 {
-        return 0.0f64
-    }
-    let fc: f64 = 0.985f64
-    let w: f64 = 0.5f64 * (1.0f64 + (std.f64.PI * x / 12.0f64).cos())
-    let s: f64 = if x == 0.0f64 { 1.0f64 } else { (std.f64.PI * fc * x).sin() / (std.f64.PI * fc * x) }
-    s * w * fc
+    src_kernel_at(j) * (1.0f64 - w) + src_kernel_at(j + 1i64) * w
 }
 
 @overflow(wrap)

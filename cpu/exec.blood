@@ -305,6 +305,28 @@ pub fn step<B: Bus>(mut cpu: Cpu, mut bus: B, mut cache: DecodeCache) -> StepRes
     step_decoded_single(mut cpu, mut bus, head, pc)
 }
 
+/// Registers mentioned by an instruction's fields (a conservative touch mask:
+/// reads and writes), as fm1-emu's Fast::regs_rw read/write masks cover.
+priv fn decoded_reg_touch(dec: isa.Decoded) -> u32 {
+    let mask: u32 = 0u32
+    let i: u64 = 0u64
+    while i < dec.count.to_u64() {
+        let f: isa.Field = isa.field_at(dec, i.to_u8())
+        if f.kind <= isa.KIND_GPR_HI {
+            let r: u32 = (f.value & 15i64).to_u32()
+            mask = mask | (1u32 << r)
+        } else if f.kind == isa.KIND_PAIR {
+            let p: u32 = (f.value & 7i64).to_u32()
+            mask = mask | (1u32 << (2u32 * p)) | (1u32 << (2u32 * p + 1u32))
+        } else if f.kind == isa.KIND_PAIR_REGS || f.kind == isa.KIND_RLIST4
+            || f.kind == isa.KIND_RMASK || f.kind == isa.KIND_SRMASK {
+            mask = mask | 0xFFFFu32
+        }
+        i = i + 1u64
+    }
+    mask
+}
+
 /// Execute one already-decoded non-pair instruction and deliver any due
 /// pending exception.
 @overflow(wrap)
@@ -314,6 +336,7 @@ priv fn step_decoded_single<B: Bus>(
     head: isa.Decoded,
     pc: u32,
 ) -> StepResult {
+    cpu.last_pair_glued = false
     let outcome: Outcome = execute_form(mut cpu, mut bus, head)
     match outcome {
         .Gap { .. } => gap_result_for(mut cpu, pc, head),
@@ -572,6 +595,7 @@ pub fn step_split_begin<B: Bus>(
     mut cache: DecodeCache,
 ) -> (StepResult, SplitPairPending) {
     let empty: SplitPairPending = empty_split_pair_pending()
+    cpu.last_pair_glued = false
     let pc: u32 = cpu.pc
     bus.set_pc(pc)
     let head_idx: u64 = try { decode_one(mut bus, mut cache, pc)? } catch { e => {
@@ -735,6 +759,22 @@ pub fn step_split_finish<B: Bus>(
     }
     let partner_regs: [u32; 16] = cpu.regs
     let partner_masks_raw: [u32; 16] = cpu.reg_wmask
+    let partner_branch0: bool = match partner_outcome {
+        .Branch { .. } => true,
+        _ => false,
+    }
+    let tail_touch: u32 = decoded_reg_touch(partner)
+    let head_touch: u32 = 0u32
+    let go: u64 = 0u64
+    while go < 16u64 {
+        if cpu.pair_masks[go] != 0u32 {
+            head_touch = head_touch | (1u32 << go.to_u32())
+        }
+        go = go + 1u64
+    }
+    let overlap: bool = (head_touch & tail_touch) != 0u32
+    let glued_pair: bool = !overlap && !pending.head_taken && !partner_branch0
+    cpu.last_pair_glued = glued_pair
     let i: u64 = 0u64
     while i < 16u64 {
         let hm: u32 = cpu.pair_masks[i]
