@@ -1,0 +1,228 @@
+namespace lofi.main
+
+// Step 3 firmware entry: playable pad on the FM-1 panel.
+//
+// - 27 note keys (F3..G5, MIDI 53..79) play `sound` pad voices at fixed
+//   velocity; panel control numbers 14..40 map to notes.
+// - Encoders 0..6 map to the seven macros: Tone, Movement, Attack, Release,
+//   Tape, Space, Bed (1/16 per detent).
+// - Buttons: PLAY releases all notes, EDIT cycles the four built-in presets,
+//   FX toggles dry bypass, SAVE is a stub until Step 5, HOME clears the
+//   status line. Other buttons are ignored.
+// - The master pot is sampled and shown on screen but does not change the
+//   audio in Step 3.
+// - Controls are applied at 128-frame audio block boundaries, so the host
+//   renderer can reproduce the device PCM for the same block script.
+// - ALNK0 runs two 128-frame halves from fw.audio; UI frames are drawn in
+//   240x8-pixel chunks with audio polled between every chunk.
+// - Diagnostic words live at 0x01C55400 (free gap after the screen strip
+//   buffer and before the MIDI ring): block count, worst refill/engine cycles,
+//   audio enable cycle, peak voices, pot, last note, status, preset, current
+//   voices/held, and seven macro percentages (0..100).
+
+const DIAG_BASE: u32 = 0x01C55400u32
+const DIAG_BLOCKS: u32 = 0x01C55400u32
+const DIAG_WORST_REFILL: u32 = 0x01C55404u32
+const DIAG_WORST_ENGINE: u32 = 0x01C55408u32
+const DIAG_LAST_REFILL: u32 = 0x01C5540Cu32
+const DIAG_ENABLE_CYCLE: u32 = 0x01C55410u32
+const DIAG_PEAK_VOICES: u32 = 0x01C55414u32
+const DIAG_POT: u32 = 0x01C55418u32
+const DIAG_LAST_NOTE: u32 = 0x01C5541Cu32
+const DIAG_STATUS: u32 = 0x01C55420u32
+const DIAG_PRESET: u32 = 0x01C55424u32
+const DIAG_VOICES: u32 = 0x01C55428u32
+const DIAG_HELD: u32 = 0x01C5542Cu32
+const DIAG_MACROS: u32 = 0x01C55430u32
+
+const CORE_DBG_CON: u32 = 0x01EEE344u32
+const CORE_CYCLES_LO: u32 = 0x01EEE218u32
+
+const UI_REFRESH_BLOCKS: u64 = 16u64
+const POT_SCAN_MASK: u32 = 63u32
+
+fn clear_diag() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 19u32 {
+        fw.mmio.poke32(DIAG_BASE + i * 4u32, 0u32)
+        i += 1u32
+    }
+}
+
+fn write_diag(
+    core: lofi.core.Core,
+    worst_refill: u32,
+    worst_engine: u32,
+    last_refill: u32,
+    enable_cycle: u32,
+    peak_voices: u32,
+) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(DIAG_BLOCKS, core.blocks.to_u32())
+    fw.mmio.poke32(DIAG_WORST_REFILL, worst_refill)
+    fw.mmio.poke32(DIAG_WORST_ENGINE, worst_engine)
+    fw.mmio.poke32(DIAG_LAST_REFILL, last_refill)
+    fw.mmio.poke32(DIAG_ENABLE_CYCLE, enable_cycle)
+    fw.mmio.poke32(DIAG_PEAK_VOICES, peak_voices)
+    fw.mmio.poke32(DIAG_POT, core.pot)
+    fw.mmio.poke32(DIAG_LAST_NOTE, core.last_note.to_u32())
+    fw.mmio.poke32(DIAG_STATUS, core.status)
+    fw.mmio.poke32(DIAG_PRESET, core.preset_index)
+    fw.mmio.poke32(DIAG_VOICES, core.voice_count().to_u32())
+    fw.mmio.poke32(DIAG_HELD, core.held_count().to_u32())
+    let i: u32 = 0u32
+    while i < 7u32 {
+        let v: f32 = core.macro_value(i.to_u8())
+        let pct: u32 = (v * 100.0f32 + 0.5f32).to_u32()
+        fw.mmio.poke32(DIAG_MACROS + i * 4u32, pct)
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+fn write_half(addr: u32, left: [f32], right: [f32]) needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < fw.audio.AUDIO_FRAMES {
+        let li: u64 = i.to_u64()
+        let lw: u32 = lofi.pcm.pcm24_word(left[li])
+        let rw: u32 = lofi.pcm.pcm24_word(right[li])
+        fw.audio.write_frame(addr, i, lw, rw)
+        i += 1u32
+    }
+}
+
+/// Render and write one 128-frame half. Returns (engine cycles, refill cycles).
+fn render_half(
+    mut core: lofi.core.Core,
+    addr: u32,
+    mut left: [f32],
+    mut right: [f32],
+) -> (u32, u32) needs { fw.mmio.Mmio } {
+    let t0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    let _ = core.render_block(mut left, mut right)
+    let t1: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    write_half(addr, left, right)
+    let t2: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    (t1.wrapping_sub(t0), t2.wrapping_sub(t0))
+}
+
+fn apply_controls(mut core: lofi.core.Core, mut p: fw.panel.Panel, applied: u64) -> u64 {
+    let c: u64 = 0u64
+    while c < 41u64 {
+        let bit: u64 = 1u64 << c
+        let now_down: bool = (p.keys & bit) != 0u64
+        let was_down: bool = (applied & bit) != 0u64
+        if now_down != was_down {
+            let cu: u8 = c.to_u8()
+            if fw.panel.is_note_key(cu) {
+                let note: u8 = fw.panel.note_of_control(cu)
+                if now_down {
+                    let _ = core.note_on(note)
+                } else {
+                    let _ = core.note_off(note)
+                }
+            } else if now_down {
+                core.button(cu)
+            }
+        }
+        c += 1u64
+    }
+    let e: u8 = 0u8
+    while e < 7u8 {
+        let clicks: i32 = p.take_encoder_clicks(e)
+        if clicks != 0i32 {
+            core.encoder(e, clicks)
+        }
+        e += 1u8
+    }
+    p.keys
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        let dbg: u32 = fw.mmio.peek32(CORE_DBG_CON)
+        fw.mmio.poke32(CORE_DBG_CON, dbg | 7u32)
+        clear_diag()
+
+        let core: lofi.core.Core = lofi.core.Core.new()
+        core.init(lofi.core.firmware_config())
+        let pot0: u16 = fw.panel.read_pot()
+        core.set_pot(pot0.to_u32())
+
+        let p: fw.panel.Panel = fw.panel.Panel.new()
+        let left: [f32; 128] = [0.0f32; 128]
+        let right: [f32; 128] = [0.0f32; 128]
+        let audio: fw.audio.Audio = fw.audio.Audio.new()
+
+        fw.screen.init_fast()
+        fw.screen.backlight(true)
+
+        p.scan(0u32)
+        let applied: u64 = apply_controls(mut core, mut p, 0u64)
+
+        let worst_refill: u32 = 0u32
+        let worst_engine: u32 = 0u32
+        let last_refill: u32 = 0u32
+        let peak_voices: u32 = 0u32
+
+        let r0: (u32, u32) = render_half(mut core, audio.base, mut left, mut right)
+        if r0.0 > worst_engine { worst_engine = r0.0 }
+        if r0.1 > worst_refill { worst_refill = r0.1 }
+        last_refill = r0.1
+        let r1: (u32, u32) = render_half(mut core, audio.base + audio.half_bytes(), mut left, mut right)
+        if r1.0 > worst_engine { worst_engine = r1.0 }
+        if r1.1 > worst_refill { worst_refill = r1.1 }
+        last_refill = r1.1
+        audio.setup()
+        let enable_cycle: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+        audio.enable()
+        write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices)
+
+        let drawing: bool = false
+        let chunk: u32 = 0u32
+        let next_frame_block: u64 = 0u64
+
+        while true {
+            p.scan(0u32)
+            if (p.scans & POT_SCAN_MASK) == 0u32 {
+                let pot: u16 = fw.panel.read_pot()
+                core.set_pot(pot.to_u32())
+            }
+            if audio.next_half() is .Some(addr) {
+                let tref0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+                let applied_now: u64 = apply_controls(mut core, mut p, applied)
+                applied = applied_now
+                let res: (u32, u32) = render_half(mut core, addr, mut left, mut right)
+                let tref1: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+                let full_refill: u32 = tref1.wrapping_sub(tref0)
+                last_refill = full_refill
+                if res.0 > worst_engine { worst_engine = res.0 }
+                if full_refill > worst_refill { worst_refill = full_refill }
+                let vc: u32 = core.voice_count().to_u32()
+                if vc > peak_voices { peak_voices = vc }
+                write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices)
+            } else if drawing {
+                let top: u32 = chunk * lofi.ui.CHUNK_ROWS
+                lofi.ui.render_chunk(fw.screen.STRIP_BASE, top, core)
+                fw.screen.send_pixels(fw.screen.STRIP_BASE, lofi.ui.CHUNK_BYTES)
+                chunk += 1u32
+                if chunk >= lofi.ui.CHUNK_COUNT {
+                    drawing = false
+                    next_frame_block = core.blocks + UI_REFRESH_BLOCKS
+                }
+            } else if core.blocks >= next_frame_block {
+                fw.screen.begin_frame()
+                chunk = 0u32
+                drawing = true
+            }
+        }
+    }
+    0u8
+}
+
+test "main constants stay inside the free RAM gap" {
+    assert DIAG_BASE == 0x01C55400u32
+    assert DIAG_MACROS + 6u32 * 4u32 < 0x01C56000u32
+    assert DIAG_BASE > fw.screen.STRIP_END
+}

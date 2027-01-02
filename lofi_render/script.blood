@@ -1,0 +1,128 @@
+// Scripted control events for the host renderer.
+//
+// Semicolon-separated entries, applied at the start of a 128-frame block:
+//   BLOCK:on:NOTE
+//   BLOCK:off:NOTE
+//   BLOCK:knob:INDEX:CLICKS      (encoder detents, signed)
+//   BLOCK:macro:INDEX:VALUE      (f32 0..1)
+//   BLOCK:button:CONTROL         (panel button control number 0..40)
+//   BLOCK:dry:0|1
+//   BLOCK:pot:VALUE              (0..1023, shown on screen only)
+
+namespace lofi_render.script
+
+pub const KIND_ON: u8 = 1u8
+pub const KIND_OFF: u8 = 2u8
+pub const KIND_KNOB: u8 = 3u8
+pub const KIND_MACRO: u8 = 4u8
+pub const KIND_BUTTON: u8 = 5u8
+pub const KIND_DRY: u8 = 6u8
+pub const KIND_POT: u8 = 7u8
+
+pub const PARITY_SCRIPT: str = "0:on:60;24:on:53;48:off:60;56:off:53;64:on:64;80:off:64"
+
+@derive(Copy)
+pub struct Event {
+    pub block: u64
+    pub kind: u8
+    pub a: i32
+    pub value: f32
+}
+
+pub fn Event.none() -> Event {
+    Event { block: 0u64, kind: 0u8, a: 0i32, value: 0.0f32 }
+}
+
+fn parse_block(s: str) -> Option<u64> {
+    let v: u64 = try { std.num.parse_u64(s)? } catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(v)
+}
+
+fn parse_int(s: str) -> Option<i32> {
+    let v: i32 = try { std.num.parse_i32(s)? } catch {
+        std.Malformed { .. } => { return .None }
+        std.Overflow { .. } => { return .None }
+    }
+    .Some(v)
+}
+
+fn parse_float(s: str) -> Option<f32> {
+    let v: f32 = try { std.num.parse_f32(s)? } catch { std.Malformed { .. } => { return .None } }
+    .Some(v)
+}
+
+pub fn parse_event(piece: str) -> Option<Event> {
+    let raw: str = piece.trim()
+    if raw.is_empty() {
+        return .None
+    }
+    let parts: Vec<str> = raw.split(":")
+    if parts.len() < 3u64 {
+        return .None
+    }
+    let block: u64 = parse_block(parts[0]) ?? 0xFFFFFFFFFFFFFFFFu64
+    if block == 0xFFFFFFFFFFFFFFFFu64 {
+        return .None
+    }
+    let kind_s: str = parts[1].trim()
+    if kind_s == "on" || kind_s == "noteon" {
+        let note: i32 = parse_int(parts[2]) ?? -1i32
+        if note < 0i32 || note > 127i32 { return .None }
+        return .Some(Event { block: block, kind: KIND_ON, a: note, value: 0.0f32 })
+    }
+    if kind_s == "off" || kind_s == "noteoff" {
+        let note: i32 = parse_int(parts[2]) ?? -1i32
+        if note < 0i32 || note > 127i32 { return .None }
+        return .Some(Event { block: block, kind: KIND_OFF, a: note, value: 0.0f32 })
+    }
+    if kind_s == "knob" || kind_s == "encoder" {
+        if parts.len() < 4u64 { return .None }
+        let idx: i32 = parse_int(parts[2]) ?? -1i32
+        let clicks: i32 = parse_int(parts[3]) ?? 0i32
+        if idx < 0i32 || idx > 6i32 { return .None }
+        return .Some(Event { block: block, kind: KIND_KNOB, a: idx, value: clicks.to_f32() })
+    }
+    if kind_s == "macro" {
+        if parts.len() < 4u64 { return .None }
+        let idx: i32 = parse_int(parts[2]) ?? -1i32
+        let value: f32 = parse_float(parts[3]) ?? -1.0f32
+        if idx < 0i32 || idx > 6i32 || value < 0.0f32 || value > 1.0f32 { return .None }
+        return .Some(Event { block: block, kind: KIND_MACRO, a: idx, value: value })
+    }
+    if kind_s == "button" {
+        let control: i32 = parse_int(parts[2]) ?? -1i32
+        if control < 0i32 || control > 40i32 { return .None }
+        return .Some(Event { block: block, kind: KIND_BUTTON, a: control, value: 0.0f32 })
+    }
+    if kind_s == "dry" {
+        let on: i32 = parse_int(parts[2]) ?? -1i32
+        if on != 0i32 && on != 1i32 { return .None }
+        return .Some(Event { block: block, kind: KIND_DRY, a: on, value: 0.0f32 })
+    }
+    if kind_s == "pot" {
+        let v: i32 = parse_int(parts[2]) ?? -1i32
+        if v < 0i32 || v > 1023i32 { return .None }
+        return .Some(Event { block: block, kind: KIND_POT, a: v, value: 0.0f32 })
+    }
+    .None
+}
+
+pub fn parse_script(text: str) -> Option<Vec<Event>> {
+    let out = Vec.new<Event>()
+    let pieces: Vec<str> = text.split(";")
+    let i: u64 = 0u64
+    while i < pieces.len() {
+        let piece: str = pieces[i].trim()
+        if !piece.is_empty() {
+            match parse_event(piece) {
+                .Some(ev) => out.push(ev),
+                .None => return .None,
+            }
+        }
+        i += 1u64
+    }
+    .Some(out)
+}

@@ -1,0 +1,53 @@
+// Device PCM conversion shared by the firmware output path and the host
+// renderer, so both produce the same WAV bytes for the same audio block.
+//
+// A word is a sign-extended signed 24-bit sample in a 32-bit ALNK word: the
+// low 24 bits match fw.audio.f32_to_pcm24 and board.sign_extend24 ignores the
+// high byte. Sign-extending also makes the emulator's `(w as i32) >> 8` WAV
+// conversion (emulator/audio_wav.blood) symmetric for negative samples.
+
+namespace lofi.pcm
+
+pub const PCM_SCALE: f32 = 8388607.0f32
+
+pub fn sanitize(sample: f32) -> f32 {
+    if sample > 1.0f32 {
+        1.0f32
+    } else if sample < -1.0f32 {
+        -1.0f32
+    } else if sample == sample {
+        sample
+    } else {
+        0.0f32
+    }
+}
+
+/// Convert a bounded f32 sample to a sign-extended 24-bit word.
+pub fn pcm24_word(sample: f32) -> u32 {
+    let scaled: f32 = sanitize(sample) * PCM_SCALE
+    let v: i32 = scaled.to_i32()
+    let lo: u32 = v.to_u32() & 0x00FFFFFFu32
+    if (lo & 0x00800000u32) != 0u32 {
+        lo | 0xFF000000u32
+    } else {
+        lo
+    }
+}
+
+/// 16-bit sample derived exactly like the emulator's `audio_sample_from_word`.
+@overflow(wrap)
+pub fn pcm16_from_word(word: u32) -> u16 {
+    let s: i32 = word.to_i32() >> 8i32
+    let c: i32 = if s > 32767i32 {
+        32767i32
+    } else if s < -32768i32 {
+        -32768i32
+    } else {
+        s
+    }
+    c.to_u32().to_u16()
+}
+
+pub fn pcm16_from_sample(sample: f32) -> u16 {
+    pcm16_from_word(pcm24_word(sample))
+}

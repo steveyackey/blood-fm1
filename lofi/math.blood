@@ -1,0 +1,81 @@
+namespace lofi.math
+
+// Deterministic single-precision 2^x for the firmware/host parity path.
+// Values are within [-8, 6] in normal use. Uses a 65-entry 2^(i/64) table
+// with linear interpolation and exact power-of-two scaling, avoiding libm /
+// std.f32.exp2 differences between host and pi32v2 builds. No f64, no
+// compiler-rt float helpers.
+
+const EXP2_TABLE: [f32; 65] = [
+    1.0f32, 1.01088929f32, 1.02189715f32, 1.03302488f32,
+    1.04427378f32, 1.05564518f32, 1.0671404f32, 1.0787608f32,
+    1.09050773f32, 1.10238258f32, 1.11438674f32, 1.12652162f32,
+    1.13878863f32, 1.15118923f32, 1.16372486f32, 1.17639699f32,
+    1.18920712f32, 1.20215673f32, 1.21524736f32, 1.22848054f32,
+    1.24185781f32, 1.25538076f32, 1.26905096f32, 1.28287002f32,
+    1.29683955f32, 1.31096121f32, 1.32523664f32, 1.33966752f32,
+    1.35425555f32, 1.36900242f32, 1.38390988f32, 1.39897967f32,
+    1.41421356f32, 1.42961334f32, 1.44518081f32, 1.46091779f32,
+    1.47682615f32, 1.49290773f32, 1.50916443f32, 1.52559815f32,
+    1.54221083f32, 1.5590044f32, 1.57598085f32, 1.59314215f32,
+    1.61049033f32, 1.62802742f32, 1.64575548f32, 1.66367658f32,
+    1.68179283f32, 1.70010635f32, 1.7186193f32, 1.73733384f32,
+    1.75625216f32, 1.77537649f32, 1.79470908f32, 1.81425218f32,
+    1.83400809f32, 1.85397913f32, 1.87416763f32, 1.89457598f32,
+    1.91520656f32, 1.93606179f32, 1.95714412f32, 1.97845603f32,
+    2.0f32,
+]
+
+pub fn exp2(x_in: f32) -> f32 {
+    let x: f32 = sound.finite_f32(x_in)
+    if x >= 16.0f32 {
+        return 65536.0f32
+    }
+    if x <= -16.0f32 {
+        return 0.0f32
+    }
+    let n0: i32 = x.to_i32()
+    let n: i32 = if x < 0.0f32 && x < n0.to_f32() { n0 - 1i32 } else { n0 }
+    let frac: f32 = x - n.to_f32()
+    let p: f32 = frac * 64.0f32
+    let ip: u32 = p.to_u32()
+    let idx: u32 = if ip > 63u32 { 63u32 } else { ip }
+    let t: f32 = p - idx.to_f32()
+    let a: f32 = EXP2_TABLE[idx.to_u64()]
+    let b: f32 = EXP2_TABLE[(idx + 1u32).to_u64()]
+    let v: f32 = a + (b - a) * t
+    let res: f32 = v
+    if n >= 0i32 {
+        let j: i32 = 0i32
+        while j < n {
+            res *= 2.0f32
+            j += 1i32
+        }
+    } else {
+        let j: i32 = 0i32
+        let k: i32 = 0i32 - n
+        while j < k {
+            res *= 0.5f32
+            j += 1i32
+        }
+    }
+    res
+}
+
+pub fn note_hz(note: u8) -> f32 {
+    let semis: f32 = (note.to_f32() - 69.0f32) * (1.0f32 / 12.0f32)
+    440.0f32 * exp2(semis)
+}
+
+test "deterministic exp2 values" {
+    assert exp2(0.0f32) == 1.0f32
+    assert exp2(1.0f32) == 2.0f32
+    assert exp2(-1.0f32) == 0.5f32
+    assert exp2(2.0f32) == 4.0f32
+    assert exp2(0.5f32) > 1.4142f32 && exp2(0.5f32) < 1.4143f32
+    assert exp2(-0.75f32) > 0.5945f32 && exp2(-0.75f32) < 0.5947f32
+    assert exp2(-2.2f32) > 0.2175f32 && exp2(-2.2f32) < 0.2178f32
+    // note_hz A4 = 440 and C4 ~ 261.6256
+    assert note_hz(69u8) > 439.99f32 && note_hz(69u8) < 440.01f32
+    assert note_hz(60u8) > 261.60f32 && note_hz(60u8) < 261.65f32
+}

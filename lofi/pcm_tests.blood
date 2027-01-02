@@ -1,0 +1,31 @@
+namespace lofi.pcm_tests
+
+test "pcm24 sign extension and bounds" {
+    assert lofi.pcm.pcm24_word(0.0f32) == 0u32
+    assert lofi.pcm.pcm24_word(1.0f32) == 0x007FFFFFu32
+    assert lofi.pcm.pcm24_word(-1.0f32) == 0xFF800001u32
+    assert lofi.pcm.pcm24_word(2.0f32) == 0x007FFFFFu32
+    assert lofi.pcm.pcm24_word(-2.0f32) == 0xFF800001u32
+    assert lofi.pcm.pcm24_word(std.f32.NAN) == 0u32
+    // Low 24 bits match fw.audio.f32_to_pcm24(-0.5) = 0x00C00001 with sign
+    // extension in the high byte; positive half stays positive.
+    let wp: u32 = lofi.pcm.pcm24_word(0.5f32)
+    let wn: u32 = lofi.pcm.pcm24_word(-0.5f32)
+    assert wp == 0x003FFFFFu32
+    assert (wn & 0x00FFFFFFu32) == 0x00C00001u32
+    assert wn == 0xFFC00001u32
+}
+
+test "pcm16 conversion mirrors emulator audio words" {
+    assert lofi.pcm.pcm16_from_word(0u32) == 0u16
+    assert lofi.pcm.pcm16_from_word(0x00000100u32) == 1u16
+    assert lofi.pcm.pcm16_from_word(0xFFFFFF00u32) == 0xFFFFu16
+    assert lofi.pcm.pcm16_from_word(0x7FFFFFFFu32) == 32767u16
+    assert lofi.pcm.pcm16_from_word(0x80000000u32) == 0x8000u16
+    // Stereo frame conversion of a signed 24-bit word: +/-0.5 -> +/-16384.
+    assert lofi.pcm.pcm16_from_sample(0.5f32) == 0x3FFFu16
+    assert lofi.pcm.pcm16_from_sample(-0.5f32) == 0xC000u16
+    assert lofi.pcm.pcm16_from_sample(1.0f32) == 0x7FFFu16
+    assert lofi.pcm.pcm16_from_sample(-1.0f32) == 0x8000u16
+    assert lofi.pcm.pcm16_from_sample(std.f32.NAN) == 0u16
+}

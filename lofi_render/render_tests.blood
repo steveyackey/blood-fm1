@@ -1,0 +1,35 @@
+namespace lofi_render.render_tests
+
+test "script parses default parity events" {
+    let parsed = lofi_render.script.parse_script(lofi_render.script.PARITY_SCRIPT)
+    let events: Vec<lofi_render.script.Event> = parsed.unwrap_or(Vec.new<lofi_render.script.Event>())
+    assert events.len() == 6u64
+    assert events[0].block == 0u64 && events[0].kind == lofi_render.script.KIND_ON && events[0].a == 60i32
+    assert events[1].block == 24u64 && events[1].kind == lofi_render.script.KIND_ON && events[1].a == 53i32
+    assert events[2].block == 48u64 && events[2].kind == lofi_render.script.KIND_OFF && events[2].a == 60i32
+    assert events[3].block == 56u64 && events[3].kind == lofi_render.script.KIND_OFF && events[3].a == 53i32
+    assert events[4].block == 64u64 && events[4].kind == lofi_render.script.KIND_ON && events[4].a == 64i32
+    assert events[5].block == 80u64 && events[5].kind == lofi_render.script.KIND_OFF && events[5].a == 64i32
+}
+
+test "script parses knobs macros buttons dry and pot" {
+    let parsed = lofi_render.script.parse_script("0:knob:2:3;4:macro:0:0.25;8:button:6;12:dry:1;16:pot:800; 20:off:64")
+    let events: Vec<lofi_render.script.Event> = parsed.unwrap_or(Vec.new<lofi_render.script.Event>())
+    assert events.len() == 6u64
+    assert events[0].kind == lofi_render.script.KIND_KNOB && events[0].a == 2i32 && events[0].value == 3.0f32
+    assert events[1].kind == lofi_render.script.KIND_MACRO && events[1].a == 0i32 && events[1].value == 0.25f32
+    assert events[2].kind == lofi_render.script.KIND_BUTTON && events[2].a == 6i32
+    assert events[3].kind == lofi_render.script.KIND_DRY && events[3].a == 1i32
+    assert events[4].kind == lofi_render.script.KIND_POT && events[4].a == 800i32
+    assert events[5].block == 20u64 && events[5].kind == lofi_render.script.KIND_OFF
+}
+
+test "bad scripts are rejected" {
+    assert lofi_render.script.parse_script("").is_some()
+    assert lofi_render.script.parse_script("0:on:128").is_none()
+    assert lofi_render.script.parse_script("0:knob:7:1").is_none()
+    assert lofi_render.script.parse_script("0:macro:0:2.0").is_none()
+    assert lofi_render.script.parse_script("0:pot:1024").is_none()
+    assert lofi_render.script.parse_script("0:wat").is_none()
+    assert lofi_render.script.parse_event(" 1:on:60 ").is_some()
+}

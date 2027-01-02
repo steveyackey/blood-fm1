@@ -1,0 +1,36 @@
+namespace lofi_render.wav_tests
+
+test "host wav header matches emulator header layout" {
+    let out = std.bytes.Bytes.with_capacity(44u64)
+    lofi_render.wav.append_wav_header(mut out, 44100u32, 2u64)
+    let b: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    assert b.len() == 44u64
+    assert b[0] == 0x52u8 && b[1] == 0x49u8 && b[2] == 0x46u8 && b[3] == 0x46u8
+    assert b[8] == 0x57u8 && b[9] == 0x41u8 && b[10] == 0x56u8 && b[11] == 0x45u8
+    // 16-bit stereo PCM, 44100 Hz, 176400 byte rate, 8 data bytes.
+    assert b[20] == 1u8 && b[21] == 0u8
+    assert b[22] == 2u8 && b[23] == 0u8
+    assert b[24] == 0x44u8 && b[25] == 0xACu8
+    assert b[28] == 0x10u8 && b[29] == 0xB1u8 && b[30] == 0x02u8 && b[31] == 0u8
+    assert b[34] == 16u8
+    assert b[40] == 8u8 && b[41] == 0u8 && b[42] == 0u8 && b[43] == 0u8
+}
+
+test "host frame conversion and metrics" {
+    let out = std.bytes.Bytes.with_capacity(4u64)
+    lofi_render.wav.push_frame(mut out, 0.5f32, -0.5f32)
+    let b: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    assert b.len() == 4u64
+    // +0.5 -> 0x3FFF, -0.5 -> 0xC000 (same as the device WAV path).
+    assert b[0] == 0xFFu8 && b[1] == 0x3Fu8
+    assert b[2] == 0x00u8 && b[3] == 0xC0u8
+    let m = lofi_render.wav.MetricsAccum.new()
+    m.add(0.5f32, -0.5f32)
+    m.add(0.0f32, 0.0f32)
+    assert m.frames == 2u64
+    assert m.peak == 0.5f32
+    assert m.active == 1u64
+    assert lofi_render.wav.rms_of(m) > 0.3f32 && lofi_render.wav.rms_of(m) < 0.4f32
+    let z = lofi_render.wav.MetricsAccum.new()
+    assert lofi_render.wav.rms_of(z) == 0.0f32
+}

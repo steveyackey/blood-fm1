@@ -160,6 +160,14 @@
             llvmPackages = pkgs.llvmPackages_22;
             pkgCacheHash = pkgCacheHash;
           } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
+          lofi-render = blood-nix.lib.${system}.mkBloodPackage ({
+            pname = "fm1-lofi-render";
+            version = "0.1.0";
+            src = ./.;
+            programs = [ { name = "lofi-render"; entry = "lofi_render.main"; } ];
+            llvmPackages = pkgs.llvmPackages_22;
+            pkgCacheHash = pkgCacheHash;
+          } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
           firmware-blink = pkgs.stdenvNoCC.mkDerivation {
             pname = "fm1-firmware-blink";
             version = "0.1.0";
@@ -183,6 +191,36 @@
                 --toolchain ${pi32v2Llvm system}
               mkdir -p "$out"
               cp "$TMPDIR/fwout/fw.elf" "$TMPDIR/fwout/fw.bin" "$TMPDIR/fwout/fw.fwsc" "$out/"
+              runHook postBuild
+            '';
+            dontInstall = true;
+            dontFixup = true;
+          };
+          firmware-lofi = pkgs.stdenvNoCC.mkDerivation {
+            pname = "fm1-firmware-lofi";
+            version = "0.1.0";
+            src = ./.;
+            nativeBuildInputs = [
+              fm1
+              blood-nix.packages.${system}.blood
+              (pi32v2Llvm system)
+            ];
+            buildPhase = ''
+              runHook preBuild
+              export HOME=$TMPDIR
+              export BLOOD_CACHE_DIR=$TMPDIR/blood-cache
+              export BLOOD_PKG_CACHE=$TMPDIR/blood-pkgs
+              export BLOOD_OFFLINE=1
+              export BLOOD_TOOLCHAIN=local
+              cp -r ${fm1.passthru.pkgCache}/cache "$BLOOD_PKG_CACHE"
+              chmod -R u+w "$BLOOD_PKG_CACHE"
+              mkdir -p "$out"
+              fm1 fw build lofi.main.entry --out "$TMPDIR/fw-lofi" --fwsc \
+                --blood ${blood-nix.packages.${system}.blood}/bin/blood \
+                --toolchain ${pi32v2Llvm system}
+              cp "$TMPDIR/fw-lofi/fw.elf" "$out/lofi.elf"
+              cp "$TMPDIR/fw-lofi/fw.bin" "$out/lofi.bin"
+              cp "$TMPDIR/fw-lofi/fw.fwsc" "$out/lofi.fwsc"
               runHook postBuild
             '';
             dontInstall = true;
@@ -225,7 +263,7 @@
         {
           default = fm1;
           inherit gen;
-          inherit window sound-render firmware-blink firmware-fw;
+          inherit window sound-render lofi-render firmware-blink firmware-fw firmware-lofi;
           pi32v2-llvm = pi32v2Llvm system;
         }
       );

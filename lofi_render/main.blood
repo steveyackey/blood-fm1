@@ -1,0 +1,162 @@
+// Host renderer for the lofi core: renders a block-scripted sequence with the
+// same pure code and PCM conversion as the FM-1 firmware, and writes a 16-bit
+// stereo WAV byte-compatible with `fm1 audio --wav` for the same block script.
+
+namespace lofi_render
+
+pub const USAGE: str = "lofi_render: render the lofi pad to WAV\nusage: lofi_render [options]\n  --out DIR         output directory (default build/lofi)\n  --name NAME       output basename (default lofi_host)\n  --blocks N        number of 128-frame blocks (default 96)\n  --script TEXT     semicolon-separated block events; default is the parity script:\n                    0:on:60;24:on:53;48:off:60;56:off:53;64:on:64;80:off:64\n  --help            show this help\nWrites DIR/NAME.wav at engine rate 44117.6 Hz (44.1 kHz WAV header, like fm1 audio).\n"
+
+const WAV_RATE: u32 = 44100u32
+
+fn apply_event(mut core: lofi.core.Core, ev: lofi_render.script.Event) {
+    if ev.kind == lofi_render.script.KIND_ON {
+        let _ = core.note_on(ev.a.to_u8())
+    } else if ev.kind == lofi_render.script.KIND_OFF {
+        let _ = core.note_off(ev.a.to_u8())
+    } else if ev.kind == lofi_render.script.KIND_KNOB {
+        let clicks: i32 = ev.value.to_i32()
+        core.encoder(ev.a.to_u8(), clicks)
+    } else if ev.kind == lofi_render.script.KIND_MACRO {
+        core.set_macro(ev.a.to_u8(), ev.value)
+    } else if ev.kind == lofi_render.script.KIND_BUTTON {
+        core.button(ev.a.to_u8())
+    } else if ev.kind == lofi_render.script.KIND_DRY {
+        core.set_dry(ev.a != 0i32)
+    } else if ev.kind == lofi_render.script.KIND_POT {
+        core.set_pot(ev.a.to_u32())
+    }
+}
+
+pub fn render_to_wav(
+    events: [lofi_render.script.Event],
+    blocks: u64,
+    out_dir: str,
+    name: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let core = lofi.core.Core.new()
+    core.init(lofi.core.firmware_config())
+    let frames: u64 = blocks * 128u64
+    let out = std.bytes.Bytes.with_capacity(44u64 + frames * 4u64)
+    lofi_render.wav.append_wav_header(mut out, WAV_RATE, frames)
+    let accum: lofi_render.wav.MetricsAccum = lofi_render.wav.MetricsAccum.new()
+    let left: [f32; 128] = [0.0f32; 128]
+    let right: [f32; 128] = [0.0f32; 128]
+    let b: u64 = 0u64
+    while b < blocks {
+        let ei: u64 = 0u64
+        while ei < events.len() {
+            let ev: lofi_render.script.Event = events[ei]
+            if ev.block == b {
+                apply_event(mut core, ev)
+            }
+            ei += 1u64
+        }
+        let n: u64 = core.render_block(mut left, mut right)
+        let i: u64 = 0u64
+        while i < n {
+            let l: f32 = left[i]
+            let r: f32 = right[i]
+            lofi_render.wav.push_frame(mut out, l, r)
+            accum.add(l, r)
+            i += 1u64
+        }
+        b += 1u64
+    }
+    let path: str = "${out_dir}/${name}.wav"
+    try { std.sys.Fs.write_atomic(path, out.view_of())? } catch { e => {
+        std.sys.Stdio.eprintln("lofi_render: write failed: ${path}: $e")
+        return 2u8
+    } }
+    let m: lofi_render.wav.MetricsAccum = accum
+    std.sys.Stdio.eprintln("rendered: ${path}")
+    std.sys.Stdio.eprintln("  rate=${sound.SAMPLE_RATE}Hz header_rate=${WAV_RATE}Hz blocks=${blocks} frames=${frames} bytes=${out.len()}")
+    let rms: f32 = lofi_render.wav.rms_of(m)
+    std.sys.Stdio.eprintln("  peak=${m.peak} rms=${rms} non_silent=${m.active}/${m.frames}")
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let n: u64 = args.len()
+        let out_dir: str = "build/lofi"
+        let name: str = "lofi_host"
+        let blocks: u64 = 96u64
+        let script_text: str = lofi_render.script.PARITY_SCRIPT
+        let i: u64 = 0u64
+        while i < n {
+            let a: str = args[i]
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.eprintln(USAGE)
+                return 0u8
+            } else if a == "--out" || a.starts_with("--out=") {
+                if a == "--out" {
+                    if i + 1u64 >= n {
+                        std.sys.Stdio.eprintln("lofi_render: --out needs a directory")
+                        return 2u8
+                    }
+                    i += 1u64
+                    out_dir = args[i].clone()
+                } else {
+                    out_dir = a[6..a.len()].clone()
+                }
+            } else if a == "--name" || a.starts_with("--name=") {
+                if a == "--name" {
+                    if i + 1u64 >= n {
+                        std.sys.Stdio.eprintln("lofi_render: --name needs a name")
+                        return 2u8
+                    }
+                    i += 1u64
+                    name = args[i].clone()
+                } else {
+                    name = a[7..a.len()].clone()
+                }
+            } else if a == "--blocks" || a.starts_with("--blocks=") {
+                let raw: str = ""
+                if a == "--blocks" {
+                    if i + 1u64 >= n {
+                        std.sys.Stdio.eprintln("lofi_render: --blocks needs a number")
+                        return 2u8
+                    }
+                    i += 1u64
+                    raw = args[i]
+                } else {
+                    raw = a[9..a.len()]
+                }
+                let v: u64 = try { std.num.parse_u64(raw)? } catch { e => {
+                    std.sys.Stdio.eprintln("lofi_render: bad --blocks '$raw'")
+                    return 2u8
+                } }
+                blocks = v
+            } else if a == "--script" || a.starts_with("--script=") {
+                if a == "--script" {
+                    if i + 1u64 >= n {
+                        std.sys.Stdio.eprintln("lofi_render: --script needs a string")
+                        return 2u8
+                    }
+                    i += 1u64
+                    script_text = args[i].clone()
+                } else {
+                    script_text = a[9..a.len()].clone()
+                }
+            } else {
+                std.sys.Stdio.eprintln("lofi_render: unknown option '$a'")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            }
+            i += 1u64
+        }
+        let parsed: Option<Vec<lofi_render.script.Event>> = lofi_render.script.parse_script(script_text)
+        if parsed is .None {
+            std.sys.Stdio.eprintln("lofi_render: invalid script '$script_text'")
+            std.sys.Stdio.eprintln(USAGE)
+            return 2u8
+        }
+        let events: Vec<lofi_render.script.Event> = parsed.unwrap_or(Vec.new<lofi_render.script.Event>())
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("lofi_render: cannot create output directory '${out_dir}'")
+            return 2u8
+        } }
+        render_to_wav(events.view_of(), blocks, out_dir, name)
+    }
+}

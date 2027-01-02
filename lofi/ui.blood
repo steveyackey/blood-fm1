@@ -1,0 +1,270 @@
+// One-page ST7789 UI: preset name, seven macro bars, scope/level/voices and a
+// footer status line. Drawn in 30 chunks of 240x8 pixels (3,840 bytes each)
+// through the fixed fw.screen strip buffer, so the main loop can poll audio
+// between chunks and never miss a half-buffer deadline.
+
+namespace lofi.ui
+
+pub const CHUNK_ROWS: u32 = 8u32
+pub const CHUNK_BYTES: u32 = 240u32 * 8u32 * 2u32 // 3,840
+pub const CHUNK_COUNT: u32 = 30u32 // 240 / 8
+const CHUNK_WORDS: u32 = 240u32 * 8u32 / 2u32 // 960
+
+const BG: u32 = 0x0841u32
+const KEY_BG: u32 = 0x18E3u32
+const ROW_BG: u32 = 0x10A2u32
+const BAR_BG: u32 = 0x2104u32
+const TEXT: u32 = 0xFFFFu32
+const DIM: u32 = 0x8C71u32
+const ACCENT: u32 = 0xFD20u32
+const SCOPE: u32 = 0x07FFu32
+const GOOD: u32 = 0x07E0u32
+const WARN: u32 = 0xF800u32
+
+fn fill_chunk(addr: u32, color: u32) needs { fw.mmio.Mmio } {
+    let pair: u32 = fw.screen.pack2(color, color)
+    let i: u32 = 0u32
+    while i < CHUNK_WORDS {
+        fw.mmio.poke32(addr + i * 4u32, pair)
+        i += 1u32
+    }
+}
+
+fn put_pixel(addr: u32, top: u32, x: u32, y: u32, color: u32) needs { fw.mmio.Mmio } {
+    if x >= fw.screen.WIDTH || y < top || y >= top + CHUNK_ROWS {
+        return
+    }
+    let row: u32 = y - top
+    let word_index: u32 = row * 120u32 + (x >> 1u32)
+    let at: u32 = addr + word_index * 4u32
+    let word: u32 = fw.mmio.peek32(at)
+    let c: u32 = fw.screen.swap16(color)
+    let next: u32 = if (x & 1u32) == 0u32 {
+        (word & 0xFFFF0000u32) | c
+    } else {
+        (word & 0x0000FFFFu32) | (c << 16u32)
+    }
+    fw.mmio.poke32(at, next)
+}
+
+fn fill_rect(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    if y >= top + CHUNK_ROWS || y + h <= top || x >= fw.screen.WIDTH {
+        return
+    }
+    let yy: u32 = y
+    while yy < y + h {
+        if yy >= top && yy < top + CHUNK_ROWS {
+            let xx: u32 = x
+            while xx < x + w && xx < fw.screen.WIDTH {
+                put_pixel(addr, top, xx, yy, color)
+                xx += 1u32
+            }
+        }
+        yy += 1u32
+    }
+}
+
+fn draw_glyph(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    gi: u8,
+    scale: u32,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    let bottom: u32 = y + lofi.font.GLYPH_H * scale
+    if y >= top + CHUNK_ROWS || bottom <= top || gi == lofi.font.UNKNOWN {
+        return
+    }
+    let row: u32 = 0u32
+    while row < lofi.font.GLYPH_H {
+        let py: u32 = y + row * scale
+        if py + scale > top && py < top + CHUNK_ROWS {
+            let col: u32 = 0u32
+            while col < lofi.font.GLYPH_W {
+                if lofi.font.glyph_is_pixel(gi, col, row) {
+                    let sx: u32 = 0u32
+                    while sx < scale {
+                        let sy: u32 = 0u32
+                        while sy < scale {
+                            put_pixel(addr, top, x + col * scale + sx, py + sy, color)
+                            sy += 1u32
+                        }
+                        sx += 1u32
+                    }
+                }
+                col += 1u32
+            }
+        }
+        row += 1u32
+    }
+}
+
+fn draw_text(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    text: str,
+    scale: u32,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    if y >= top + CHUNK_ROWS || y + lofi.font.GLYPH_H * scale <= top {
+        return
+    }
+    let cx: u32 = x
+    let i: u64 = 0u64
+    while i < text.len() {
+        let gi: u8 = lofi.font.glyph_index(text.byte(i))
+        if gi != lofi.font.UNKNOWN {
+            draw_glyph(addr, top, cx, y, gi, scale, color)
+        }
+        cx += 6u32 * scale
+        i += 1u64
+    }
+}
+
+fn draw_number(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    value_in: u32,
+    digits: u32,
+    scale: u32,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    let div: u32 = 1u32
+    let i: u32 = 1u32
+    while i < digits {
+        div *= 10u32
+        i += 1u32
+    }
+    let started: bool = false
+    let cx: u32 = x
+    let d: u32 = 0u32
+    while d < digits {
+        let digit: u32 = (value_in / div) % 10u32
+        if digit != 0u32 || started || d + 1u32 == digits {
+            started = true
+            let gi: u8 = (26u32 + digit).to_u8()
+            draw_glyph(addr, top, cx, y, gi, scale, color)
+        }
+        cx += 6u32 * scale
+        if div > 1u32 {
+            div /= 10u32
+        }
+        d += 1u32
+    }
+}
+
+fn draw_percent(
+    addr: u32,
+    top: u32,
+    x: u32,
+    y: u32,
+    value: f32,
+    color: u32,
+) needs { fw.mmio.Mmio } {
+    let pct: u32 = (value * 100.0f32 + 0.5f32).to_u32()
+    let clamped: u32 = if pct > 100u32 { 100u32 } else { pct }
+    draw_number(addr, top, x, y, clamped, 3u32, 1u32, color)
+}
+
+fn draw_row(addr: u32, top: u32, i: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
+    let row_y: u32 = 34u32 + i * 20u32
+    if row_y >= top + CHUNK_ROWS || row_y + 18u32 <= top {
+        return
+    }
+    let bg: u32 = if (i & 1u32) == 0u32 { ROW_BG } else { KEY_BG }
+    fill_rect(addr, top, 4u32, row_y, 232u32, 18u32, bg)
+    let label: str = lofi.preset.macro_name(i.to_u8())
+    draw_text(addr, top, 10u32, row_y + 6u32, label, 1u32, TEXT)
+    let value: f32 = c.macro_value(i.to_u8())
+    fill_rect(addr, top, 66u32, row_y + 5u32, 110u32, 9u32, BAR_BG)
+    let fill: u32 = (value * 110.0f32 + 0.5f32).to_u32()
+    let clamped: u32 = if fill > 110u32 { 110u32 } else { fill }
+    if clamped > 0u32 {
+        fill_rect(addr, top, 66u32, row_y + 5u32, clamped, 9u32, ACCENT)
+    }
+    draw_percent(addr, top, 184u32, row_y + 6u32, value, TEXT)
+}
+
+fn draw_scope(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
+    if top + CHUNK_ROWS <= 176u32 || top >= 216u32 {
+        return
+    }
+    fill_rect(addr, top, 4u32, 176u32, 232u32, 40u32, ROW_BG)
+    // Scope area x=8..135, y=182..210, centre 196.
+    fill_rect(addr, top, 8u32, 196u32, 128u32, 1u32, DIM)
+    let i: u32 = 0u32
+    while i < 128u32 {
+        let s: f32 = c.scope_at(i)
+        let clamped: f32 = if s > 1.0f32 {
+            1.0f32
+        } else if s < -1.0f32 {
+            -1.0f32
+        } else {
+            s
+        }
+        let amp: i32 = (clamped * 13.0f32).to_i32()
+        let y0: u32 = if amp >= 0i32 { 196u32 - amp.to_u32() } else { 196u32 + (0i32 - amp).to_u32() }
+        let lo: u32 = if y0 < 196u32 { y0 } else { 196u32 }
+        let hi: u32 = if y0 < 196u32 { 196u32 } else { y0 }
+        let yy: u32 = lo
+        while yy <= hi {
+            put_pixel(addr, top, 8u32 + i, yy, SCOPE)
+            yy += 1u32
+        }
+        i += 1u32
+    }
+    // Right column: voices / dry, level bar, pot.
+    draw_text(addr, top, 150u32, 180u32, "VOX", 1u32, DIM)
+    let vox: u32 = c.voice_count().to_u32()
+    draw_number(addr, top, 174u32, 180u32, vox, 2u32, 1u32, TEXT)
+    if c.dry {
+        draw_text(addr, top, 208u32, 180u32, "DRY", 1u32, GOOD)
+    } else {
+        draw_text(addr, top, 208u32, 180u32, "WET", 1u32, ACCENT)
+    }
+    draw_text(addr, top, 150u32, 192u32, "LVL", 1u32, DIM)
+    fill_rect(addr, top, 174u32, 193u32, 54u32, 7u32, BAR_BG)
+    let lvl: f32 = if c.level > 1.0f32 { 1.0f32 } else { c.level }
+    let lw: u32 = (lvl * 54.0f32 + 0.5f32).to_u32()
+    if lw > 0u32 {
+        fill_rect(addr, top, 174u32, 193u32, lw, 7u32, GOOD)
+    }
+    draw_text(addr, top, 150u32, 205u32, "POT", 1u32, DIM)
+    draw_number(addr, top, 174u32, 205u32, c.pot, 4u32, 1u32, TEXT)
+}
+
+/// Render chunk `top` (multiple of 8, 0..232) into RAM at `addr`.
+pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
+    fill_chunk(addr, BG)
+    fill_rect(addr, top, 0u32, 0u32, 240u32, 30u32, KEY_BG)
+    draw_text(addr, top, 8u32, 7u32, lofi.preset.name_of(c.preset_index), 2u32, ACCENT)
+    // Top-right page/preset indicator "P1/4".
+    draw_glyph(addr, top, 206u32, 11u32, lofi.font.glyph_index(80u8), 1u32, DIM)
+    draw_number(addr, top, 212u32, 11u32, c.preset_index + 1u32, 1u32, 1u32, TEXT)
+    draw_glyph(addr, top, 218u32, 11u32, lofi.font.glyph_index(47u8), 1u32, DIM)
+    draw_glyph(addr, top, 224u32, 11u32, lofi.font.glyph_index(52u8), 1u32, DIM)
+    let i: u32 = 0u32
+    while i < 7u32 {
+        draw_row(addr, top, i, c)
+        i += 1u32
+    }
+    draw_scope(addr, top, c)
+    fill_rect(addr, top, 0u32, 218u32, 240u32, 22u32, KEY_BG)
+    let st: str = c.status_text()
+    let color: u32 = if c.status == lofi.core.STATUS_SAVE_STUB { WARN } else { TEXT }
+    draw_text(addr, top, 8u32, 224u32, st, 1u32, color)
+}

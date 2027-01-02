@@ -1,0 +1,40 @@
+namespace lofi.font_tests
+
+test "font maps letters digits and symbols" {
+    assert lofi.font.glyph_index(65u8) == 0u8 // A
+    assert lofi.font.glyph_index(97u8) == 0u8 // a -> A
+    assert lofi.font.glyph_index(90u8) == 25u8 // Z
+    assert lofi.font.glyph_index(48u8) == 26u8 // 0
+    assert lofi.font.glyph_index(57u8) == 35u8 // 9
+    assert lofi.font.glyph_index(32u8) == 36u8 // space
+    assert lofi.font.glyph_index(45u8) == 37u8 // -
+    assert lofi.font.glyph_index(46u8) == 38u8 // .
+    assert lofi.font.glyph_index(58u8) == 39u8 // :
+    assert lofi.font.glyph_index(47u8) == 40u8 // /
+    assert lofi.font.glyph_index(33u8) == lofi.font.UNKNOWN
+    // Unknown glyphs draw as blank rows.
+    assert lofi.font.glyph_row(255u8, 0u32) == 0u8
+    assert lofi.font.glyph_row(0u8, 7u32) == 0u8
+}
+
+test "font glyph pixel shapes" {
+    // A has its top row 01110 = 0x0E and middle bar 11111 = 0x1F.
+    assert lofi.font.glyph_row(0u8, 0u32) == 0x0Eu8
+    assert lofi.font.glyph_row(0u8, 3u32) == 0x1Fu8
+    assert !lofi.font.glyph_is_pixel(0u8, 0u32, 0u32)
+    assert lofi.font.glyph_is_pixel(0u8, 1u32, 0u32)
+    assert lofi.font.glyph_is_pixel(0u8, 0u32, 3u32)
+    assert !lofi.font.glyph_is_pixel(0u8, 4u32, 0u32)
+    // Space is blank.
+    assert lofi.font.glyph_row(36u8, 3u32) == 0u8
+    // Digits exist.
+    for i in 26..36u32 {
+        let any: bool = false
+        for r in 0..7u32 {
+            if lofi.font.glyph_row(i.to_u8(), r) != 0u8 {
+                any = true
+            }
+        }
+        assert any
+    }
+}

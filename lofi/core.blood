@@ -1,0 +1,441 @@
+// Pure lofi application core: pad engine state, presets, controls, scope and
+// block rendering. No hardware access and no allocation after init, so the
+// same code runs in the FM-1 firmware and in the host renderer.
+//
+// `sound.Engine` holds the voice pool, voices, effects, event queue, macro
+// values and clock. This module keeps sound's public note_on/note_off and DSP
+// components, but initializes/sets macros/renders directly instead of calling
+// `Engine.init`/`Engine.set_macro`/`Engine.render`: those reference
+// `sound.Tape.configure`, whose `std.f32.exp` pulls the f64 slow path and
+// compiler-rt double helpers into the linked firmware. The tape cutoff here
+// uses the same formula with `std.f32.exp2` (single precision only).
+
+namespace lofi.core
+
+const DEFAULT_BPM: f32 = 120.0f32
+const MIN_RATE: f32 = 8000.0f32
+const MAX_RATE: f32 = 48000.0f32
+const DEFAULT_SEED: u64 = 0x9E3779B97F4A7C15u64
+const ENV_OFF_CODE: u8 = 0u8
+
+/// One detent of a knob moves its macro by 1/16.
+pub const KNOB_STEP: f32 = 0.0625f32
+
+pub const STATUS_READY: u32 = 0u32
+pub const STATUS_PANIC: u32 = 1u32
+pub const STATUS_PRESET: u32 = 2u32
+pub const STATUS_DRY: u32 = 3u32
+pub const STATUS_WET: u32 = 4u32
+pub const STATUS_SAVE_STUB: u32 = 5u32
+pub const STATUS_HOME: u32 = 6u32
+
+// Panel button control numbers (same numbering as fw.panel/board).
+pub const BTN_FX: u8 = 2u8
+pub const BTN_EDIT: u8 = 6u8
+pub const BTN_HOME: u8 = 8u8
+pub const BTN_SAVE: u8 = 9u8
+pub const BTN_PLAY: u8 = 12u8
+
+pub const BLOCK_FRAMES: u64 = 128u64
+pub const FIRMWARE_SEED: u64 = 20270102u64
+
+pub struct Core {
+    pub engine: sound.Engine
+    pub preset_index: u32
+    pub dry: bool
+    pub status: u32
+    pub pot: u32
+    pub blocks: u64
+    pub level: f32
+    pub peak: f32
+    pub scope: [f32; 128]
+    pub last_note: u8
+}
+
+@inline(never)
+pub fn Core.new() -> Core {
+    Core {
+        engine: sound.Engine.new()
+        preset_index: 0u32
+        dry: false
+        status: STATUS_READY
+        pot: 900u32
+        blocks: 0u64
+        level: 0.0f32
+        peak: 0.0f32
+        scope: [0.0f32; 128]
+        last_note: 0u8
+    }
+}
+
+/// Deterministic config used by the firmware and host renderer.
+pub fn firmware_config() -> sound.Config {
+    sound.Config {
+        sample_rate: sound.SAMPLE_RATE
+        repeatable: true
+        seed: FIRMWARE_SEED
+    }
+}
+
+pub fn Core.init(mut c: Core, cfg: sound.Config) {
+    let rate: f32 = sound.clamp_f32(sound.finite_f32(cfg.sample_rate), MIN_RATE, MAX_RATE)
+    let seed: u64 = if cfg.seed == 0u64 { DEFAULT_SEED } else { cfg.seed }
+    c.engine.rate = rate
+    c.engine.repeatable = cfg.repeatable
+    c.engine.seed = seed
+    c.engine.pool.reset()
+    let v: sound.PadVoice = sound.PadVoice.zero()
+    for i in 0..sound.MAX_VOICES {
+        c.engine.voices[i] = v
+    }
+    c.engine.chorus.reset()
+    c.engine.chorus.configure(sound.DEFAULT_MACROS[sound.MACRO_MOVEMENT.to_u64()], rate)
+    c.engine.tape.reset(seed)
+    lofi.fx.tape_configure(mut c.engine.tape, sound.DEFAULT_MACROS[sound.MACRO_TAPE.to_u64()], rate)
+    c.engine.reverb.reset()
+    c.engine.reverb.configure(sound.DEFAULT_MACROS[sound.MACRO_SPACE.to_u64()], rate)
+    c.engine.macros = sound.DEFAULT_MACROS
+    c.engine.dry = false
+    c.engine.sample_time = 0u64
+    c.engine.bar = 0u32
+    c.engine.beat = 0.0f32
+    c.engine.bpm = DEFAULT_BPM
+    let ev: sound.Event = sound.Event.silent()
+    for i in 0..sound.EVENT_CAP {
+        c.engine.events[i] = ev
+    }
+    c.engine.event_len = 0u64
+    c.engine.rng = sound.Rng.new(sound.mix64(seed ^ 0xA5A5A5A55A5A5A5Au64))
+    c.engine.last_stolen = false
+    c.engine.frames_rendered = 0u64
+    if c.engine.repeatable {
+        c.engine.chorus.reset_phases(seed)
+        c.engine.tape.reset_mod(seed)
+    }
+    c.preset_index = 0u32
+    c.dry = false
+    c.status = STATUS_READY
+    c.pot = 900u32
+    c.blocks = 0u64
+    c.level = 0.0f32
+    c.peak = 0.0f32
+    c.last_note = 0u8
+    for i in 0..128u64 {
+        c.scope[i] = 0.0f32
+    }
+}
+
+const PAD_DETUNE_LO: f32 = 0.99539f32
+const PAD_DETUNE_HI: f32 = 1.00463f32
+const PAD_SUSTAIN: f32 = 0.82f32
+const PAD_DECAY_S: f32 = 0.9f32
+const PAD_RES_K: f32 = 0.62f32
+const PAD_PI: f32 = 3.14159265f32
+const ENV_ATTACK_CODE: u8 = 1u8
+
+fn apply_voice_tone(mut c: Core, slot: u64, tone: f32) {
+    let t: f32 = sound.clamp01(tone)
+    let freq: f32 = lofi.math.note_hz(c.engine.voices[slot].note)
+    let base: f32 = 210.0f32 * lofi.math.exp2(t * 5.55f32)
+    let track: f32 = sound.clamp_f32(0.65f32 + 0.35f32 * (freq / 261.63f32), 0.55f32, 2.1f32)
+    let max_c: f32 = c.engine.rate * 0.27f32
+    let cutoff: f32 = sound.clamp_f32(base * track, 80.0f32, max_c)
+    let g: f32 = PAD_PI * cutoff / c.engine.rate
+    let denom: f32 = 1.0f32 + g * (g + PAD_RES_K)
+    let a1: f32 = 1.0f32 / denom
+    c.engine.voices[slot].a1 = a1
+    c.engine.voices[slot].a2 = g * a1
+    c.engine.voices[slot].a3 = g * (g * a1)
+}
+
+fn start_voice(
+    mut c: Core,
+    slot: u64,
+    note: u8,
+    tone: f32,
+    attack_macro: f32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+) {
+    let freq: f32 = lofi.math.note_hz(note)
+    let base_inc: f32 = freq / c.engine.rate
+    c.engine.voices[slot].note = note
+    c.engine.voices[slot].inc0 = base_inc * PAD_DETUNE_LO
+    c.engine.voices[slot].inc1 = base_inc
+    c.engine.voices[slot].inc2 = base_inc * PAD_DETUNE_HI
+    c.engine.voices[slot].phase0 = sound.wrap01(p0)
+    c.engine.voices[slot].phase1 = sound.wrap01(p1)
+    c.engine.voices[slot].phase2 = sound.wrap01(p2)
+    c.engine.voices[slot].ic1 = 0.0f32
+    c.engine.voices[slot].ic2 = 0.0f32
+    let a: f32 = sound.clamp01(attack_macro)
+    let atk_s: f32 = 0.04f32 + 1.8f32 * a * a
+    let atk_samples: f32 = std.f32.max(atk_s * c.engine.rate, 1.0f32)
+    c.engine.voices[slot].attack_inc = 1.0f32 / atk_samples
+    let dec_s: f32 = PAD_DECAY_S
+    c.engine.voices[slot].decay_inc = (1.0f32 - PAD_SUSTAIN) / std.f32.max(dec_s * c.engine.rate, 1.0f32)
+    c.engine.voices[slot].level = 0.0f32
+    c.engine.voices[slot].stage = ENV_ATTACK_CODE
+    c.engine.voices[slot].release_inc = 0.0f32
+    apply_voice_tone(mut c, slot, tone)
+}
+
+pub fn Core.set_macro(mut c: Core, index: u8, value: f32) {
+    let v: f32 = sound.clamp01(sound.finite_f32(value))
+    if index == sound.MACRO_TONE {
+        c.engine.macros[sound.MACRO_TONE.to_u64()] = v
+        for i in 0..sound.MAX_VOICES {
+            apply_voice_tone(mut c, i, v)
+        }
+    } else if index == sound.MACRO_MOVEMENT {
+        c.engine.macros[sound.MACRO_MOVEMENT.to_u64()] = v
+        c.engine.chorus.configure(v, c.engine.rate)
+    } else if index == sound.MACRO_ATTACK {
+        c.engine.macros[sound.MACRO_ATTACK.to_u64()] = v
+    } else if index == sound.MACRO_RELEASE {
+        c.engine.macros[sound.MACRO_RELEASE.to_u64()] = v
+    } else if index == sound.MACRO_TAPE {
+        c.engine.macros[sound.MACRO_TAPE.to_u64()] = v
+        lofi.fx.tape_configure(mut c.engine.tape, v, c.engine.rate)
+    } else if index == sound.MACRO_SPACE {
+        c.engine.macros[sound.MACRO_SPACE.to_u64()] = v
+        c.engine.reverb.configure(v, c.engine.rate)
+    } else if index == sound.MACRO_BED {
+        c.engine.macros[sound.MACRO_BED.to_u64()] = v
+    }
+}
+
+pub fn Core.macro_value(c: Core, index: u8) -> f32 {
+    if index.to_u64() < sound.MACRO_COUNT {
+        c.engine.macros[index.to_u64()]
+    } else {
+        0.0f32
+    }
+}
+
+pub fn Core.turn_macro(mut c: Core, index: u8, clicks: i32) {
+    if index.to_u64() >= sound.MACRO_COUNT {
+        return
+    }
+    let cur: f32 = c.engine.macros[index.to_u64()]
+    let next: f32 = cur + clicks.to_f32() * KNOB_STEP
+    c.set_macro(index, next)
+}
+
+/// Encoders 0..6 map directly to macros 0..6 (Tone..Bed).
+pub fn Core.encoder(mut c: Core, id: u8, clicks: i32) {
+    if id < 7u8 {
+        c.turn_macro(id, clicks)
+    }
+}
+
+pub fn Core.set_dry(mut c: Core, dry: bool) {
+    c.dry = dry
+    c.engine.dry = dry
+}
+
+pub fn Core.apply_preset(mut c: Core, index: u32) {
+    let idx: u32 = if index < lofi.preset.COUNT { index } else { 0u32 }
+    c.preset_index = idx
+    let m: [f32; 7] = lofi.preset.macros_of(idx)
+    for i in 0..7u64 {
+        c.set_macro(i.to_u8(), m[i])
+    }
+    c.set_dry(lofi.preset.dry_of(idx))
+}
+
+pub fn Core.next_preset(mut c: Core) {
+    let next: u32 = if c.preset_index + 1u32 >= lofi.preset.COUNT {
+        0u32
+    } else {
+        c.preset_index + 1u32
+    }
+    c.apply_preset(next)
+}
+
+pub fn Core.note_on(mut c: Core, note: u8) -> u64 {
+    c.last_note = note
+    let now: u64 = c.engine.sample_time
+    let res: (u64, bool) = c.engine.pool.allocate(note, now)
+    let slot: u64 = res.0
+    c.engine.last_stolen = res.1
+    let p0: f32 = 0.0f32
+    let p1: f32 = 0.0f32
+    let p2: f32 = 0.0f32
+    if c.engine.repeatable {
+        p0 = sound.phase_from_seed(c.engine.seed, note, 0u8)
+        p1 = sound.phase_from_seed(c.engine.seed, note, 1u8)
+        p2 = sound.phase_from_seed(c.engine.seed, note, 2u8)
+        c.engine.chorus.reset_phases(c.engine.seed)
+        c.engine.tape.reset_mod(c.engine.seed)
+    } else {
+        p0 = c.engine.rng.unit()
+        p1 = c.engine.rng.unit()
+        p2 = c.engine.rng.unit()
+    }
+    let tone: f32 = c.engine.macros[sound.MACRO_TONE.to_u64()]
+    let attack: f32 = c.engine.macros[sound.MACRO_ATTACK.to_u64()]
+    start_voice(mut c, slot, note, tone, attack, p0, p1, p2)
+    slot
+}
+
+pub fn Core.note_off(mut c: Core, note: u8) -> u64 {
+    c.engine.note_off(note)
+}
+
+pub fn Core.panic(mut c: Core) {
+    for n in 0..128u64 {
+        let _ = c.engine.note_off(n.to_u8())
+    }
+}
+
+pub fn Core.button(mut c: Core, control: u8) {
+    if control == BTN_FX {
+        let next: bool = !c.dry
+        c.set_dry(next)
+        c.status = if next { STATUS_DRY } else { STATUS_WET }
+    } else if control == BTN_EDIT {
+        c.next_preset()
+        c.status = STATUS_PRESET
+    } else if control == BTN_PLAY {
+        c.panic()
+        c.status = STATUS_PANIC
+    } else if control == BTN_SAVE {
+        // Step 5 adds flash storage; Step 3 only reports the stub.
+        c.status = STATUS_SAVE_STUB
+    } else if control == BTN_HOME {
+        c.status = STATUS_HOME
+    }
+}
+
+pub fn Core.set_pot(mut c: Core, value: u32) {
+    c.pot = if value > 1023u32 { 1023u32 } else { value }
+}
+
+pub fn Core.voice_count(c: Core) -> u64 {
+    c.engine.pool.active_count()
+}
+
+pub fn Core.held_count(c: Core) -> u64 {
+    c.engine.pool.held_count()
+}
+
+pub fn Core.status_text(c: Core) -> str {
+    if c.status == STATUS_PANIC {
+        "PLAY: ALL OFF"
+    } else if c.status == STATUS_PRESET {
+        "EDIT: PRESET"
+    } else if c.status == STATUS_DRY {
+        "FX: DRY ON"
+    } else if c.status == STATUS_WET {
+        "FX: WET ON"
+    } else if c.status == STATUS_SAVE_STUB {
+        "SAVE: STEP 5"
+    } else if c.status == STATUS_HOME {
+        "HOME"
+    } else {
+        "READY"
+    }
+}
+
+pub fn Core.push_event(mut c: Core, ev: sound.Event) -> bool {
+    c.engine.push_event(ev)
+}
+
+fn apply_core_event(mut c: Core, ev: sound.Event) {
+    c.engine.bar = ev.bar
+    c.engine.beat = ev.beat
+    match ev.kind {
+        .NoteOn { note } => {
+            let _ = c.note_on(note)
+        }
+        .NoteOff { note } => {
+            let _ = c.note_off(note)
+        }
+        .Macro { index, value } => {
+            c.set_macro(index, value)
+        }
+        .Clock { bpm } => {
+            let b: f32 = sound.finite_f32(bpm)
+            c.engine.bpm = sound.clamp_f32(b, 20.0f32, 300.0f32)
+        }
+    }
+}
+
+fn render_pad(mut c: Core) -> f32 {
+    let sum: f32 = 0.0f32
+    for i in 0..sound.MAX_VOICES {
+        if !(c.engine.pool.slots[i].state is .Free) {
+            let s: f32 = c.engine.voices[i].next()
+            sum += s
+            if c.engine.voices[i].stage == ENV_OFF_CODE {
+                c.engine.pool.finish(i)
+            }
+        }
+    }
+    sum
+}
+
+/// Render one audio block into stereo f32 slices (128 frames from the
+/// firmware and host renderer). Updates scope/peak/level and block count.
+pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 {
+    let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..n {
+        while c.engine.event_len > 0u64 && c.engine.events[0].sample <= c.engine.sample_time {
+            let ev: sound.Event = c.engine.events[0]
+            let m: u64 = c.engine.event_len - 1u64
+            for j in 0..m {
+                c.engine.events[j] = c.engine.events[j + 1u64]
+            }
+            c.engine.event_len = m
+            apply_core_event(mut c, ev)
+        }
+        let beat_inc: f32 = c.engine.bpm / (60.0f32 * c.engine.rate)
+        let pad: f32 = render_pad(mut c)
+        let out_l: f32 = 0.0f32
+        let out_r: f32 = 0.0f32
+        if c.engine.dry {
+            out_l = pad
+            out_r = pad
+        } else {
+            let ch: (f32, f32) = lofi.fx.chorus_process(mut c.engine.chorus, pad, pad)
+            let tp: (f32, f32) = lofi.fx.tape_process(mut c.engine.tape, ch.0, ch.1)
+            let rv: (f32, f32) = c.engine.reverb.process(tp.0, tp.1)
+            let mix: f32 = c.engine.reverb.mix
+            out_l = tp.0 + rv.0 * mix
+            out_r = tp.1 + rv.1 * mix
+        }
+        left[i] = sound.soft_limit(out_l)
+        right[i] = sound.soft_limit(out_r)
+        c.engine.frames_rendered += 1u64
+        c.engine.sample_time += 1u64
+        c.engine.beat += beat_inc
+        if c.engine.beat >= 4.0f32 {
+            c.engine.beat -= 4.0f32
+            c.engine.bar += 1u32
+        }
+    }
+    let peak: f32 = 0.0f32
+    let scoped: u64 = if n < 128u64 { n } else { 128u64 }
+    for i in 0..scoped {
+        let s: f32 = left[i]
+        c.scope[i] = s
+        let a: f32 = if s < 0.0f32 { -s } else { s }
+        if a > peak {
+            peak = a
+        }
+    }
+    c.peak = peak
+    c.level = peak
+    c.blocks += 1u64
+    n
+}
+
+pub fn Core.scope_at(c: Core, i: u32) -> f32 {
+    if i < 128u32 {
+        c.scope[i.to_u64()]
+    } else {
+        0.0f32
+    }
+}

@@ -1,0 +1,60 @@
+// Built-in presets for the Step 3 pad firmware.
+//
+// Preset storage in flash (`store`) is Step 5; until then these four presets
+// give the EDIT button something useful to cycle. All values are f32 macros
+// in 0..1 in the same order as the panel: Tone, Movement, Attack, Release,
+// Tape, Space, Bed.
+
+namespace lofi.preset
+
+pub const COUNT: u32 = 4u32
+
+pub fn name_of(index: u32) -> str {
+    if index == 1u32 {
+        "TAPE PAD"
+    } else if index == 2u32 {
+        "DRY INIT"
+    } else if index == 3u32 {
+        "DEEP SPACE"
+    } else {
+        "WARM PAD"
+    }
+}
+
+pub fn macros_of(index: u32) -> [f32; 7] {
+    if index == 1u32 {
+        // TAPE PAD: darker, moving, more tape and a little space.
+        [0.48f32, 0.72f32, 0.55f32, 0.72f32, 0.78f32, 0.35f32, 0.25f32]
+    } else if index == 2u32 {
+        // DRY INIT: clean, quick pad for sampling into the MPC.
+        [0.55f32, 0.0f32, 0.20f32, 0.50f32, 0.0f32, 0.0f32, 0.0f32]
+    } else if index == 3u32 {
+        // DEEP SPACE: slow, wide and wet.
+        [0.42f32, 0.85f32, 0.65f32, 0.85f32, 0.35f32, 0.90f32, 0.10f32]
+    } else {
+        // WARM PAD: matches sound.DEFAULT_MACROS.
+        [0.60f32, 0.60f32, 0.45f32, 0.60f32, 0.45f32, 0.48f32, 0.0f32]
+    }
+}
+
+pub fn dry_of(index: u32) -> bool {
+    index == 2u32
+}
+
+pub fn macro_name(index: u8) -> str {
+    if index == 0u8 {
+        "TONE"
+    } else if index == 1u8 {
+        "MOVEMENT"
+    } else if index == 2u8 {
+        "ATTACK"
+    } else if index == 3u8 {
+        "RELEASE"
+    } else if index == 4u8 {
+        "TAPE"
+    } else if index == 5u8 {
+        "SPACE"
+    } else {
+        "BED"
+    }
+}

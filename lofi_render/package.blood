@@ -1,0 +1,10 @@
+Package {
+    name: "lofi_render"
+    version: "0.1.0"
+    entry: "lofi_render.main"
+    caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "sound" }
+        Dep { name: "lofi", allow_ffi: true }
+    ]
+}

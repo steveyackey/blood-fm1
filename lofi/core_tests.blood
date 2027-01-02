@@ -1,0 +1,243 @@
+namespace lofi.core_tests
+
+priv fn near(a: f32, b: f32, tol: f32) -> bool {
+    let d: f32 = a - b
+    let ad: f32 = if d < 0.0f32 { -d } else { d }
+    ad <= tol
+}
+
+test "presets names macros and edit cycling" {
+    assert lofi.preset.COUNT == 4u32
+    assert lofi.preset.name_of(0u32) == "WARM PAD"
+    assert lofi.preset.name_of(1u32) == "TAPE PAD"
+    assert lofi.preset.name_of(2u32) == "DRY INIT"
+    assert lofi.preset.name_of(3u32) == "DEEP SPACE"
+    assert lofi.preset.dry_of(2u32)
+    assert !lofi.preset.dry_of(0u32)
+    let m0: [f32; 7] = lofi.preset.macros_of(0u32)
+    for i in 0..7u64 {
+        assert m0[i] == sound.DEFAULT_MACROS[i]
+    }
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    assert c.preset_index == 0u32
+    assert c.macro_value(0u8) == sound.DEFAULT_MACROS[0]
+    c.button(lofi.core.BTN_EDIT)
+    assert c.preset_index == 1u32
+    assert c.status == lofi.core.STATUS_PRESET
+    assert c.status_text() == "EDIT: PRESET"
+    assert near(c.macro_value(4u8), 0.78f32, 0.0001f32)
+    c.button(lofi.core.BTN_EDIT)
+    assert c.preset_index == 2u32
+    assert c.dry
+    assert c.engine.dry
+    c.button(lofi.core.BTN_EDIT)
+    assert c.preset_index == 3u32
+    assert !c.dry
+    c.button(lofi.core.BTN_EDIT)
+    assert c.preset_index == 0u32
+    // Unknown button is ignored.
+    c.button(5u8)
+    assert c.preset_index == 0u32
+}
+
+test "knobs map to seven macros with clamping" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    // Encoder i -> macro i; one detent = 0.0625.
+    c.encoder(0u8, 2i32)
+    assert near(c.macro_value(0u8), 0.725f32, 0.0001f32)
+    c.encoder(1u8, -2i32)
+    assert near(c.macro_value(1u8), 0.475f32, 0.0001f32)
+    c.encoder(2u8, -100i32)
+    assert c.macro_value(2u8) == 0.0f32
+    c.encoder(3u8, 100i32)
+    assert c.macro_value(3u8) == 1.0f32
+    c.encoder(4u8, 1i32)
+    assert near(c.macro_value(4u8), 0.5125f32, 0.0001f32)
+    c.encoder(5u8, 0i32)
+    assert near(c.macro_value(5u8), 0.48f32, 0.0001f32)
+    c.encoder(6u8, 4i32)
+    assert near(c.macro_value(6u8), 0.25f32, 0.0001f32)
+    // Out-of-range encoder and macro indices are ignored.
+    c.encoder(7u8, 4i32)
+    c.turn_macro(9u8, 4i32)
+    c.set_macro(9u8, 0.5f32)
+    assert c.macro_value(9u8) == 0.0f32
+    // set_macro sanitizes NaN/out-of-range.
+    c.set_macro(0u8, 99.0f32)
+    assert c.macro_value(0u8) == 1.0f32
+    c.set_macro(0u8, -99.0f32)
+    assert c.macro_value(0u8) == 0.0f32
+}
+
+test "buttons dry panic save home and pot" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.button(lofi.core.BTN_FX)
+    assert c.dry && c.engine.dry
+    assert c.status_text() == "FX: DRY ON"
+    c.button(lofi.core.BTN_FX)
+    assert !c.dry && !c.engine.dry
+    assert c.status_text() == "FX: WET ON"
+    c.button(lofi.core.BTN_SAVE)
+    assert c.status_text() == "SAVE: STEP 5"
+    c.button(lofi.core.BTN_HOME)
+    assert c.status_text() == "HOME"
+    c.set_pot(4096u32)
+    assert c.pot == 1023u32
+    c.set_pot(800u32)
+    assert c.pot == 800u32
+
+    let _ = c.note_on(60u8)
+    let _ = c.note_on(64u8)
+    assert c.voice_count() == 2u64
+    assert c.held_count() == 2u64
+    c.button(lofi.core.BTN_PLAY)
+    assert c.status == lofi.core.STATUS_PANIC
+    assert c.status_text() == "PLAY: ALL OFF"
+    assert c.held_count() == 0u64
+}
+
+test "fixed block render updates scope level and voices" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.set_dry(true)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    let n: u64 = c.render_block(mut l, mut r)
+    assert n == 128u64
+    assert c.blocks == 1u64
+    assert c.engine.sample_time == 128u64
+    assert c.engine.frames_rendered == 128u64
+    assert c.peak == 0.0f32
+    let _ = c.note_on(60u8)
+    let _ = c.render_block(mut l, mut r)
+    assert c.blocks == 2u64
+    assert c.peak > 0.0f32
+    assert c.level > 0.0f32
+    assert c.engine.held_count() == 1u64
+    assert c.engine.pool.active_count() == 1u64
+    let mut_ok: bool = true
+    for i in 0..128u64 {
+        if !std.f32.is_finite(l[i]) || !std.f32.is_finite(r[i]) {
+            mut_ok = false
+        }
+        if l[i] > 1.0f32 || l[i] < -1.0f32 {
+            mut_ok = false
+        }
+    }
+    assert mut_ok
+    assert c.scope_at(0u32) == l[0]
+    let _ = c.note_off(60u8)
+    assert c.held_count() == 0u64
+}
+
+test "repeatable mode deterministic blocks and seed changes output" {
+    let a = lofi.core.Core.new()
+    a.init(lofi.core.firmware_config())
+    let b = lofi.core.Core.new()
+    b.init(lofi.core.firmware_config())
+    let c = lofi.core.Core.new()
+    c.init(sound.Config { sample_rate: sound.SAMPLE_RATE, repeatable: true, seed: 12345u64 })
+    let la: [f32; 128] = [0.0f32; 128]
+    let ra: [f32; 128] = [0.0f32; 128]
+    let lb: [f32; 128] = [0.0f32; 128]
+    let rb: [f32; 128] = [0.0f32; 128]
+    let lc: [f32; 128] = [0.0f32; 128]
+    let rc: [f32; 128] = [0.0f32; 128]
+    let _ = a.note_on(60u8)
+    let _ = b.note_on(60u8)
+    let _ = c.note_on(60u8)
+    let same: bool = true
+    let diff: bool = false
+    for blk in 0..4u64 {
+        let _ = a.render_block(mut la, mut ra)
+        let _ = b.render_block(mut lb, mut rb)
+        let _ = c.render_block(mut lc, mut rc)
+        for i in 0..128u64 {
+            if la[i] != lb[i] || ra[i] != rb[i] {
+                same = false
+            }
+            if la[i] != lc[i] || ra[i] != rc[i] {
+                diff = true
+            }
+        }
+    }
+    assert same
+    assert diff
+}
+
+test "dry block matches sound engine render" {
+    let core = lofi.core.Core.new()
+    core.init(lofi.core.firmware_config())
+    core.set_dry(true)
+    let e = sound.Engine.new()
+    e.init(lofi.core.firmware_config())
+    e.set_dry(true)
+    let _ = core.note_on(60u8)
+    let _ = e.note_on(60u8)
+    let l1: [f32; 128] = [0.0f32; 128]
+    let r1: [f32; 128] = [0.0f32; 128]
+    let l2: [f32; 128] = [0.0f32; 128]
+    let r2: [f32; 128] = [0.0f32; 128]
+    let _ = core.render_block(mut l1, mut r1)
+    let _ = e.render(mut l2, mut r2)
+    let close: bool = true
+    for i in 0..128u64 {
+        if !near(l1[i], l2[i], 0.01f32) || !near(r1[i], r2[i], 0.01f32) {
+            close = false
+        }
+    }
+    assert close
+}
+
+test "wet block is close to sound engine render" {
+    let core = lofi.core.Core.new()
+    core.init(lofi.core.firmware_config())
+    let e = sound.Engine.new()
+    e.init(lofi.core.firmware_config())
+    let _ = core.note_on(60u8)
+    let _ = e.note_on(60u8)
+    let l1: [f32; 128] = [0.0f32; 128]
+    let r1: [f32; 128] = [0.0f32; 128]
+    let l2: [f32; 128] = [0.0f32; 128]
+    let r2: [f32; 128] = [0.0f32; 128]
+    let _ = core.render_block(mut l1, mut r1)
+    let _ = e.render(mut l2, mut r2)
+    let close: bool = true
+    for i in 0..128u64 {
+        if !near(l1[i], l2[i], 0.02f32) || !near(r1[i], r2[i], 0.02f32) {
+            close = false
+        }
+    }
+    assert close
+}
+
+test "sample timestamped events applied at block boundaries" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    c.set_dry(true)
+    assert c.push_event(sound.Event.note_on(128u64, 0u32, 0.0f32, 60u8))
+    assert c.push_event(sound.Event.macro(256u64, 0u32, 0.0f32, sound.MACRO_TONE, 0.1f32))
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    let _ = c.render_block(mut l, mut r)
+    assert c.held_count() == 0u64
+    assert c.macro_value(sound.MACRO_TONE) == sound.DEFAULT_MACROS[0]
+    let _ = c.render_block(mut l, mut r)
+    assert c.held_count() == 1u64
+    assert c.macro_value(sound.MACRO_TONE) == sound.DEFAULT_MACROS[0]
+    let _ = c.render_block(mut l, mut r)
+    assert near(c.macro_value(sound.MACRO_TONE), 0.1f32, 0.0001f32)
+}
+
+test "preset macro names in panel order" {
+    assert lofi.preset.macro_name(0u8) == "TONE"
+    assert lofi.preset.macro_name(1u8) == "MOVEMENT"
+    assert lofi.preset.macro_name(2u8) == "ATTACK"
+    assert lofi.preset.macro_name(3u8) == "RELEASE"
+    assert lofi.preset.macro_name(4u8) == "TAPE"
+    assert lofi.preset.macro_name(5u8) == "SPACE"
+    assert lofi.preset.macro_name(6u8) == "BED"
+}

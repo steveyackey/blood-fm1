@@ -1,0 +1,84 @@
+// Host-only WAV header and metrics for lofi_render (16-bit stereo PCM).
+
+namespace lofi_render.wav
+
+@overflow(wrap)
+fn push_u16_le(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte((v & 0xFFu16).to_u8())
+    out.push_byte(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+@overflow(wrap)
+fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFFu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// 44-byte RIFF/WAVE PCM header, byte-identical to emulator/audio_wav.blood.
+@overflow(wrap)
+pub fn append_wav_header(mut out: std.bytes.Bytes, sample_rate: u32, frames: u64) {
+    let data_bytes: u32 = (frames * 4u64).to_u32()
+    out.push_bytes(b"RIFF")
+    push_u32_le(mut out, 36u32 + data_bytes)
+    out.push_bytes(b"WAVEfmt ")
+    push_u32_le(mut out, 16u32)
+    push_u16_le(mut out, 1u16)
+    push_u16_le(mut out, 2u16)
+    push_u32_le(mut out, sample_rate)
+    push_u32_le(mut out, sample_rate * 4u32)
+    push_u16_le(mut out, 4u16)
+    push_u16_le(mut out, 16u16)
+    out.push_bytes(b"data")
+    push_u32_le(mut out, data_bytes)
+}
+
+pub fn push_frame(mut out: std.bytes.Bytes, left: f32, right: f32) {
+    push_u16_le(mut out, lofi.pcm.pcm16_from_sample(left))
+    push_u16_le(mut out, lofi.pcm.pcm16_from_sample(right))
+}
+
+@derive(Copy)
+pub struct MetricsAccum {
+    pub frames: u64
+    pub peak: f32
+    pub sumsq_l: f32
+    pub sumsq_r: f32
+    pub active: u64
+}
+
+pub fn MetricsAccum.new() -> MetricsAccum {
+    MetricsAccum {
+        frames: 0u64
+        peak: 0.0f32
+        sumsq_l: 0.0f32
+        sumsq_r: 0.0f32
+        active: 0u64
+    }
+}
+
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+pub fn MetricsAccum.add(mut m: MetricsAccum, left: f32, right: f32) {
+    m.frames += 1u64
+    let al: f32 = abs_f32(left)
+    let ar: f32 = abs_f32(right)
+    if al > m.peak { m.peak = al }
+    if ar > m.peak { m.peak = ar }
+    m.sumsq_l += left * left
+    m.sumsq_r += right * right
+    if al > 0.00001f32 || ar > 0.00001f32 {
+        m.active += 1u64
+    }
+}
+
+pub fn rms_of(m: MetricsAccum) -> f32 {
+    if m.frames == 0u64 {
+        0.0f32
+    } else {
+        std.f32.sqrt((m.sumsq_l + m.sumsq_r) / (2.0f32 * m.frames.to_f32()))
+    }
+}
