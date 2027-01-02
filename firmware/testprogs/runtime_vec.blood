@@ -1,0 +1,89 @@
+namespace firmware.testprogs.runtime_vec
+
+// Firmware runtime check: Vec growth/sum, string formatting, and heap reuse
+// over a long allocation loop.  Writes results into the reserved scratch
+// window (0x01C50000..0x01C70000) for inspection with `fm1 memory`:
+//   0x01C60000  sum of Vec values
+//   0x01C60004  length of formatted text "n=<sum + 12345>"
+//   0x01C60008  formatted text bytes (UTF-8)
+//   0x01C60100  long-loop reuse checksum
+//   0x01C60200  0x600DCAFE when the whole test reached the end
+
+fn write_u32(addr: u32, v: u32) needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(addr, v)
+}
+
+@overflow(wrap)
+fn write_text(addr: u32, s: str) needs { firmware.mmio.Mmio } {
+    let i: u64 = 0u64
+    while i < s.len() {
+        firmware.mmio.poke8(addr + i.to_u32(), s.byte(i))
+        i = i + 1u64
+    }
+}
+
+@overflow(wrap)
+fn vec_sum() -> u32 {
+    let v = Vec.new<u32>()
+    let i: u32 = 0u32
+    while i < 1000u32 {
+        v.push(i)
+        i = i + 1u32
+    }
+    let sum: u32 = 0u32
+    let j: u64 = 0u64
+    while j < v.len() {
+        sum = sum + v[j]
+        j = j + 1u64
+    }
+    sum
+}
+
+@overflow(wrap)
+fn format_result(sum: u32) -> str {
+    let n: u32 = sum + 12345u32
+    "n=${n}"
+}
+
+@overflow(wrap)
+fn reuse_loop() -> u32 {
+    let total: u32 = 0u32
+    let k: u32 = 0u32
+    while k < 20000u32 {
+        let tmp = Vec.new<u32>()
+        let j: u32 = 0u32
+        while j < 64u32 {
+            tmp.push(k + j)
+            j = j + 1u32
+        }
+        let q: u64 = 0u64
+        while q < tmp.len() {
+            total = total + tmp[q]
+            q = q + 1u64
+        }
+        k = k + 1u32
+    }
+    total
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let sum: u32 = vec_sum()
+        write_u32(0x01C60000u32, sum)
+        let text: str = format_result(sum)
+        write_u32(0x01C60004u32, text.len().to_u32())
+        write_text(0x01C60008u32, text)
+        let reused: u32 = reuse_loop()
+        write_u32(0x01C60100u32, reused)
+        write_u32(0x01C60200u32, 0x600DCAFEu32)
+        while true {
+        }
+    }
+    0u8
+}
+
+test "vec sum and text helper math" {
+    assert format_result(499500u32) == "n=511845"
+    assert format_result(0u32) == "n=12345"
+}

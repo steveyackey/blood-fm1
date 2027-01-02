@@ -1,0 +1,21 @@
+namespace firmware.testprogs.overflow
+
+// Deliberate u32 overflow: writes a marker, then must trap before the word at
+// 0x01C60004 is written.  Build with `fm1 fw build firmware.testprogs.overflow.entry`.
+
+@inline(never)
+fn add_one(v: u32) -> u32 {
+    v + 1u32
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        firmware.mmio.poke32(0x01C60000u32, 0x11111111u32)
+        let x: u32 = add_one(0xFFFFFFFFu32)
+        firmware.mmio.poke32(0x01C60004u32, x)
+    }
+    while true {
+    }
+    0u8
+}

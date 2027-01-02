@@ -2,12 +2,13 @@
 
 Firmware here is written in **Blood** and built for the FM-1's pi32v2 CPU by
 `fm1 fw build`, which is itself Blood code (`emulator/fw.blood`). Blood cannot
-target pi32v2 directly yet, so the build uses Blood's LLVM IR output:
+target pi32v2 directly yet, so the build starts from Blood's 32-bit WebAssembly
+LLVM IR output and rewrites it:
 
 ```text
-firmware/*.blood  --(blood build --emit ir)-->  LLVM IR shards
-    --(target rewrite in Blood)-->  pi32v2 LLVM IR
-    --(pi32v2-clang -mcpu=ac791n)-->  pi32v2 objects + firmware/platform/mmio.c
+firmware/*.blood  --(blood build --target wasm32 --emit ir)-->  LLVM IR shards
+    --(target/layout rewrite in Blood)-->  pi32v2 LLVM IR
+    --(pi32v2-clang -mcpu=ac791n)-->  pi32v2 objects + generated platform IR
     --(pi32v2-clang + crt0.S + fm1.ld)-->  fw.elf / fw.bin
 ```
 
@@ -16,11 +17,15 @@ Everything except the unavoidable target pieces is Blood:
 | Piece | Language | Why |
 | --- | --- | --- |
 | Firmware programs (`*.blood`, `mmio.blood`) | Blood | the firmware logic |
-| Build driver (`emulator/fw.blood`) | Blood | runs Blood, rewrites IR, runs clang/objcopy, links |
+| Build driver (`emulator/fw.blood`) | Blood | runs Blood, rewrites IR, emits platform IR, links |
 | `firmware/platform/crt0.S` | asm | must set stacks/copy data before any Blood code runs |
-| `firmware/platform/fm1.ld` | linker script | links at `0x02000120`, RAM data/stacks |
-| `firmware/platform/mmio.c` | C (tiny shim) | volatile MMIO access and Blood's bare-metal runtime hooks |
+| `firmware/platform/fm1.ld` | linker script | links at `0x02000120`, RAM data/stacks, DMA/scratch window |
+| Generated platform IR | LLVM IR written by `fw.blood` | volatile `fw_read8/16/32`, `fw_write8/16/32`, `fw_barrier`, fixed-RAM wasm-memory hooks, and `memcpy`/`memmove`/`memset` loops |
 | pi32v2 clang/ld | upstream toolchain | pinned in `flake.nix` as `pi32v2-llvm` (23.1.8-6) |
+
+There is no C file in `firmware/`. Blood 0.0.30 has no public volatile access,
+so `fw.blood` generates the tiny volatile register shim as LLVM IR (Step 3 of
+`docs/emulator/more-blood.md`).
 
 ## Building and running
 
@@ -42,9 +47,9 @@ blood run emulator.main -- fw build firmware.blink.entry
 ```
 
 Options: `--out DIR` (default `build/fw`), `--toolchain DIR`, `--blood BIN`,
-`--opt 0|1|2|3|s|z`, `--quiet`. Run from the workspace root (platform files and
-`blood build` are relative to it). The build writes IR and objects to
-`DIR/ir` and `DIR/obj` for inspection.
+`--opt 0|1|2|3|s|z` (default `2`), `--quiet`. Run from the workspace root
+(platform files and `blood build` are relative to it). The build writes IR and
+objects to `DIR/ir` and `DIR/obj` for inspection.
 
 ## Writing a program
 
@@ -75,15 +80,39 @@ pub fn entry() -> u8 {
 }
 ```
 
-Keep programs free of hosted `std` (the build compiles only the user shards;
-`std` runtime shards are skipped). Wrap arithmetic with `@overflow(wrap)` or
-provide trap hooks before relying on checked operations; float/bounds/string
-runtime is not linked yet. `firmware.blink.next_value` shows a small pure
-helper with a host test.
+Blood's runtime (`rt.ll`) and reachable std shards are compiled and linked;
+`--gc-sections` drops unused code. `Vec`, strings, `str` formatting, floats and
+checked arithmetic work in firmware. Wrapping helpers need `@overflow(wrap)`;
+other arithmetic traps on overflow. The heap starts at `__heap_start`
+(`__bss_end`) and stops at the DMA/scratch window `0x01C50000`; its fixed RAM
+size is 453 64 KiB pages (`0x1C5`). The linker script reserves
+`0x01C50000..0x01C70000` for fixed DMA/scratch buffers (demos use 0x01C50000
+for the screen framebuffer/audio buffers and 0x01C6F000 for status words), so
+the heap never overlaps them.
 
 `tests` run on the host as usual (`blood test firmware`); the code in an
 `@export` function is also compiled in host checks, so avoid raw addresses
 outside firmware-only helpers if the test runs them.
+
+## Test programs
+
+`firmware/testprogs/` holds regression firmware:
+
+| Entry | Checks |
+| --- | --- |
+| `firmware.testprogs.layout.entry` | slice, `str`, `Option<u64>`, `u64` after `u8`, `f64` after `u16`, and `[AItem; 3]` written by one `@inline(never)` function and read by another at `--opt 0` and `--opt 2`; writes results at `0x01C61000` and magic `0x600DCAFE` at `0x01C61034` |
+| `firmware.testprogs.runtime_vec.entry` | `Vec` growth/sum, `str` formatting `"n=..."`, and heap reuse over 20,000 alloc/free iterations; results at `0x01C60000..`, magic `0x600DCAFE` at `0x01C60200` |
+| `firmware.testprogs.volatile.entry` | at `--opt 2`, two writes to one register both remain, a polling loop reads every time, and 8/16/32-bit accesses round-trip |
+| `firmware.testprogs.overflow.entry` | deliberate `u32` overflow traps before the next write |
+| `firmware.testprogs.bounds.entry` | deliberate slice out-of-bounds traps before the next write |
+| `firmware.testprogs.oom.entry` | `Vec` exhaustion traps cleanly at the heap limit instead of touching stacks |
+
+Traps write `__blood_last_trap` (`{ kind, expr_id, fn_id_or_name, len }`) at
+the fixed reserved address `0x01C6FFF0` (`__blood_trap_mailbox`) and execute an
+illegal instruction. Current `fm1 run --json` records the
+`illegal-instruction` exception but keeps counting to the step limit; naming
+the Blood trap kind/source position needs the `fm1 run` patch described in
+the handoff notes (read `0x01C6FFF0` and stop on the illegal instruction).
 
 ## Adding a program
 
@@ -99,17 +128,17 @@ program when an entry is selected.
 
 ## Limits (current)
 
-- **Slices, strings and structs containing them can compute wrong results with no
-  build error.** See [more-blood.md](../docs/emulator/more-blood.md) for the cause and the fix.
-- Hosted `std`, heap, threads and C++ are not available on the target; the
-  build compiles only Blood user shards and skips the std shards.
-- If a program uses a module-level constant in an exported function, Blood
-  emits a C-export context wrapper using TLS; `fw.blood`'s IR rewrite replaces
-  the TLS address intrinsic with a normal global and `mmio.c` supplies the
-  no-op hooks and TLS storage. Keep module constants simple for now.
-- Trap paths (`__blood_trap_*`) are not linked yet; use wrapping arithmetic.
+- Fixed RAM, no threads, no C++ or hosted OS services. `malloc`/`free`,
+  `memcpy`/`memmove`/`memset`, `strlen`, `memcmp` and float helpers come from
+  the wasm runtime; `fw_memory_grow` always fails (-1), so allocation past the
+  heap traps cleanly rather than growing memory.
+- Exported functions keep Blood's reentry guard, so interrupts must enter
+  Blood through a new path before interrupt handlers can be written. The
+  guard is removed around our own `fw_*` register calls so polling loops keep
+  full speed.
+- Trap reports in `fm1 run` still show only the CPU's illegal-instruction
+  exception; `__blood_last_trap` holds the Blood trap kind and source ids.
 - Output is `fw.elf`/`fw.bin` (and `fw.fwsc` with `--fwsc`, built by
-  `package.wrap_app`). ELF loading in `fm1 run` is a later step; use
-  `fw.bin --raw` or `fw.fwsc`.
+  `package.wrap_app`).
 - Packages have no type-101 resource region or type-102 extra region yet;
   self-contained app images work.

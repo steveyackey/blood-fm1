@@ -5,8 +5,8 @@ namespace firmware.demos.led_blink
 // PB7) and column/row multiplexed LEDs (PA9, PA10, PH6, PH9).
 //
 // When no key is held the LED lines show a 4-row chaser; a held key lights its
-// own LED and its control id (1-based) is published in RAM at 0x01C48000 so a
-// debugger/CLI can read it.  Scan count is at 0x01C48004.
+// own LED and its control id (1-based) is published in RAM at 0x01C6F000 so a
+// debugger/CLI can read it.  Scan count is at 0x01C6F004.
 
 // KEYMAP rows 1..4, columns 0..10; 0xFFFF means no key at that matrix cell.
 @overflow(wrap)
@@ -76,7 +76,7 @@ fn delay(iterations: u32) needs { firmware.mmio.Mmio } {
         i = i + 1u32
     }
     if sink == 0x12345678u32 {
-        firmware.mmio.poke32(0x01C48008u32, sink)
+        firmware.mmio.poke32(0x01C6F008u32, sink)
     }
 }
 
@@ -142,8 +142,8 @@ pub fn entry() -> u8 {
             }
             scans = scans + 1u32
             chase = chase + 1u32
-            firmware.mmio.poke32(0x01C48000u32, last)
-            firmware.mmio.poke32(0x01C48004u32, scans)
+            firmware.mmio.poke32(0x01C6F000u32, last)
+            firmware.mmio.poke32(0x01C6F004u32, scans)
         }
     }
     0u8

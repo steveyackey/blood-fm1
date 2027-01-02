@@ -1,0 +1,213 @@
+namespace firmware.testprogs.layout
+
+// pi32v2 struct layout test.  Each kind of field is written by one
+// @inline(never) function and read by another @inline(never) function, so the
+// same struct crosses a real call boundary at --opt 0 and --opt 2.  The entry
+// writes results into the reserved scratch window at 0x01C61000 for checking
+// with `fm1 memory`:
+//   0x01C61000  slice::sum            0x01C61020  f64 small field
+//   0x01C61004  str result low        0x01C61024  f64 value matched (1)
+//   0x01C61008  str result high       0x01C61028  array-of-structs value low
+//   0x01C6100C  Option<u64> low       0x01C6102C  array-of-structs value high
+//   0x01C61010  Option<u64> high      0x01C61030  array-of-structs small sum
+//   0x01C61014  i64-after-u8 flag     0x01C61034  magic 0x600DCAFE when done
+//   0x01C61018  i64-after-u8 low
+//   0x01C6101C  i64-after-u8 high
+// Build with `fm1 fw build firmware.testprogs.layout.entry --opt 0` and
+// `--opt 2`.
+
+const ITEMS: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+
+@derive(Copy)
+struct SliceWrap {
+    items: [u32]
+    tail: u32
+}
+
+@inline(never)
+fn write_slice(items: [u32], tail: u32) -> SliceWrap {
+    SliceWrap { items: items, tail: tail }
+}
+
+@inline(never)
+@overflow(wrap)
+fn read_slice(w: SliceWrap) -> u32 {
+    let t: u32 = w.tail
+    for x in w.items {
+        t = t + x
+    }
+    t
+}
+
+struct StrWrap {
+    text: str
+    tail: u64
+}
+
+@inline(never)
+fn write_str() -> StrWrap {
+    StrWrap { text: "layout-ok", tail: 1234u64 }
+}
+
+@inline(never)
+@overflow(wrap)
+fn read_str(w: StrWrap) -> u64 {
+    let n: u64 = w.text.len()
+    let first: u64 = w.text.byte(0u64).to_u64()
+    let last: u64 = w.text.byte(n - 1u64).to_u64()
+    w.tail * 100000u64 + n * 1000u64 + first * 10u64 + last
+}
+
+@derive(Copy)
+struct OptWrap {
+    opt: Option<u64>
+    tail: u32
+}
+
+@inline(never)
+fn write_opt(v: u64, tail: u32) -> OptWrap {
+    OptWrap { opt: .Some(v), tail: tail }
+}
+
+@inline(never)
+@overflow(wrap)
+fn read_opt(w: OptWrap) -> u64 {
+    let v: u64 = match w.opt {
+        .Some(x) => x
+        .None => 0u64
+    }
+    v + w.tail.to_u64()
+}
+
+@derive(Copy)
+struct Small64 {
+    flag: u8
+    value: u64
+}
+
+@inline(never)
+fn write_small64() -> Small64 {
+    Small64 { flag: 5u8, value: 0x1122334455667788u64 }
+}
+
+@inline(never)
+fn read_small64_flag(w: Small64) -> u8 {
+    w.flag
+}
+
+@inline(never)
+fn read_small64_value(w: Small64) -> u64 {
+    w.value
+}
+
+@derive(Copy)
+struct F64Wrap {
+    flag: u16
+    value: f64
+}
+
+@inline(never)
+fn write_f64() -> F64Wrap {
+    F64Wrap { flag: 9u16, value: 3.5f64 }
+}
+
+@inline(never)
+fn read_f64_flag(w: F64Wrap) -> u16 {
+    w.flag
+}
+
+@inline(never)
+fn read_f64_ok(w: F64Wrap) -> u32 {
+    if w.value == 3.5f64 { 1u32 } else { 0u32 }
+}
+
+@derive(Copy)
+struct AItem {
+    small: u8
+    value: u64
+}
+
+@inline(never)
+fn write_items() -> [AItem; 3] {
+    [
+        AItem { small: 1u8, value: 0x0102030405060708u64 },
+        AItem { small: 2u8, value: 0x1112131415161718u64 },
+        AItem { small: 3u8, value: 0x2122232425262728u64 },
+    ]
+}
+
+@inline(never)
+@overflow(wrap)
+fn read_items_value(xs: [AItem; 3]) -> u64 {
+    let s: u64 = 0u64
+    for x in xs {
+        s = s + x.value
+    }
+    s
+}
+
+@inline(never)
+@overflow(wrap)
+fn read_items_small(xs: [AItem; 3]) -> u64 {
+    let s: u64 = 0u64
+    for x in xs {
+        s = s + x.small.to_u64()
+    }
+    s
+}
+
+fn write_u32(addr: u32, v: u32) needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(addr, v)
+}
+
+@overflow(wrap)
+fn write_u64(addr: u32, v: u64) needs { firmware.mmio.Mmio } {
+    firmware.mmio.poke32(addr, (v & 0xFFFFFFFFu64).to_u32())
+    firmware.mmio.poke32(addr + 4u32, (v >> 32u64).to_u32())
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let slice_val: u32 = read_slice(write_slice(ITEMS[0..4], 100u32))
+        write_u32(0x01C61000u32, slice_val)
+
+        let str_val: u64 = read_str(write_str())
+        write_u64(0x01C61004u32, str_val)
+
+        let opt_val: u64 = read_opt(write_opt(0x1122334455667788u64, 0x1000u32))
+        write_u64(0x01C6100Cu32, opt_val)
+
+        let small = write_small64()
+        write_u32(0x01C61014u32, read_small64_flag(small).to_u32())
+        write_u64(0x01C61018u32, read_small64_value(small))
+
+        let flt = write_f64()
+        write_u32(0x01C61020u32, read_f64_flag(flt).to_u32())
+        write_u32(0x01C61024u32, read_f64_ok(flt))
+
+        let items = write_items()
+        write_u64(0x01C61028u32, read_items_value(items))
+        write_u32(0x01C61030u32, read_items_small(items).to_u32())
+
+        write_u32(0x01C61034u32, 0x600DCAFEu32)
+        while true {
+        }
+    }
+    0u8
+}
+
+test "layout readers see writer fields" {
+    assert read_slice(write_slice(ITEMS[0..4], 100u32)) == 110u32
+    assert read_str(write_str()) == 123410187u64
+    assert read_opt(write_opt(0x1122334455667788u64, 0x1000u32)) == 0x1122334455668788u64
+    let small = write_small64()
+    assert read_small64_flag(small) == 5u8
+    assert read_small64_value(small) == 0x1122334455667788u64
+    let flt = write_f64()
+    assert read_f64_flag(flt) == 9u16
+    assert read_f64_ok(flt) == 1u32
+    let items = write_items()
+    assert read_items_value(items) == 0x3336393C3F424548u64
+    assert read_items_small(items) == 6u64
+}

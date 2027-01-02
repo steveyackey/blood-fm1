@@ -1,6 +1,7 @@
 namespace firmware.mmio
 
-// Volatile hardware access.  Implementations live in firmware/platform/mmio.c.
+// Volatile hardware access.  Implementations are generated as LLVM IR by
+// emulator/fw.blood (no C shim file).
 
 extern service Mmio {
     fn read8(addr: u32) -> u8 = "fw_read8"

@@ -1,0 +1,20 @@
+namespace firmware.testprogs.oom
+
+// Deliberate out-of-memory: pushes into a Vec until the fixed FM-1 heap is
+// exhausted.  Must trap cleanly instead of writing into the stacks.
+// Build with `fm1 fw build firmware.testprogs.oom.entry`.
+
+@overflow(wrap)
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let v = Vec.new<u32>()
+        let i: u32 = 0u32
+        while true {
+            v.push(i)
+            i = i + 1u32
+        }
+        firmware.mmio.poke32(0x01C60004u32, i)
+    }
+    0u8
+}

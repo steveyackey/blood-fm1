@@ -177,31 +177,1402 @@ fn clean_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
-fn rewrite_ir(text: str) -> str {
-    let out: str = ""
-    let lines = std.text.lines(text)
-    let i: u64 = 0u64
-    while i < lines.len() {
-        let line: str = lines[i]
-        if line.starts_with("target datalayout =") {
-            out.push("target datalayout = \"e-m:e-p:32:32-i1:32-i64:32-f64:32-n8:16:32-a:0:32-S32\"\n")
-        } else if line.starts_with("target triple =") {
-            out.push("target triple = \"pi32v2-unknown-unknown-elf\"\n")
+// ---------------------------------------------------------------------------
+// pi32v2 LLVM IR rewrite.
+//
+// Blood emits wasm32 IR: pointers are 4 bytes, but i64/f64 fields align to 8
+// bytes.  The pi32v2 ABI aligns them to 4.  Struct layouts must therefore be
+// padded explicitly so field offsets, sizes and array strides stay identical
+// to Blood's wasm32 layout.  This pass parses the types it sees, rewrites
+// struct definitions and inline struct types with explicit padding fields,
+// and shifts indices in insertvalue/extractvalue/getelementptr.  Unknown type
+// shapes fail the build.
+
+enum IrError {
+    Bad { message: str }
+    NotType
+}
+
+struct IrNode {
+    kind: u8 // 0 primitive, 1 named ref, 2 array, 3 struct
+    name: str
+    count: u64
+    elem: u64
+    fields: Vec<u64>
+}
+
+struct TypeCtx {
+    nodes: Vec<IrNode>
+    named_names: Vec<str>
+    named_nodes: Vec<u64>
+}
+
+@derive(Copy)
+struct SizeAlign {
+    size: u64
+    align: u64
+}
+
+@derive(Copy)
+struct ParsedNode {
+    node: u64
+    end: u64
+}
+
+struct LayoutRes {
+    orig_size: u64
+    orig_align: u64
+    new_size: u64
+    new_align: u64
+    text: str
+    map: Vec<u64>
+    field_text: Vec<str>
+    field_orig: Vec<i64>
+}
+
+struct FieldCalc {
+    off: u64
+    ns: u64
+    na: u64
+    text: str
+}
+
+struct PadField {
+    text: str
+    size: u64
+    align: u64
+}
+
+@derive(Copy)
+struct Span {
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+struct IndexInfo {
+    is_const: bool
+    value: u64
+    start: u64
+    end: u64
+}
+
+struct Repl {
+    start: u64
+    end: u64
+    text: str
+}
+
+@derive(Copy)
+struct ReadNumber {
+    value: u64
+    end: u64
+}
+
+@overflow(wrap)
+fn align_up(v: u64, a: u64) -> u64 {
+    if a <= 1u64 {
+        v
+    } else {
+        ((v + a - 1u64) / a) * a
+    }
+}
+
+fn skip_ws(s: str, pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i = i + 1u64
         } else {
-            let fixed: str = std.text.replace(line, "\"target-cpu\"=\"apple-m1\"", "\"target-cpu\"=\"ac791n\"")
-            fixed = std.text.replace(fixed, " thread_local(initialexec)", "")
-            if fixed.contains("call ptr @llvm.threadlocal.address.p0(ptr @") {
-                // Bare-metal pi32v2 has no TLS: turn the TLS address intrinsic
-                // into a plain address of the (now ordinary) global.
-                fixed = std.text.replace(fixed, "call ptr @llvm.threadlocal.address.p0(ptr @", "getelementptr inbounds i8, ptr @")
-                fixed = std.text.replace(fixed, ")", ", i64 0")
+            break
+        }
+    }
+    i
+}
+
+fn is_ident_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b == 46u8 || b == 45u8 || b == 36u8
+}
+
+fn is_type_start(b: u8) -> bool {
+    b == 37u8 || b == 123u8 || b == 91u8 || b == 60u8 || b == 40u8 || is_ident_char(b)
+}
+
+fn read_number(s: str, pos: u64) -> ReadNumber fails { IrError } {
+    let i: u64 = pos
+    let v: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        v = v * 10u64 + (b - 48u8).to_u64()
+        i = i + 1u64
+    }
+    if i == pos {
+        fail IrError.NotType
+    }
+    ReadNumber { value: v, end: i }
+}
+
+fn prim_size_align(name: str) -> SizeAlign fails { IrError } {
+    if name == "i1" {
+        SizeAlign { size: 1u64, align: 1u64 }
+    } else if name == "i8" {
+        SizeAlign { size: 1u64, align: 1u64 }
+    } else if name == "i16" {
+        SizeAlign { size: 2u64, align: 2u64 }
+    } else if name == "i32" {
+        SizeAlign { size: 4u64, align: 4u64 }
+    } else if name == "i64" {
+        SizeAlign { size: 8u64, align: 8u64 }
+    } else if name == "i128" {
+        SizeAlign { size: 16u64, align: 16u64 }
+    } else if name == "half" {
+        SizeAlign { size: 2u64, align: 2u64 }
+    } else if name == "float" {
+        SizeAlign { size: 4u64, align: 4u64 }
+    } else if name == "double" {
+        SizeAlign { size: 8u64, align: 8u64 }
+    } else if name == "fp128" {
+        SizeAlign { size: 16u64, align: 16u64 }
+    } else if name == "ptr" {
+        SizeAlign { size: 4u64, align: 4u64 }
+    } else if name == "void" || name == "label" || name == "metadata" {
+        SizeAlign { size: 1u64, align: 1u64 }
+    } else {
+        fail IrError.NotType
+    }
+}
+
+fn parse_type_node(mut ctx: TypeCtx, s: str, pos: u64) -> ParsedNode fails { IrError } {
+    let i: u64 = skip_ws(s, pos)
+    if i >= s.len() {
+        fail IrError.NotType
+    }
+    let b: u8 = s.byte(i)
+    if b == 37u8 { // named type %name
+        let j: u64 = i + 1u64
+        while j < s.len() && is_ident_char(s.byte(j)) {
+            j = j + 1u64
+        }
+        if j == i + 1u64 {
+            fail IrError.NotType
+        }
+        let name: str = s[i + 1u64..j].clone()
+        let idx: u64 = ctx.nodes.len()
+        ctx.nodes.push(IrNode { kind: 1u8, name: name, count: 0u64, elem: 0u64, fields: Vec.new<u64>() })
+        return ParsedNode { node: idx, end: j }
+    }
+    if b == 123u8 { // struct type { ... }
+        let cur: u64 = skip_ws(s, i + 1u64)
+        let fields = Vec.new<u64>()
+        if cur < s.len() && s.byte(cur) == 125u8 {
+            let idx: u64 = ctx.nodes.len()
+            ctx.nodes.push(IrNode { kind: 3u8, name: "", count: 0u64, elem: 0u64, fields: fields })
+            return ParsedNode { node: idx, end: cur + 1u64 }
+        }
+        while true {
+            let fpos: u64 = skip_ws(s, cur)
+            if fpos >= s.len() || !is_type_start(s.byte(fpos)) {
+                if fields.len() > 0u64 {
+                    fail IrError.Bad { message: "unsupported or unknown type in struct" }
+                }
+                fail IrError.NotType
             }
-            out.push(fixed)
-            out.push("\n")
+            let child: ParsedNode = parse_type_node(mut ctx, s, fpos)?
+            fields.push(child.node)
+            let k: u64 = skip_ws(s, child.end)
+            if k >= s.len() {
+                fail IrError.NotType
+            }
+            let c: u8 = s.byte(k)
+            if c == 44u8 {
+                cur = k + 1u64
+            } else if c == 125u8 {
+                let idx: u64 = ctx.nodes.len()
+                ctx.nodes.push(IrNode { kind: 3u8, name: "", count: 0u64, elem: 0u64, fields: fields })
+                return ParsedNode { node: idx, end: k + 1u64 }
+            } else {
+                fail IrError.NotType
+            }
+        }
+    }
+    if b == 91u8 { // [N x T]
+        let j: u64 = skip_ws(s, i + 1u64)
+        if j >= s.len() || s.byte(j) < 48u8 || s.byte(j) > 57u8 {
+            fail IrError.NotType
+        }
+        let num: ReadNumber = read_number(s, j)?
+        let k: u64 = skip_ws(s, num.end)
+        if k >= s.len() || s.byte(k) != 120u8 {
+            fail IrError.NotType
+        }
+        let elem_pos: u64 = skip_ws(s, k + 1u64)
+        let elem: ParsedNode = parse_type_node(mut ctx, s, elem_pos)?
+        let e: u64 = skip_ws(s, elem.end)
+        if e >= s.len() || s.byte(e) != 93u8 {
+            fail IrError.NotType
+        }
+        let idx: u64 = ctx.nodes.len()
+        ctx.nodes.push(IrNode { kind: 2u8, name: "", count: num.value, elem: elem.node, fields: Vec.new<u64>() })
+        return ParsedNode { node: idx, end: e + 1u64 }
+    }
+    if b == 60u8 { // packed struct <{ ... }> or vector <N x T>
+        let j0: u64 = skip_ws(s, i + 1u64)
+        if j0 < s.len() && s.byte(j0) == 123u8 {
+            let cur: u64 = skip_ws(s, j0 + 1u64)
+            let fields = Vec.new<u64>()
+            if cur < s.len() && s.byte(cur) == 125u8 {
+                let e: u64 = skip_ws(s, cur + 1u64)
+                if e >= s.len() || s.byte(e) != 62u8 {
+                    fail IrError.Bad { message: "malformed packed struct type in IR" }
+                }
+                let idx: u64 = ctx.nodes.len()
+                ctx.nodes.push(IrNode { kind: 5u8, name: "", count: 0u64, elem: 0u64, fields: fields })
+                return ParsedNode { node: idx, end: e + 1u64 }
+            }
+            while true {
+                let fpos: u64 = skip_ws(s, cur)
+                if fpos >= s.len() || !is_type_start(s.byte(fpos)) {
+                    if fields.len() > 0u64 {
+                        fail IrError.Bad { message: "unsupported or unknown type in packed struct" }
+                    }
+                    fail IrError.NotType
+                }
+                let child: ParsedNode = parse_type_node(mut ctx, s, fpos)?
+                fields.push(child.node)
+                let k: u64 = skip_ws(s, child.end)
+                if k >= s.len() {
+                    fail IrError.NotType
+                }
+                let c: u8 = s.byte(k)
+                if c == 44u8 {
+                    cur = k + 1u64
+                } else if c == 125u8 {
+                    let e: u64 = skip_ws(s, k + 1u64)
+                    if e >= s.len() || s.byte(e) != 62u8 {
+                        fail IrError.Bad { message: "malformed packed struct type in IR" }
+                    }
+                    let idx: u64 = ctx.nodes.len()
+                    ctx.nodes.push(IrNode { kind: 5u8, name: "", count: 0u64, elem: 0u64, fields: fields })
+                    return ParsedNode { node: idx, end: e + 1u64 }
+                } else {
+                    fail IrError.NotType
+                }
+            }
+        }
+        if j0 >= s.len() || s.byte(j0) < 48u8 || s.byte(j0) > 57u8 {
+            fail IrError.Bad { message: "malformed vector type in IR" }
+        }
+        let num: ReadNumber = read_number(s, j0)?
+        let k: u64 = skip_ws(s, num.end)
+        if k >= s.len() || s.byte(k) != 120u8 {
+            fail IrError.Bad { message: "malformed vector type in IR" }
+        }
+        let elem_pos: u64 = skip_ws(s, k + 1u64)
+        let elem: ParsedNode = parse_type_node(mut ctx, s, elem_pos)?
+        let e: u64 = skip_ws(s, elem.end)
+        if e >= s.len() || s.byte(e) != 62u8 {
+            fail IrError.Bad { message: "malformed vector type in IR" }
+        }
+        let idx: u64 = ctx.nodes.len()
+        ctx.nodes.push(IrNode { kind: 4u8, name: "", count: num.value, elem: elem.node, fields: Vec.new<u64>() })
+        return ParsedNode { node: idx, end: e + 1u64 }
+    }
+    if b == 40u8 { // function type: not expected
+        fail IrError.Bad { message: "unsupported function type in IR" }
+    }
+    let j: u64 = i
+    while j < s.len() && is_ident_char(s.byte(j)) {
+        j = j + 1u64
+    }
+    let tok: str = s[i..j].clone()
+    if tok.is_empty() {
+        fail IrError.NotType
+    }
+    let _sa: SizeAlign = prim_size_align(tok)?
+    let idx: u64 = ctx.nodes.len()
+    ctx.nodes.push(IrNode { kind: 0u8, name: tok, count: 0u64, elem: 0u64, fields: Vec.new<u64>() })
+    ParsedNode { node: idx, end: j }
+}
+
+fn find_named_node(ctx: TypeCtx, name: str) -> u64 fails { IrError } {
+    let i: u64 = 0u64
+    while i < ctx.named_names.len() {
+        if ctx.named_names[i] == name {
+            return ctx.named_nodes[i]
         }
         i = i + 1u64
     }
+    fail IrError.Bad { message: "unknown named type %$name in IR" }
+}
+
+fn resolve_node(ctx: TypeCtx, idx: u64) -> u64 fails { IrError } {
+    let cur: u64 = idx
+    let steps: u64 = 0u64
+    while ctx.nodes[cur].kind == 1u8 {
+        if steps >= 64u64 {
+            fail IrError.Bad { message: "named type alias cycle in IR" }
+        }
+        let name: str = ctx.nodes[cur].name.clone()
+        cur = find_named_node(ctx, name)?
+        steps = steps + 1u64
+    }
+    cur
+}
+
+fn pad_for(cur: u64, gap: u64) -> PadField {
+    if gap == 4u64 && cur % 4u64 == 0u64 {
+        PadField { text: "i32", size: 4u64, align: 4u64 }
+    } else {
+        PadField { text: "[${gap} x i8]", size: gap, align: 1u64 }
+    }
+}
+
+fn layout_node_depth(ctx: TypeCtx, idx: u64, depth: u64) -> LayoutRes fails { IrError } {
+    if depth > 64u64 {
+        fail IrError.Bad { message: "type nesting too deep in IR" }
+    }
+    let kind: u8 = ctx.nodes[idx].kind
+    if kind == 0u8 {
+        let name: str = ctx.nodes[idx].name.clone()
+        let sa: SizeAlign = prim_size_align(name)?
+        let na: u64 = if sa.align > 4u64 { 4u64 } else { sa.align }
+        LayoutRes {
+            orig_size: sa.size,
+            orig_align: sa.align,
+            new_size: sa.size,
+            new_align: na,
+            text: name,
+            map: Vec.new<u64>(),
+            field_text: Vec.new<str>(),
+            field_orig: Vec.new<i64>(),
+        }
+    } else if kind == 1u8 {
+        let name: str = ctx.nodes[idx].name.clone()
+        let target: u64 = find_named_node(ctx, name)?
+        let r: LayoutRes = layout_node_depth(ctx, target, depth + 1u64)?
+        r.text = "%$name"
+        r
+    } else if kind == 2u8 {
+        let count: u64 = ctx.nodes[idx].count
+        let elem_idx: u64 = ctx.nodes[idx].elem
+        let el: LayoutRes = layout_node_depth(ctx, elem_idx, depth + 1u64)?
+        LayoutRes {
+            orig_size: count * el.orig_size,
+            orig_align: el.orig_align,
+            new_size: count * el.new_size,
+            new_align: el.new_align,
+            text: "[${count} x ${el.text}]",
+            map: Vec.new<u64>(),
+            field_text: Vec.new<str>(),
+            field_orig: Vec.new<i64>(),
+        }
+    } else if kind == 4u8 {
+        let count: u64 = ctx.nodes[idx].count
+        let elem_idx: u64 = ctx.nodes[idx].elem
+        let el: LayoutRes = layout_node_depth(ctx, elem_idx, depth + 1u64)?
+        let bytes: u64 = count * el.orig_size
+        let va: u64 = if bytes >= 16u64 { 16u64 } else { el.orig_align }
+        LayoutRes {
+            orig_size: bytes,
+            orig_align: va,
+            new_size: count * el.new_size,
+            new_align: el.new_align,
+            text: "<${count} x ${el.text}>",
+            map: Vec.new<u64>(),
+            field_text: Vec.new<str>(),
+            field_orig: Vec.new<i64>(),
+        }
+    } else if kind == 5u8 {
+        let n: u64 = ctx.nodes[idx].fields.len()
+        let osize: u64 = 0u64
+        let nsize: u64 = 0u64
+        let text: str = ""
+        text.push("<{ ")
+        let map = Vec.new<u64>()
+        let field_text = Vec.new<str>()
+        let field_orig = Vec.new<i64>()
+        let k: u64 = 0u64
+        while k < n {
+            let fnode: u64 = ctx.nodes[idx].fields[k]
+            let fl: LayoutRes = layout_node_depth(ctx, fnode, depth + 1u64)?
+            if k > 0u64 {
+                text.push(", ")
+            }
+            text.push(fl.text)
+            field_text.push(fl.text.clone())
+            field_orig.push(k.to_i64())
+            map.push(k)
+            osize = osize + fl.orig_size
+            nsize = nsize + fl.new_size
+            k = k + 1u64
+        }
+        text.push(" }>")
+        LayoutRes {
+            orig_size: osize,
+            orig_align: 1u64,
+            new_size: nsize,
+            new_align: 1u64,
+            text: text,
+            map: map,
+            field_text: field_text,
+            field_orig: field_orig,
+        }
+    } else {
+        let n: u64 = ctx.nodes[idx].fields.len()
+        let calcs = Vec.new<FieldCalc>()
+        let orig_cur: u64 = 0u64
+        let orig_align: u64 = 1u64
+        let k: u64 = 0u64
+        while k < n {
+            let fnode: u64 = ctx.nodes[idx].fields[k]
+            let fl: LayoutRes = layout_node_depth(ctx, fnode, depth + 1u64)?
+            let off: u64 = align_up(orig_cur, fl.orig_align)
+            orig_cur = off + fl.orig_size
+            if fl.orig_align > orig_align {
+                orig_align = fl.orig_align
+            }
+            calcs.push(FieldCalc {
+                off: off,
+                ns: fl.new_size,
+                na: fl.new_align,
+                text: fl.text,
+            })
+            k = k + 1u64
+        }
+        let orig_total: u64 = align_up(orig_cur, orig_align)
+        let text: str = "{"
+        let had: u64 = 0u64
+        let cur_new: u64 = 0u64
+        let new_align: u64 = 1u64
+        let map = Vec.new<u64>()
+        let field_text = Vec.new<str>()
+        let field_orig = Vec.new<i64>()
+        let j: u64 = 0u64
+        while j < n {
+            let target: u64 = calcs[j].off
+            let na: u64 = calcs[j].na
+            let ns: u64 = calcs[j].ns
+            let ftext: str = calcs[j].text.clone()
+            let nat: u64 = align_up(cur_new, na)
+            if nat > target || cur_new > target {
+                fail IrError.Bad { message: "cannot align padded struct field in IR" }
+            }
+            if cur_new < target {
+                let gap: u64 = target - cur_new
+                let pad: PadField = pad_for(cur_new, gap)
+                if had > 0u64 {
+                    text.push(", ")
+                }
+                text.push(pad.text)
+                field_text.push(pad.text)
+                field_orig.push(-1i64)
+                cur_new = cur_new + pad.size
+                if pad.align > new_align {
+                    new_align = pad.align
+                }
+                had = had + 1u64
+            }
+            if cur_new != target {
+                fail IrError.Bad { message: "padded struct offset mismatch in IR" }
+            }
+            if had > 0u64 {
+                text.push(", ")
+            }
+            map.push(field_text.len())
+            field_text.push(ftext.clone())
+            field_orig.push(j.to_i64())
+            text.push(ftext)
+            cur_new = cur_new + ns
+            if na > new_align {
+                new_align = na
+            }
+            had = had + 1u64
+            j = j + 1u64
+        }
+        if cur_new > orig_total {
+            fail IrError.Bad { message: "padded struct exceeds wasm size in IR" }
+        }
+        if cur_new < orig_total {
+            let gap: u64 = orig_total - cur_new
+            let pad: PadField = pad_for(cur_new, gap)
+            if had > 0u64 {
+                text.push(", ")
+            }
+            text.push(pad.text)
+            field_text.push(pad.text)
+            field_orig.push(-1i64)
+            cur_new = cur_new + pad.size
+            if pad.align > new_align {
+                new_align = pad.align
+            }
+        }
+        text.push("}")
+        if cur_new != orig_total {
+            fail IrError.Bad { message: "padded struct size mismatch in IR" }
+        }
+        LayoutRes {
+            orig_size: orig_total,
+            orig_align: orig_align,
+            new_size: cur_new,
+            new_align: new_align,
+            text: text,
+            map: map,
+            field_text: field_text,
+            field_orig: field_orig,
+        }
+    }
+}
+
+fn layout_node(ctx: TypeCtx, idx: u64) -> LayoutRes fails { IrError } {
+    layout_node_depth(ctx, idx, 0u64)?
+}
+
+fn bytes_finish(b: std.bytes.Bytes, what: str) -> str fails { IrError } {
+    let s: str = try { std.text.from_utf8_slice(std.bytes.Bytes.view_of(b))? } catch {
+        std.Malformed { .. } => { fail IrError.Bad { message: "non-UTF-8 IR while $what" } }
+    }
+    s
+}
+
+// Rewrite all inline type expressions on one line.
+fn rewrite_types_line(mut ctx: TypeCtx, line: str) -> str fails { IrError } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let n: u64 = line.len()
+    while i < n {
+        let c: u8 = line.byte(i)
+        if c == 34u8 { // string literal
+            out.push_byte(c)
+            i = i + 1u64
+            while i < n {
+                let b: u8 = line.byte(i)
+                out.push_byte(b)
+                i = i + 1u64
+                if b == 92u8 && i < n {
+                    out.push_byte(line.byte(i))
+                    i = i + 1u64
+                } else if b == 34u8 {
+                    break
+                }
+            }
+            continue
+        }
+        if c == 33u8 && i + 1u64 < n && line.byte(i + 1u64) == 123u8 { // metadata !{
+            let depth: u64 = 0u64
+            while i < n {
+                let b: u8 = line.byte(i)
+                out.push_byte(b)
+                i = i + 1u64
+                if b == 34u8 {
+                    while i < n {
+                        let sb: u8 = line.byte(i)
+                        out.push_byte(sb)
+                        i = i + 1u64
+                        if sb == 92u8 && i < n {
+                            out.push_byte(line.byte(i))
+                            i = i + 1u64
+                        } else if sb == 34u8 {
+                            break
+                        }
+                    }
+                    continue
+                }
+                if b == 123u8 {
+                    depth = depth + 1u64
+                } else if b == 125u8 {
+                    depth = depth - 1u64
+                    if depth == 0u64 {
+                        break
+                    }
+                }
+            }
+            continue
+        }
+        let lt_type: bool = c == 60u8 && i + 1u64 < n
+            && (line.byte(i + 1u64) == 123u8 || (line.byte(i + 1u64) >= 48u8 && line.byte(i + 1u64) <= 57u8))
+        if c == 123u8 || c == 91u8 || lt_type { // possible inline type
+            let mark: u64 = ctx.nodes.len()
+            let res: Result<ParsedNode, IrError> = try parse_type_node(mut ctx, line, i)
+            match res {
+                .Ok(p) => {
+                    let lay: LayoutRes = layout_node(ctx, p.node)?
+                    out.push_str(lay.text)
+                    i = p.end
+                    continue
+                }
+                .Err(e) => {
+                    match e {
+                        IrError.Bad { message } => {
+                            fail IrError.Bad { message: message }
+                        }
+                        IrError.NotType => {
+                            ctx.nodes.truncate(mark)
+                            out.push_byte(c)
+                            i = i + 1u64
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        out.push_byte(c)
+        i = i + 1u64
+    }
+    bytes_finish(out, "rewriting types")?
+}
+
+fn split_top(s: str, start: u64, end: u64) -> Vec<Span> {
+    let parts = Vec.new<Span>()
+    let i: u64 = start
+    let last: u64 = start
+    let depth: u64 = 0u64
+    while i < end {
+        let c: u8 = s.byte(i)
+        if c == 34u8 {
+            i = i + 1u64
+            while i < end {
+                let b: u8 = s.byte(i)
+                if b == 92u8 {
+                    i = i + 2u64
+                } else if b == 34u8 {
+                    i = i + 1u64
+                    break
+                } else {
+                    i = i + 1u64
+                }
+            }
+            continue
+        }
+        if c == 40u8 || c == 91u8 || c == 123u8 {
+            depth = depth + 1u64
+        } else if c == 41u8 || c == 93u8 || c == 125u8 {
+            if depth > 0u64 {
+                depth = depth - 1u64
+            }
+        } else if c == 44u8 && depth == 0u64 {
+            parts.push(Span { start: last, end: i })
+            last = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if last < end {
+        parts.push(Span { start: last, end: end })
+    }
+    parts
+}
+
+fn trim_span(s: str, sp: Span) -> Span {
+    let a: u64 = sp.start
+    let b: u64 = sp.end
+    while a < b {
+        let c: u8 = s.byte(a)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            a = a + 1u64
+        } else {
+            break
+        }
+    }
+    while b > a {
+        let c: u8 = s.byte(b - 1u64)
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            b = b - 1u64
+        } else {
+            break
+        }
+    }
+    Span { start: a, end: b }
+}
+
+fn parse_bare_index(s: str, sp: Span) -> IndexInfo fails { IrError } {
+    let t: Span = trim_span(s, sp)
+    if t.start >= t.end {
+        fail IrError.Bad { message: "empty aggregate index in IR" }
+    }
+    let i: u64 = t.start
+    while i < t.end && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+        i = i + 1u64
+    }
+    if i != t.end {
+        fail IrError.Bad { message: "malformed aggregate index in IR" }
+    }
+    let num: ReadNumber = read_number(s, t.start)?
+    IndexInfo { is_const: true, value: num.value, start: t.start, end: t.end }
+}
+
+fn parse_gep_index(s: str, sp: Span) -> IndexInfo fails { IrError } {
+    let t: Span = trim_span(s, sp)
+    if t.start >= t.end {
+        fail IrError.Bad { message: "empty GEP index in IR" }
+    }
+    let i: u64 = t.start
+    while i < t.end {
+        let b: u8 = s.byte(i)
+        if b == 32u8 || b == 9u8 {
+            break
+        }
+        i = i + 1u64
+    }
+    if i >= t.end {
+        fail IrError.Bad { message: "malformed GEP index in IR" }
+    }
+    let v: Span = trim_span(s, Span { start: i, end: t.end })
+    if v.start >= v.end {
+        fail IrError.Bad { message: "malformed GEP index value in IR" }
+    }
+    let first: u8 = s.byte(v.start)
+    if first >= 48u8 && first <= 57u8 {
+        let num: ReadNumber = read_number(s, v.start)?
+        if num.end != v.end {
+            fail IrError.Bad { message: "malformed GEP index value in IR" }
+        }
+        IndexInfo { is_const: true, value: num.value, start: v.start, end: v.end }
+    } else {
+        IndexInfo { is_const: false, value: 0u64, start: v.start, end: v.end }
+    }
+}
+
+fn struct_field_map(ctx: TypeCtx, node: u64, idx: u64) -> u64 fails { IrError } {
+    let rn: u64 = resolve_node(ctx, node)?
+    if ctx.nodes[rn].kind != 3u8 {
+        fail IrError.Bad { message: "struct index applied to non-struct type in IR" }
+    }
+    let lay: LayoutRes = layout_node(ctx, rn)?
+    if idx >= lay.map.len() {
+        fail IrError.Bad { message: "struct field index out of range in IR" }
+    }
+    lay.map[idx]
+}
+
+fn struct_field_node(ctx: TypeCtx, node: u64, idx: u64) -> u64 fails { IrError } {
+    let rn: u64 = resolve_node(ctx, node)?
+    if ctx.nodes[rn].kind != 3u8 || idx >= ctx.nodes[rn].fields.len() {
+        fail IrError.Bad { message: "struct field index out of range in IR" }
+    }
+    ctx.nodes[rn].fields[idx]
+}
+
+fn apply_repls(line: str, repls: Vec<Repl>) -> str {
+    let out = std.text.Builder.new()
+    let cur: u64 = 0u64
+    let i: u64 = 0u64
+    while i < repls.len() {
+        let r: Repl = repls[i]
+        if r.start > cur {
+            out.push_str_range(line, cur, r.start - cur)
+        }
+        out.push_str(r.text)
+        cur = r.end
+        i = i + 1u64
+    }
+    if cur < line.len() {
+        out.push_str_range(line, cur, line.len() - cur)
+    }
+    out.finish()
+}
+
+fn rewrite_instruction_line(line: str, mut ctx: TypeCtx) -> str fails { IrError } {
+    let has_ins: bool = line.contains("insertvalue")
+    let has_ext: bool = line.contains("extractvalue")
+    let has_gep: bool = line.contains("getelementptr")
+    if !has_ins && !has_ext && !has_gep {
+        return line.clone()
+    }
+    let repls = Vec.new<Repl>()
+    if has_ins || has_ext {
+        let kw: str = if has_ins { "insertvalue" } else { "extractvalue" }
+        let pos: u64 = match try std.text.find(line, kw) {
+            .Ok(v) => v
+            .Err(_) => { return line.clone() }
+        }
+        let p: u64 = skip_ws(line, pos + kw.len())
+        let tnode: ParsedNode = parse_type_node(mut ctx, line, p)?
+        let parts: Vec<Span> = split_top(line, tnode.end, line.len())
+        let first_idx: u64 = if has_ins { 2u64 } else { 1u64 }
+        if parts.len() <= first_idx {
+            fail IrError.Bad { message: "malformed $kw in IR" }
+        }
+        let cur_node: u64 = tnode.node
+        let k: u64 = first_idx
+        while k < parts.len() {
+            let info: IndexInfo = parse_bare_index(line, parts[k])?
+            let rnode: u64 = resolve_node(ctx, cur_node)?
+            let kind: u8 = ctx.nodes[rnode].kind
+            if kind == 3u8 {
+                let new_idx: u64 = struct_field_map(ctx, cur_node, info.value)?
+                if new_idx != info.value {
+                    repls.push(Repl { start: info.start, end: info.end, text: "${new_idx}" })
+                }
+                cur_node = struct_field_node(ctx, cur_node, info.value)?
+            } else if kind == 2u8 {
+                cur_node = ctx.nodes[rnode].elem
+            } else {
+                fail IrError.Bad { message: "$kw indexes a non-aggregate type in IR" }
+            }
+            k = k + 1u64
+        }
+    } else {
+        let pos: u64 = match try std.text.find(line, "getelementptr") {
+            .Ok(v) => v
+            .Err(_) => { return line.clone() }
+        }
+        let mut_p: u64 = skip_ws(line, pos + 13u64)
+        while true {
+            if mut_p + 8u64 <= line.len() && line[mut_p..mut_p + 8u64] == "inbounds" {
+                mut_p = skip_ws(line, mut_p + 8u64)
+            } else if mut_p + 7u64 <= line.len() && line[mut_p..mut_p + 7u64] == "inrange" {
+                let q: u64 = skip_ws(line, mut_p + 7u64)
+                if q < line.len() && line.byte(q) == 40u8 {
+                    let e: u64 = match try std.text.find_from(line, ")", q) {
+                        .Ok(v) => v
+                        .Err(_) => { return line.clone() }
+                    }
+                    mut_p = skip_ws(line, e + 1u64)
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        let tnode: ParsedNode = parse_type_node(mut ctx, line, mut_p)?
+        let cpos: u64 = skip_ws(line, tnode.end)
+        if cpos >= line.len() || line.byte(cpos) != 44u8 {
+            fail IrError.Bad { message: "malformed getelementptr in IR" }
+        }
+        let parts: Vec<Span> = split_top(line, cpos + 1u64, line.len())
+        if parts.len() < 3u64 {
+            return apply_repls(line, repls)
+        }
+        let cur_type: u64 = tnode.node
+        let k: u64 = 2u64
+        while k < parts.len() {
+            let info: IndexInfo = parse_gep_index(line, parts[k])?
+            let rnode: u64 = resolve_node(ctx, cur_type)?
+            let kind: u8 = ctx.nodes[rnode].kind
+            if kind == 3u8 {
+                if !info.is_const {
+                    fail IrError.Bad { message: "non-constant struct field index in GEP" }
+                }
+                let new_idx: u64 = struct_field_map(ctx, cur_type, info.value)?
+                if new_idx != info.value {
+                    repls.push(Repl { start: info.start, end: info.end, text: "${new_idx}" })
+                }
+                cur_type = struct_field_node(ctx, cur_type, info.value)?
+            } else if kind == 2u8 {
+                cur_type = ctx.nodes[rnode].elem
+            } else {
+                break
+            }
+            k = k + 1u64
+        }
+    }
+    if repls.len() == 0u64 {
+        return line.clone()
+    }
+    apply_repls(line, repls)
+}
+
+fn find_pos(s: str, needle: str) -> u64 {
+    match try std.text.find(s, needle) {
+        .Ok(v) => v
+        .Err(_) => s.len()
+    }
+}
+
+fn type_affected(ctx: TypeCtx, idx: u64) -> bool fails { IrError } {
+    let rn: u64 = resolve_node(ctx, idx)?
+    let kind: u8 = ctx.nodes[rn].kind
+    if kind == 3u8 {
+        let lay: LayoutRes = layout_node(ctx, rn)?
+        if lay.field_orig.len() > ctx.nodes[rn].fields.len() {
+            return true
+        }
+        let k: u64 = 0u64
+        while k < ctx.nodes[rn].fields.len() {
+            let fnode: u64 = ctx.nodes[rn].fields[k]
+            if type_affected(ctx, fnode)? {
+                return true
+            }
+            k = k + 1u64
+        }
+        false
+    } else if kind == 2u8 || kind == 4u8 {
+        let enode: u64 = ctx.nodes[rn].elem
+        type_affected(ctx, enode)?
+    } else if kind == 5u8 {
+        let k: u64 = 0u64
+        while k < ctx.nodes[rn].fields.len() {
+            let fnode: u64 = ctx.nodes[rn].fields[k]
+            if type_affected(ctx, fnode)? {
+                return true
+            }
+            k = k + 1u64
+        }
+        false
+    } else {
+        false
+    }
+}
+
+fn join_const_parts(parts: Vec<str>, open: str, close: str) -> str {
+    let out: str = ""
+    out.push(open)
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(parts[i].clone())
+        i = i + 1u64
+    }
+    out.push(close)
     out
+}
+
+fn rewrite_const_elem(mut ctx: TypeCtx, expected: u64, s: str, sp: Span) -> str fails { IrError } {
+    let t: Span = trim_span(s, sp)
+    let etn: ParsedNode = parse_type_node(mut ctx, s, t.start)?
+    let type_text: str = s[t.start..etn.end].clone()
+    let vstart: u64 = skip_ws(s, etn.end)
+    let vspan: Span = trim_span(s, Span { start: vstart, end: t.end })
+    let value_text: str = s[vspan.start..vspan.end].clone()
+    let new_value: str = rewrite_const_value(mut ctx, expected, value_text)?
+    let out: str = type_text
+    out.push(" ")
+    out.push(new_value)
+    out
+}
+
+fn rewrite_const_value(mut ctx: TypeCtx, type_node: u64, value: str) -> str fails { IrError } {
+    if !type_affected(ctx, type_node)? {
+        return value.clone()
+    }
+    let rn: u64 = resolve_node(ctx, type_node)?
+    let kind: u8 = ctx.nodes[rn].kind
+    if value == "zeroinitializer" || value == "undef" || value == "poison" {
+        return value.clone()
+    }
+    if kind == 3u8 {
+        let orig_count: u64 = ctx.nodes[rn].fields.len()
+        if !value.starts_with("{") || !value.ends_with("}") {
+            fail IrError.Bad { message: "unsupported struct constant shape in IR" }
+        }
+        if value.len() < 2u64 {
+            fail IrError.Bad { message: "malformed struct constant in IR" }
+        }
+        let parts: Vec<Span> = split_top(value, 1u64, value.len() - 1u64)
+        if orig_count == 0u64 {
+            if parts.len() == 0u64 {
+                return "{}"
+            }
+            fail IrError.Bad { message: "struct constant field count mismatch in IR" }
+        }
+        if parts.len() != orig_count {
+            fail IrError.Bad { message: "struct constant field count mismatch in IR" }
+        }
+        let fields = Vec.new<str>()
+        let k: u64 = 0u64
+        while k < orig_count {
+            let fnode: u64 = ctx.nodes[rn].fields[k]
+            fields.push(rewrite_const_elem(mut ctx, fnode, value, parts[k])?)
+            k = k + 1u64
+        }
+        let lay: LayoutRes = layout_node(ctx, rn)?
+        let out_fields = Vec.new<str>()
+        let f: u64 = 0u64
+        while f < lay.field_orig.len() {
+            let orig: i64 = lay.field_orig[f]
+            if orig < 0i64 {
+                let ftext: str = lay.field_text[f].clone()
+                let zero: str = if ftext == "i32" {
+                    "i32 0"
+                } else {
+                    "${ftext} zeroinitializer"
+                }
+                out_fields.push(zero)
+            } else {
+                out_fields.push(fields[orig.to_u64()].clone())
+            }
+            f = f + 1u64
+        }
+        join_const_parts(out_fields, "{ ", " }")
+    } else if kind == 5u8 {
+        let count: u64 = ctx.nodes[rn].fields.len()
+        if !value.starts_with("<{") || !value.ends_with("}>") {
+            fail IrError.Bad { message: "unsupported packed struct constant shape in IR" }
+        }
+        if value.len() < 4u64 {
+            fail IrError.Bad { message: "malformed packed struct constant in IR" }
+        }
+        let parts: Vec<Span> = split_top(value, 2u64, value.len() - 2u64)
+        if count == 0u64 {
+            if parts.len() == 0u64 {
+                return "<{}>"
+            }
+            fail IrError.Bad { message: "packed struct constant field count mismatch in IR" }
+        }
+        if parts.len() != count {
+            fail IrError.Bad { message: "packed struct constant field count mismatch in IR" }
+        }
+        let fields = Vec.new<str>()
+        let k: u64 = 0u64
+        while k < count {
+            let fnode: u64 = ctx.nodes[rn].fields[k]
+            fields.push(rewrite_const_elem(mut ctx, fnode, value, parts[k])?)
+            k = k + 1u64
+        }
+        join_const_parts(fields, "<{ ", " }>")
+    } else if kind == 2u8 || kind == 4u8 {
+        let count: u64 = ctx.nodes[rn].count
+        let enode: u64 = ctx.nodes[rn].elem
+        let open: str = if kind == 2u8 { "[" } else { "<" }
+        let close: str = if kind == 2u8 { "]" } else { ">" }
+        if !value.starts_with(open) || !value.ends_with(close) {
+            if value.starts_with("c\"") {
+                return value.clone()
+            }
+            fail IrError.Bad { message: "unsupported aggregate constant shape in IR" }
+        }
+        let parts: Vec<Span> = split_top(value, 1u64, value.len() - 1u64)
+        if parts.len() != count {
+            fail IrError.Bad { message: "aggregate constant element count mismatch in IR" }
+        }
+        let fields = Vec.new<str>()
+        let k: u64 = 0u64
+        while k < count {
+            fields.push(rewrite_const_elem(mut ctx, enode, value, parts[k])?)
+            k = k + 1u64
+        }
+        join_const_parts(fields, open, close)
+    } else {
+        value.clone()
+    }
+}
+
+fn rewrite_global_initializer(line: str, mut ctx: TypeCtx) -> str fails { IrError } {
+    if !line.starts_with("@") {
+        return line.clone()
+    }
+    let eq: u64 = find_pos(line, " = ")
+    if eq >= line.len() {
+        return line.clone()
+    }
+    let cpos: u64 = find_pos(line, " constant ")
+    let gpos: u64 = find_pos(line, " global ")
+    let tp: u64 = if cpos <= gpos {
+        if cpos < line.len() { cpos + 10u64 } else { line.len() }
+    } else {
+        if gpos < line.len() { gpos + 8u64 } else { line.len() }
+    }
+    if tp >= line.len() || tp <= eq {
+        return line.clone()
+    }
+    let res: Result<ParsedNode, IrError> = try parse_type_node(mut ctx, line, tp)
+    let tnode: ParsedNode = match res {
+        .Ok(p) => p
+        .Err(e) => {
+            match e {
+                IrError.Bad { message } => { fail IrError.Bad { message: message } }
+                IrError.NotType => { fail IrError.Bad { message: "malformed global type in IR: $line" } }
+            }
+        }
+    }
+    if !type_affected(ctx, tnode.node)? {
+        return line.clone()
+    }
+    let vs: u64 = skip_ws(line, tnode.end)
+    if vs >= line.len() || line.byte(vs) == 44u8 {
+        return line.clone()
+    }
+    let parts: Vec<Span> = split_top(line, vs, line.len())
+    if parts.len() == 0u64 {
+        return line.clone()
+    }
+    let vspan: Span = trim_span(line, parts[0])
+    if vspan.start >= vspan.end {
+        return line.clone()
+    }
+    let orig: str = line[vspan.start..vspan.end].clone()
+    let new_value: str = rewrite_const_value(mut ctx, tnode.node, orig)?
+    if new_value == orig {
+        return line.clone()
+    }
+    let out: str = line[0u64..vspan.start].clone()
+    out.push(new_value)
+    out.push(line[vspan.end..line.len()].clone())
+    out
+}
+
+fn replace_attr_value(line: str, key: str, value: str) -> str {
+    let out = std.text.Builder.new()
+    let prefix: str = "\"$key\"=\""
+    let i: u64 = 0u64
+    while i < line.len() {
+        let rest: u64 = i
+        let pos_opt = try std.text.find_from(line, prefix, rest)
+        match pos_opt {
+            .Ok(pos) => {
+                out.push_str_range(line, i, pos - i)
+                out.push_str(prefix)
+                out.push_str(value)
+                out.push_byte(34u8)
+                let vs: u64 = pos + prefix.len()
+                let ve: u64 = match try std.text.find_from(line, "\"", vs) {
+                    .Ok(v) => v
+                    .Err(_) => line.len()
+                }
+                i = if ve < line.len() { ve + 1u64 } else { line.len() }
+            }
+            .Err(_) => {
+                out.push_str_range(line, i, line.len() - i)
+                i = line.len()
+            }
+        }
+    }
+    out.finish()
+}
+
+fn drop_attr(line: str, key: str) -> str {
+    let out = std.text.Builder.new()
+    let prefix: str = "\"$key\"=\""
+    let i: u64 = 0u64
+    while i < line.len() {
+        let pos_opt = try std.text.find_from(line, prefix, i)
+        match pos_opt {
+            .Ok(pos) => {
+                let mut_start: u64 = pos
+                if mut_start > 0u64 && line.byte(mut_start - 1u64) == 32u8 {
+                    mut_start = mut_start - 1u64
+                }
+                out.push_str_range(line, i, mut_start - i)
+                let vs: u64 = pos + prefix.len()
+                let ve: u64 = match try std.text.find_from(line, "\"", vs) {
+                    .Ok(v) => v
+                    .Err(_) => line.len()
+                }
+                i = if ve < line.len() { ve + 1u64 } else { line.len() }
+            }
+            .Err(_) => {
+                out.push_str_range(line, i, line.len() - i)
+                i = line.len()
+            }
+        }
+    }
+    out.finish()
+}
+
+fn rewrite_tls_calls(line: str) -> str {
+    if !line.contains("@llvm.threadlocal.address.p0") {
+        return line.clone()
+    }
+    let out = std.text.Builder.new()
+    let prefix: str = "call ptr @llvm.threadlocal.address.p0(ptr @"
+    let i: u64 = 0u64
+    while i < line.len() {
+        match try std.text.find_from(line, prefix, i) {
+            .Ok(pos) => {
+                out.push_str_range(line, i, pos - i)
+                let ns: u64 = pos + prefix.len()
+                let ne: u64 = match try std.text.find_from(line, ")", ns) {
+                    .Ok(v) => v
+                    .Err(_) => line.len()
+                }
+                let name: str = line[ns..ne].clone()
+                out.push_str("getelementptr inbounds i8, ptr @")
+                out.push_str(name)
+                out.push_str(", i32 0")
+                i = if ne < line.len() { ne + 1u64 } else { line.len() }
+            }
+            .Err(_) => {
+                out.push_str_range(line, i, line.len() - i)
+                i = line.len()
+            }
+        }
+    }
+    out.finish()
+}
+
+fn is_our_fw_call(line: str) -> bool {
+    line.contains("@fw_read8(") || line.contains("@fw_read16(") || line.contains("@fw_read32(")
+        || line.contains("@fw_write8(") || line.contains("@fw_write16(") || line.contains("@fw_write32(")
+        || line.contains("@fw_barrier(")
+}
+
+fn parse_named_defs(lines: Vec<str>) -> TypeCtx fails { IrError } {
+    let ctx = TypeCtx {
+        nodes: Vec.new<IrNode>(),
+        named_names: Vec.new<str>(),
+        named_nodes: Vec.new<u64>(),
+    }
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let line: str = lines[i]
+        if line.starts_with("%") && line.contains(" = type ") {
+            let eq: u64 = match try std.text.find(line, " = type ") {
+                .Ok(v) => v
+                .Err(_) => { i = i + 1u64; continue }
+            }
+            let name: str = line[1u64..eq].clone()
+            let rhs: u64 = eq + 8u64
+            let res: Result<ParsedNode, IrError> = try parse_type_node(mut ctx, line, rhs)
+            match res {
+                .Ok(p) => {
+                    ctx.named_names.push(name)
+                    ctx.named_nodes.push(p.node)
+                }
+                .Err(e) => {
+                    match e {
+                        IrError.Bad { message } => {
+                            fail IrError.Bad { message: message }
+                        }
+                        IrError.NotType => {
+                            fail IrError.Bad { message: "invalid type definition in IR: $line" }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    ctx
+}
+
+fn rewrite_ir(text: str) -> str fails { IrError } {
+    let lines: Vec<str> = std.text.lines(text)
+    let ctx: TypeCtx = parse_named_defs(lines)?
+    // SSA names holding the result of an intrinsic returning {T, i1}.
+    let intr_names = Vec.new<str>()
+    let p: u64 = 0u64
+    while p < lines.len() {
+        let ln: str = lines[p]
+        if ln.contains("@llvm.") && ln.contains("=") && ln.contains("call") && ln.contains("{") {
+            let a: u64 = skip_ws(ln, 0u64)
+            if a < ln.len() && ln.byte(a) == 37u8 {
+                let b: u64 = skip_ws(ln, a + 1u64)
+                let e: u64 = b
+                while e < ln.len() && is_ident_char(ln.byte(e)) {
+                    e = e + 1u64
+                }
+                if e > b {
+                    intr_names.push(ln[b..e].clone())
+                }
+            }
+        }
+        p = p + 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    let skipping_memfn: bool = false
+    while i < lines.len() {
+        let line: str = lines[i]
+        if skipping_memfn {
+            if line == "}" {
+                skipping_memfn = false
+            }
+            i = i + 1u64
+            continue
+        }
+        if line.starts_with("define ")
+            && (line.contains("@memcpy(") || line.contains("@memmove(") || line.contains("@memset(")) {
+            skipping_memfn = true
+            i = i + 1u64
+            continue
+        }
+        if line.starts_with("target datalayout =") {
+            out.push_str("target datalayout = \"e-m:e-p:32:32-i1:32-i64:32-f64:32-n8:16:32-a:0:32-S32\"\n")
+            i = i + 1u64
+            continue
+        }
+        if line.starts_with("target triple =") {
+            out.push_str("target triple = \"pi32v2-unknown-unknown-elf\"\n")
+            i = i + 1u64
+            continue
+        }
+        // Drop the wasm host-enter/leave guard around our own volatile MMIO calls.
+        let trimmed: u64 = skip_ws(line, 0u64)
+        if trimmed + 1u64 < line.len() && line.byte(trimmed) == 37u8
+            && line.contains(" = call i32 @__blood_wasm_host_enter()")
+            && i + 2u64 < lines.len() {
+            let enter_name_end: u64 = match try std.text.find_from(line, " = call", trimmed) {
+                .Ok(v) => v
+                .Err(_) => line.len()
+            }
+            let var: str = line[trimmed + 1u64..enter_name_end].clone()
+            let mid: str = lines[i + 1u64]
+            let leave_line: str = lines[i + 2u64]
+            if is_our_fw_call(mid) && leave_line.contains("@__blood_wasm_host_leave(i32 %$var)") {
+                out.push_str(rewrite_types_line(mut ctx, mid)?)
+                out.push_str("\n")
+                i = i + 3u64
+                continue
+            }
+        }
+        if line.starts_with("%") && line.contains(" = type ") {
+            let eq: u64 = match try std.text.find(line, " = type ") {
+                .Ok(v) => v
+                .Err(_) => { i = i + 1u64; continue }
+            }
+            let name: str = line[1u64..eq].clone()
+            let defnode: u64 = find_named_node(ctx, name)?
+            let lay: LayoutRes = layout_node(ctx, defnode)?
+            out.push_str("%$name = type ${lay.text}\n")
+            i = i + 1u64
+            continue
+        }
+        let mut_line: str = line.clone()
+        if mut_line.contains("@llvm.") {
+            // Intrinsic declarations/calls use exact ABI types; only rename the
+            // wasm memory intrinsics to our runtime hooks below.
+            if mut_line.starts_with("declare") && mut_line.contains("@llvm.wasm.memory.size.i32") {
+                mut_line = "declare i32 @fw_memory_size(i32) nounwind readonly"
+            } else if mut_line.starts_with("declare") && mut_line.contains("@llvm.wasm.memory.grow.i32") {
+                mut_line = "declare i32 @fw_memory_grow(i32, i32) nounwind"
+            } else {
+                mut_line = std.text.replace(mut_line, "@llvm.wasm.memory.size.i32", "@fw_memory_size")
+                mut_line = std.text.replace(mut_line, "@llvm.wasm.memory.grow.i32", "@fw_memory_grow")
+            }
+        } else {
+            let skip_line: bool = false
+            if mut_line.contains("extractvalue") && intr_names.len() > 0u64 {
+                let hit: bool = false
+                let q: u64 = 0u64
+                while q < intr_names.len() {
+                    if mut_line.contains("%${intr_names[q]}") {
+                        hit = true
+                        break
+                    }
+                    q = q + 1u64
+                }
+                if hit && (mut_line.contains("{ i64, i1 }") || mut_line.contains("{ i32, i1 }")) {
+                    skip_line = true
+                }
+            }
+            if !skip_line {
+                if mut_line.starts_with("@") {
+                    mut_line = rewrite_global_initializer(mut_line, mut ctx)?
+                }
+                let indexed: str = rewrite_instruction_line(mut_line, mut ctx)?
+                mut_line = rewrite_types_line(mut ctx, indexed)?
+            }
+        }
+        mut_line = replace_attr_value(mut_line, "target-cpu", "ac791n")
+        mut_line = drop_attr(mut_line, "target-features")
+        mut_line = std.text.replace(mut_line, " thread_local(initialexec)", "")
+        mut_line = std.text.replace(mut_line, " thread_local", "")
+        mut_line = rewrite_tls_calls(mut_line)
+        if mut_line.starts_with("@__blood_last_trap =") && !mut_line.contains("section ") {
+            mut_line.push(", section \".blood_trap\"")
+        }
+        out.push_str(mut_line)
+        out.push_str("\n")
+        i = i + 1u64
+    }
+    bytes_finish(out, "rewriting IR")?
 }
 
 fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
@@ -214,6 +1585,36 @@ fn read_text(path: str) -> str needs { std.sys.Fs } {
     let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return "" } }
     let text: str = try { std.Vec.to_str(bytes)? } catch { std.Malformed { .. } => { return "" } }
     text
+}
+
+// Volatile MMIO and wasm-memory runtime shim for pi32v2.
+//
+// Blood 0.0.30 has no public volatile read/write, so register access stays a
+// tiny generated LLVM IR module (no C file).  It also supplies the two hooks
+// the wasm-target runtime asks for: fixed RAM size in 64 KiB pages (the heap
+// ends at __heap_end = 0x01C50000 in firmware/platform/fm1.ld) and a grow that
+// always fails because FM-1 RAM is fixed.
+fn platform_ir() -> str {
+    let out = std.text.Builder.new()
+    out.push_str("source_filename = \"fw_platform\"\n")
+    out.push_str("target datalayout = \"e-m:e-p:32:32-i1:32-i64:32-f64:32-n8:16:32-a:0:32-S32\"\n")
+    out.push_str("target triple = \"pi32v2-unknown-unknown-elf\"\n\n")
+    out.push_str("define i8 @fw_read8(i32 %addr) {\nentry:\n  %p = inttoptr i32 %addr to ptr\n  %v = load volatile i8, ptr %p, align 1\n  ret i8 %v\n}\n")
+    out.push_str("define i16 @fw_read16(i32 %addr) {\nentry:\n  %p = inttoptr i32 %addr to ptr\n  %v = load volatile i16, ptr %p, align 2\n  ret i16 %v\n}\n")
+    out.push_str("define i32 @fw_read32(i32 %addr) {\nentry:\n  %p = inttoptr i32 %addr to ptr\n  %v = load volatile i32, ptr %p, align 4\n  ret i32 %v\n}\n")
+    out.push_str("define void @fw_write8(i32 %addr, i8 zeroext %value) {\nentry:\n  %p = inttoptr i32 %addr to ptr\n  store volatile i8 %value, ptr %p, align 1\n  ret void\n}\n")
+    out.push_str("define void @fw_write16(i32 %addr, i16 zeroext %value) {\nentry:\n  %p = inttoptr i32 %addr to ptr\n  store volatile i16 %value, ptr %p, align 2\n  ret void\n}\n")
+    out.push_str("define void @fw_write32(i32 %addr, i32 %value) {\nentry:\n  %p = inttoptr i32 %addr to ptr\n  store volatile i32 %value, ptr %p, align 4\n  ret void\n}\n")
+    out.push_str("define void @fw_barrier() {\nentry:\n  call void asm sideeffect \"\", \"~{memory}\"()\n  ret void\n}\n")
+    out.push_str("define i32 @fw_memory_size(i32 %unused) {\nentry:\n  ret i32 453\n}\n")
+    out.push_str("define i32 @fw_memory_grow(i32 %unused, i32 %delta) {\nentry:\n  ret i32 -1\n}\n")
+    // LLVM lowers llvm.memcpy/memmove/memset to calls to these symbols at
+    // -O0.  The wasm runtime's own wrappers just call the intrinsics, so at
+    // -O0 they would recurse into themselves; provide real byte loops here.
+    out.push_str("define ptr @memcpy(ptr %dst, ptr %src, i32 %n) {\nentry:\n  br label %loop\nloop:\n  %i = phi i32 [ 0, %entry ], [ %next, %body ]\n  %more = icmp ult i32 %i, %n\n  br i1 %more, label %body, label %done\nbody:\n  %sp = getelementptr inbounds i8, ptr %src, i32 %i\n  %b = load i8, ptr %sp, align 1\n  %dp = getelementptr inbounds i8, ptr %dst, i32 %i\n  store i8 %b, ptr %dp, align 1\n  %next = add i32 %i, 1\n  br label %loop\ndone:\n  ret ptr %dst\n}\n")
+    out.push_str("define ptr @memmove(ptr %dst, ptr %src, i32 %n) {\nentry:\n  %d = ptrtoint ptr %dst to i32\n  %s = ptrtoint ptr %src to i32\n  %fwd = icmp ule i32 %d, %s\n  br i1 %fwd, label %floop, label %bprep\nfloop:\n  %fi = phi i32 [ 0, %entry ], [ %fnext, %fbody ]\n  %fmore = icmp ult i32 %fi, %n\n  br i1 %fmore, label %fbody, label %done\nfbody:\n  %fsp = getelementptr inbounds i8, ptr %src, i32 %fi\n  %fb = load i8, ptr %fsp, align 1\n  %fdp = getelementptr inbounds i8, ptr %dst, i32 %fi\n  store i8 %fb, ptr %fdp, align 1\n  %fnext = add i32 %fi, 1\n  br label %floop\nbprep:\n  br label %bloop\nbloop:\n  %bi = phi i32 [ %n, %bprep ], [ %bnext, %bbody ]\n  %bmore = icmp ugt i32 %bi, 0\n  br i1 %bmore, label %bbody, label %done\nbbody:\n  %bminus = add i32 %bi, -1\n  %bsp = getelementptr inbounds i8, ptr %src, i32 %bminus\n  %bb = load i8, ptr %bsp, align 1\n  %bdp = getelementptr inbounds i8, ptr %dst, i32 %bminus\n  store i8 %bb, ptr %bdp, align 1\n  %bnext = add i32 %bi, -1\n  br label %bloop\ndone:\n  ret ptr %dst\n}\n")
+    out.push_str("define ptr @memset(ptr %dst, i32 %c, i32 %n) {\nentry:\n  %b = trunc i32 %c to i8\n  br label %loop\nloop:\n  %i = phi i32 [ 0, %entry ], [ %next, %body ]\n  %more = icmp ult i32 %i, %n\n  br i1 %more, label %body, label %done\nbody:\n  %dp = getelementptr inbounds i8, ptr %dst, i32 %i\n  store i8 %b, ptr %dp, align 1\n  %next = add i32 %i, 1\n  br label %loop\ndone:\n  ret ptr %dst\n}\n")
+    out.finish()
 }
 
 struct BuildStats {
@@ -273,9 +1674,8 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     }
     let crt0_src: str = "firmware/platform/crt0.S"
     let ld_src: str = "firmware/platform/fm1.ld"
-    let mmio_src: str = "firmware/platform/mmio.c"
-    if !(std.sys.Fs.exists(crt0_src) ?? false) || !(std.sys.Fs.exists(ld_src) ?? false) || !(std.sys.Fs.exists(mmio_src) ?? false) {
-        std.sys.Stdio.eprintln("fm1 fw: platform files missing ($crt0_src, $ld_src, $mmio_src); run from the workspace root")
+    if !(std.sys.Fs.exists(crt0_src) ?? false) || !(std.sys.Fs.exists(ld_src) ?? false) {
+        std.sys.Stdio.eprintln("fm1 fw: platform files missing ($crt0_src, $ld_src); run from the workspace root")
         return 2u8
     }
 
@@ -306,6 +1706,8 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
     blood_args.push(entry.clone())
     blood_args.push("--emit")
     blood_args.push("ir")
+    blood_args.push("--target")
+    blood_args.push("wasm32")
     blood_args.push("-o")
     blood_args.push(ir_dir.clone())
     let r = run_program(blood, blood_args)
@@ -333,23 +1735,29 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
 
     let objs = Vec.new<str>()
     objs.push(crt0_o)
-    // Volatile MMIO shim (small C file; the firmware logic stays in Blood).
-    let mmio_o: str = join2(obj_dir, "mmio.o")
-    let mmio_args = Vec.new<str>()
-    mmio_args.push("-mcpu=ac791n")
-    mmio_args.push("-O${opt}")
-    mmio_args.push("-ffreestanding")
-    mmio_args.push("-ffunction-sections")
-    mmio_args.push("-fdata-sections")
-    mmio_args.push("-c")
-    mmio_args.push(mmio_src.clone())
-    mmio_args.push("-o")
-    mmio_args.push(mmio_o.clone())
-    let mr = run_program(clang, mmio_args)
-    if !mr.ok {
-        return fail_cmd("compiling $mmio_src", mr)
+    // Generated platform shim: volatile MMIO access + fixed-RAM hooks.
+    let platform_ll: str = join2(obj_dir, "fw_platform.ll")
+    if !write_text(platform_ll, platform_ir()) {
+        std.sys.Stdio.eprintln("fm1 fw: cannot write $platform_ll")
+        return 1u8
     }
-    objs.push(mmio_o)
+    let platform_o: str = join2(obj_dir, "fw_platform.o")
+    let platform_args = Vec.new<str>()
+    platform_args.push("-mcpu=ac791n")
+    platform_args.push("-O${opt}")
+    platform_args.push("-ffreestanding")
+    platform_args.push("-ffunction-sections")
+    platform_args.push("-fdata-sections")
+    platform_args.push("-Wno-override-module")
+    platform_args.push("-c")
+    platform_args.push(platform_ll.clone())
+    platform_args.push("-o")
+    platform_args.push(platform_o.clone())
+    let pr = run_program(clang, platform_args)
+    if !pr.ok {
+        return fail_cmd("compiling generated platform IR", pr)
+    }
+    objs.push(platform_o)
 
     // Compile the Blood user shards (constants + shard_N; skip std runtime,
     // glue thunks and entry wrapper).  Linker --gc-sections drops unused code.
@@ -363,14 +1771,23 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
                 .Some(name) => name.to_owned()
                 .None => ""
             }
-            let is_const: bool = base.contains("const_shard_")
-            let is_user: bool = base.contains("shard_")
-                && !base.contains("shard_std_")
-                && !base.contains("glue_shard_")
-                && !base.contains("const_shard_")
-            if is_const || is_user {
+            let is_entry: bool = base.contains("-entry.ll") || base == "entry.ll"
+            if !is_entry {
                 let text: str = read_text(e.path)
-                let fixed: str = rewrite_ir(text)
+                let fixed: str = match try rewrite_ir(text) {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        match e {
+                            IrError.Bad { message } => {
+                                std.sys.Stdio.eprintln("fm1 fw: cannot rewrite $base: $message")
+                            }
+                            IrError.NotType => {
+                                std.sys.Stdio.eprintln("fm1 fw: cannot rewrite $base: unrecognized type")
+                            }
+                        }
+                        return 1u8
+                    }
+                }
                 let ll_path: str = join2(obj_dir, base)
                 if !write_text(ll_path, fixed) {
                     std.sys.Stdio.eprintln("fm1 fw: cannot write $ll_path")
@@ -402,7 +1819,7 @@ fn build_one(cfg: BuildConfig) -> u8 needs { std.sys.Fs, std.sys.Process, std.sy
         i = i + 1u64
     }
     if compiled == 0u64 {
-        std.sys.Stdio.eprintln("fm1 fw: no Blood user shards found in $ir_dir")
+        std.sys.Stdio.eprintln("fm1 fw: no Blood IR shards found in $ir_dir")
         return 1u8
     }
 

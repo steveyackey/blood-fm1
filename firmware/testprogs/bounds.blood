@@ -1,0 +1,23 @@
+namespace firmware.testprogs.bounds
+
+// Deliberate slice out-of-bounds read: writes a marker, then must trap before
+// the word at 0x01C60004 is written.
+// Build with `fm1 fw build firmware.testprogs.bounds.entry`.
+
+@inline(never)
+fn get_at(xs: [u32], i: u32) -> u32 {
+    xs[i.to_u64()]
+}
+
+@export("fw_entry")
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let xs: [u32; 3] = [1u32, 2u32, 3u32]
+        firmware.mmio.poke32(0x01C60000u32, 0x22222222u32)
+        let v: u32 = get_at(xs[0..3], 5u32)
+        firmware.mmio.poke32(0x01C60004u32, v)
+    }
+    while true {
+    }
+    0u8
+}

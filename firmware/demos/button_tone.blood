@@ -3,7 +3,7 @@ namespace firmware.demos.button_tone
 // FM-1 hardware demo: scans the 11x6 key matrix through the 74HC595 columns
 // (PA4 SER, PA3 SRCLK, PA1 RCLK) and plays a ~2.2 kHz ALNK0 square wave only
 // while a key is held.  The latest 1-based control id is published at RAM
-// 0x01C48000 (0 = no key) for inspection with `fm1 memory`.
+// 0x01C6F000 (0 = no key) for inspection with `fm1 memory`.
 
 // KEYMAP rows 1..4, columns 0..10; 0xFFFF means no key.
 @overflow(wrap)
@@ -137,7 +137,7 @@ pub fn entry() -> u8 {
         while true {
             let key: u32 = scan_keys()
             held = key
-            firmware.mmio.poke32(0x01C48000u32, held)
+            firmware.mmio.poke32(0x01C6F000u32, held)
             if (firmware.mmio.peek32(0x00012E08u32) & 0x80u32) != 0u32 {
                 firmware.mmio.poke32(0x00012E08u32, 0x08u32)
                 let amp: u32 = if held != 0u32 { 0x00300000u32 } else { 0u32 }

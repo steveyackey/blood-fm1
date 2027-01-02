@@ -124,3 +124,52 @@ test "fw parse help and errors" {
         }
     }
 }
+
+test "fw rewrite pads wasm structs and shifts indices" {
+    let src = "source_filename = \"blood\"\ntarget datalayout = \"e-m:e-p:32:32-i64:64-i128:128-n32:64-S128\"\ntarget triple = \"wasm32-unknown-unknown\"\n%S_x = type { { ptr, i64 }, i32 }\n@x = hidden global { ptr, i64 } zeroinitializer, align 8\n@e = external hidden thread_local global ptr, align 8\ndefine i32 @f(ptr %p) {\n  %a = insertvalue { ptr, i64 } poison, ptr %p, 0\n  %b = insertvalue { ptr, i64 } %a, i64 7, 1\n  %c = extractvalue { ptr, i64 } %b, 1\n  %d = getelementptr inbounds { ptr, i64 }, ptr %p, i32 0, i32 1\n  %e2 = getelementptr inbounds i8, ptr %p, i32 16\n  %t = call ptr @llvm.threadlocal.address.p0(ptr @e)\n  ret i32 0\n}\nattributes #0 = { nounwind \"target-cpu\"=\"generic\" \"target-features\"=\"+simd128\" }\n"
+    let got: str = rewrite_ir(src)?
+    assert got.contains("target datalayout = \"e-m:e-p:32:32-i1:32-i64:32-f64:32-n8:16:32-a:0:32-S32\"")
+    assert got.contains("target triple = \"pi32v2-unknown-unknown-elf\"")
+    assert got.contains("%S_x = type {{ptr, i32, i64}, i32, i32}")
+    assert got.contains("@x = hidden global {ptr, i32, i64} zeroinitializer, align 8")
+    assert got.contains("@e = external hidden global ptr, align 8")
+    assert got.contains("insertvalue {ptr, i32, i64} poison, ptr %p, 0")
+    assert got.contains("insertvalue {ptr, i32, i64} %a, i64 7, 2")
+    assert got.contains("extractvalue {ptr, i32, i64} %b, 2")
+    assert got.contains("getelementptr inbounds {ptr, i32, i64}, ptr %p, i32 0, i32 2")
+    assert got.contains("getelementptr inbounds i8, ptr %p, i32 16")
+    assert got.contains("getelementptr inbounds i8, ptr @e, i32 0")
+    assert got.contains("\"target-cpu\"=\"ac791n\"")
+    assert !got.contains("target-features")
+}
+
+test "fw rewrite covers nested and trailing padding and rejects vectors" {
+    let src = "target triple = \"wasm32-unknown-unknown\"\n%a = type { i8, i64 }\n%b = type { [3 x i64], ptr }\n%c = type { i8, [3 x i64] }\n%d = type { ptr, i64, ptr, i64, ptr }\n"
+    let got: str = rewrite_ir(src)?
+    assert got.contains("%a = type {i8, [7 x i8], i64}")
+    assert got.contains("%b = type {[3 x i64], ptr, i32}")
+    assert got.contains("%c = type {i8, [7 x i8], [3 x i64]}")
+    assert got.contains("%d = type {ptr, i32, i64, ptr, i32, i64, ptr, i32}")
+    let vok: str = rewrite_ir("target triple = \"wasm32-unknown-unknown\"\n%v = type <4 x i32>\n")?
+    assert vok.contains("%v = type <4 x i32>")
+    let bad = "target triple = \"wasm32-unknown-unknown\"\n%v = type (i32) -> i32\n"
+    let res: Result<str, IrError> = try { rewrite_ir(bad)? }
+    match res {
+        .Ok(_) => { assert false }
+        .Err(_) => {}
+    }
+    let bad2 = "target triple = \"wasm32-unknown-unknown\"\n%v = type { i32, mystery }\n"
+    let res2: Result<str, IrError> = try { rewrite_ir(bad2)? }
+    match res2 {
+        .Ok(_) => { assert false }
+        .Err(_) => {}
+    }
+}
+
+test "fw rewrite pads explicit struct constants" {
+    let src = "target triple = \"wasm32-unknown-unknown\"\n@x = hidden constant { ptr, i64 } { ptr null, i64 3 }, align 8\n@arr = hidden constant [2 x { i8, i64 }] [{ i8, i64 } { i8 1, i64 10 }, { i8, i64 } { i8 2, i64 20 }]\n@z = hidden global { ptr, i64 } zeroinitializer, align 8\n"
+    let got: str = rewrite_ir(src)?
+    assert got.contains("@x = hidden constant {ptr, i32, i64} { ptr null, i32 0, i64 3 }, align 8")
+    assert got.contains("[2 x {i8, [7 x i8], i64}] [{i8, [7 x i8], i64} { i8 1, [7 x i8] zeroinitializer, i64 10 }, {i8, [7 x i8], i64} { i8 2, [7 x i8] zeroinitializer, i64 20 }]")
+    assert got.contains("@z = hidden global {ptr, i32, i64} zeroinitializer, align 8")
+}

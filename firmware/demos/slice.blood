@@ -1,0 +1,29 @@
+namespace firmware.demos.slice
+
+// Layout regression: writes the sum of a slice of the module constant TABLE
+// plus a tag loaded from 0x01C50000 to 0x01C50004.  With 0 at 0x01C50000 the
+// tag is 1000 and the sum is 1000 + 11 + 22 + 33 + 44 = 1110 = 0x456.
+
+const TABLE: [u32; 4] = [11u32, 22u32, 33u32, 44u32]
+
+@derive(Copy)
+struct View { items: [u32], tag: u32 }
+
+@overflow(wrap)
+fn sum(v: View) -> u32 {
+    let t: u32 = v.tag
+    for x in v.items { t = t + x }
+    t
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        let n: u32 = firmware.mmio.peek32(0x01C50000u32)
+        let v = View { items: TABLE[0..4], tag: 1000u32 + n }
+        firmware.mmio.poke32(0x01C50004u32, sum(v))
+        while true { firmware.mmio.barrier() }
+    }
+    0u8
+}

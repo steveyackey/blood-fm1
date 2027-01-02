@@ -1,0 +1,35 @@
+namespace firmware.testprogs.volatile
+
+// Volatile MMIO smoke test at --opt 2:
+//   - two writes to 0x01C60000 must both remain (final value is the second)
+//   - the polling loop must call fw_read32 on every iteration (volatile read)
+//   - 8/16/32-bit read/write helpers all round-trip through the scratch window
+// Writes results at 0x01C60004 (accumulated reads) and 0x01C60008 (8/16 test).
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { firmware.mmio.Mmio } {
+        firmware.mmio.poke32(0x01C60000u32, 0x11111111u32)
+        firmware.mmio.poke32(0x01C60000u32, 0x22222222u32)
+
+        let acc: u32 = 0u32
+        let i: u32 = 0u32
+        while i < 4u32 {
+            acc = acc + firmware.mmio.peek32(0x01C60000u32)
+            i = i + 1u32
+        }
+        firmware.mmio.poke32(0x01C60004u32, acc)
+
+        firmware.mmio.poke8(0x01C60010u32, 0xABu8)
+        firmware.mmio.poke16(0x01C60012u32, 0xCDEFu16)
+        let b: u32 = firmware.mmio.peek8(0x01C60010u32).to_u32()
+        let h: u32 = firmware.mmio.peek16(0x01C60012u32).to_u32()
+        firmware.mmio.poke32(0x01C60008u32, b | (h << 8u32))
+
+        while true {
+            firmware.mmio.barrier()
+        }
+    }
+    0u8
+}
