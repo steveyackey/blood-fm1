@@ -84,12 +84,92 @@ pub fn Board.set_row_analog(mut b: Board, ch: u8, value: u16) {
     }
 }
 
+fn b_pill_reading(f: f64, rs: f64) -> f64 {
+    if f <= 0.001f64 {
+        return 1023.0f64
+    }
+    let ff: f64 = if f > 1.0f64 { 1.0f64 } else { f }
+    let r: f64 = 100.0f64 * ff.pow(-3.06f64)
+    186.0f64 + 837.0f64 * r / (r + rs)
+}
+
+fn b_key_force(id: u8) -> f64 {
+    if id < 14u8 {
+        1.0f64
+    } else {
+        // default key velocity 100/127: 0.33 + 0.67 * vel / 127
+        0.33f64 + 0.67f64 * 100.0f64 / 127.0f64
+    }
+}
+
+/// The SARADC reading of analog key row `ch` (0 = PA7 row 3, 1 = PA8 row 4):
+/// the pressed key in the latched column through the row's pull-up or driver,
+/// as fm1-emu's row_reading computes it. Unconfigured rows keep row_analog.
+fn b_row_reading(b: Board, c: chip.Chip, ch: u8) -> u16 {
+    let row: u64 = if ch == 0u8 { 3u64 } else { 4u64 }
+    let pin: u32 = if ch == 0u8 { 7u32 } else { 8u32 }
+    let m: u32 = 1u32 << pin
+    let pa_dir: u32 = c.gpio_regs[2]
+    let pa_pu: u32 = c.gpio_regs[4]
+    let pa_hd0: u32 = c.gpio_regs[6]
+    let pa_hd: u32 = c.gpio_regs[7]
+    let configured: bool = (pa_dir & m) != 0u32 || (pa_pu & m) != 0u32
+        || (b.pa_out & m) != 0u32 || (pa_hd0 & m) != 0u32 || (pa_hd & m) != 0u32
+    if !configured {
+        return b.row_analog[ch.to_u64()]
+    }
+    let rs: f64 = if (pa_dir & m) == 0u32 {
+        if (b.pa_out & m) == 0u32 {
+            return 0u16
+        }
+        let sel: u32 = (if (pa_hd0 & m) != 0u32 { 1u32 } else { 0u32 })
+            | (if (pa_hd & m) != 0u32 { 2u32 } else { 0u32 })
+        if sel == 0u32 {
+            312.0f64
+        } else if sel == 1u32 {
+            132.0f64
+        } else if sel == 2u32 {
+            51.0f64
+        } else {
+            35.0f64
+        }
+    } else if (pa_pu & m) != 0u32 {
+        10000.0f64
+    } else {
+        return b.row_analog[ch.to_u64()]
+    }
+    let lat: u32 = b.keys.latched.to_u32()
+    let v: f64 = 1023.0f64
+    let col: u64 = 0u64
+    while col < 11u64 {
+        if ((lat >> col.to_u32()) & 1u32) == 0u32 {
+            let id: i8 = key_at(row, col)
+            if id >= 0i8 && b.keys.keys_down[id.to_u64()] {
+                let f: f64 = b_key_force(id.to_u8())
+                let pv: f64 = b_pill_reading(f, rs)
+                if pv < v {
+                    v = pv
+                }
+            }
+        }
+        col = col + 1u64
+    }
+    let r: f64 = v.round()
+    if r < 0.0f64 {
+        0u16
+    } else if r > 1023.0f64 {
+        1023u16
+    } else {
+        r.to_u16()
+    }
+}
+
 /// Push the board's current input levels into the chip (rows and ADC).
 pub fn Board.push_inputs(mut b: Board, mut c: chip.Chip) {
     c.set_adc_input(4u8, b.pot)
     c.set_adc_input(3u8, b.battery)
-    c.set_adc_input(0u8, b.row_analog[0])
-    c.set_adc_input(1u8, b.row_analog[1])
+    c.set_adc_input(0u8, b_row_reading(b, c, 0u8))
+    c.set_adc_input(1u8, b_row_reading(b, c, 1u8))
     c.set_adc_input(2u8, b.row_analog[2])
     let rows: u32 = b.keys.rows_low()
     let pa_low: u32 = (rows & 1u32) | ((rows & 0x1Eu32) << 4u32)

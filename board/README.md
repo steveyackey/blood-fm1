@@ -42,8 +42,12 @@ the chip's GPIO input latches and ADC inputs through `Board.sync`.
   (0..40) by `Leds`, matching fm1-emu's led_credit/flush semantics.
 - **ADC**: master pot on channel 4, battery on channel 3, analog key rows
   PA7/PA8/probe on channels 0/1/2. Board defaults: pot 900, battery 640,
-  rows 1023 (open). `Board.sync` pushes these into `chip.set_adc_input` and
-  the matrix rows into `chip.set_gpio_low` for ports A and B.
+  rows 1023 (open). Channels 0/1 read the pressed key's pill through the row
+  pin's pull-up or driver (PA7/PA8 DIR/PU/HD0/HD from the chip's port A
+  registers, `pill_reading` as in fm1-emu: default note velocity 100, buttons
+  force 1, open 1023, driven low 0); unconfigured rows fall back to
+  `row_analog`. `Board.sync` pushes these into `chip.set_adc_input` and the
+  matrix rows into `chip.set_gpio_low` for ports A and B.
 
 ## Public API
 
@@ -104,8 +108,10 @@ inside the pin-event list.
 
 ## Approximations / missing
 
-- Key analog velocity/pressure pills and row divider resistances are not
-  modeled: channels 0/1/2 read `row_analog` (default 1023 open).
+- Analog key pills are modeled for channels 0/1 with a fixed default note
+  velocity (100 of 127) and button force 1; per-press velocity, aftertouch
+  pressure ramps and the small ADC noise dither are not modeled. Channel 2
+  (probe/PA10) stays `row_analog`.
 - Encoder debounce/detent filtering is left to firmware; the board supplies
   raw Gray contacts and a simple timed transition queue (one transition per
   2 ms at 240 MHz, configurable).
@@ -116,7 +122,9 @@ inside the pin-event list.
 - Audio dropout heuristic is simplified versus fm1-emu's 11-half alternating
   pattern: a repeated non-flat half at the same address with the same content
   hash counts one dropout; silence/flat repeats do not. No 16-bit conversion
-  or resampling/ringback; `peak` is the raw 24-bit absolute peak.
+  or resampling/ringback; `peak` is the raw 24-bit absolute peak. Half
+  buffers may live in main RAM, SRAM2 (including the cache RAM ways) or the
+  overlay window; `Audio.accept_half` reads them through `Chip.peek32`.
 - SPI1 transfer completion timing is owned by `chip`; the screen consumes
   bytes synchronously in compat mode.
 - MIDI/USB jacks, SD card, flash chip part/JEDEC, knob LEDs panel drawing and
@@ -124,8 +132,10 @@ inside the pin-event list.
 
 ## Tests
 
-`blood test board` (9 tests) covers ST7789 commands/window/clipping/hash/
+`blood test board` (13 tests) covers ST7789 commands/window/clipping/hash/
 dirty/RGBA, SPI1 DMA drawing and PA2 backlight, key matrix row/column scan and
 encoder phases, quadrature timing, LED brightness accumulation, pot/battery/
-analog channels to ADC, ALNK0 halves/IRQ 11/ring bound/dropout counting, copy
-determinism of `Board` and `Chip`, and `BoardBus`.
+analog channels to ADC, pressed-key ADC row pills with open/driven-low reads,
+ALNK0 halves/IRQ 11/ring bound/dropout counting, an ALNK0 half buffer held in
+SRAM2, `Board` state serialization round trip, copy determinism of `Board`
+and `Chip`, and `BoardBus`.

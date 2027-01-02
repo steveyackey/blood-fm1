@@ -92,7 +92,8 @@ test "memory map RAM XIP and unknown logging" {
 test "peek is side-effect free" {
     let c: Chip = Chip.new()
     c.set_adc_input(4u8, 777u16)
-    c.write32(0x13100u32, 0x450u32) // start conversion on ch4
+    c.adc_delay = 9600u64
+    c.write32(0x13100u32, 0x450u32) // start delayed conversion on ch4
     assert c.adc_pending
     let before: u64 = c.unknown_count
     let r0: u32 = c.peek32(0x13B00u32)
@@ -157,6 +158,57 @@ test "timer4 and timer5 counting and IRQ 63" {
     c.write32(0x10900u32, 0x0u32)
     c.tick(1_000_000u64)
     assert c.t5_ticks == 2u64
+}
+
+test "timer0 to3 crystal periods pending and IRQ" {
+    let c: Chip = Chip.new()
+    c.set_hz(240_000_000u64)
+    // TIMER1: 24 MHz crystal / 4 prescaler, PRD 12000 = 2 ms at 240 MHz
+    c.write32(0x10508u32, 12000u32)
+    c.write32(0x10500u32, 0x19u32) // on, low mode 9, prescaler /4
+    assert c.read32(0x10500u32) == 0x19u32
+    assert c.read32(0x10508u32) == 12000u32
+    c.tick(239_999u64)
+    assert c.read32(0x10504u32) == 5_999u32
+    c.tick(240_000u64)
+    assert (c.read32(0x10500u32) & 0x8000u32) == 0u32
+    c.tick(1u64)
+    assert (c.read32(0x10500u32) & 0x8000u32) != 0u32
+    assert c.read32(0x10504u32) == 0u32
+    // Pending reaches the interrupt controller as IRQ 5, and clearing bit 14
+    // acknowledges it without changing the running count.
+    c.set_irq_config(0u8, 5u8, 3u8, true)
+    let irq: Option<Irq> = c.pending_irq()
+    assert irq is .Some
+    let got: Irq = irq ?? Irq { number: 0u8, priority: 0u8 }
+    assert got.number == 5u8 && got.priority == 3u8
+    assert (c.read32(0x1EEF180u32) & (1u32 << 5u32)) != 0u32
+    c.write32(0x10500u32, 0x19u32 | 0x4000u32)
+    assert (c.read32(0x10500u32) & 0x8000u32) == 0u32
+    assert c.pending_irq() is .None
+    c.tick(1_000u64)
+    assert c.read32(0x10504u32) == 25u32
+    // The next period is exact from the same start.
+    c.tick(479_000u64)
+    assert (c.read32(0x10500u32) & 0x8000u32) != 0u32
+    assert c.read32(0x10504u32) == 0u32
+    // Another timer (TIMER0) is independent; disabling leaves CNT at its count.
+    c.write32(0x10408u32, 480u32) // 480 / 24 MHz = 20 us = 4800 cycles
+    c.write32(0x10400u32, 0x01u32)
+    c.tick(4800u64)
+    assert (c.read32(0x10400u32) & 0x8000u32) != 0u32
+    assert (c.read32(0x1EEF180u32) & (1u32 << 4u32)) != 0u32
+    c.write32(0x10400u32, 0x4000u32)
+    assert (c.read32(0x10400u32) & 0x8000u32) == 0u32
+    assert (c.read32(0x10400u32) & 1u32) == 0u32
+    // CNT write restarts from that count (half a period left).
+    c.write32(0x10500u32, 0x19u32 | 0x4000u32)
+    c.write32(0x10504u32, 6000u32)
+    c.write32(0x10508u32, 12000u32)
+    c.tick(239_999u64)
+    assert (c.read32(0x10500u32) & 0x8000u32) == 0u32
+    c.tick(1u64)
+    assert (c.read32(0x10500u32) & 0x8000u32) != 0u32
 }
 
 test "interrupt controller enable priority pending and software latch" {
@@ -366,13 +418,9 @@ test "SARADC pot battery conversion done and IRQ 24" {
     assert c.adc_in[3] == 640u16
     c.set_adc_input(4u8, 777u16)
     assert c.adc_in[4] == 777u16
-    // Start conversion channel 4, bit6 start, bit4 enable, bit5 IRQ
+    // Start conversion channel 4, bit6 start, bit4 enable, bit5 IRQ:
+    // the FM-1 conversion finishes at once (done bit set immediately).
     c.write32(0x13100u32, 0x4000u32 | 0x400u32 | 0x10u32 | 0x40u32 | 0x20u32)
-    assert (c.read32(0x13100u32) & 0x80u32) == 0u32
-    // deterministic 40 us delay = 9600 cycles at 240 MHz
-    c.tick(9599u64)
-    assert (c.read32(0x13100u32) & 0x80u32) == 0u32
-    c.tick(1u64)
     assert (c.read32(0x13100u32) & 0x80u32) != 0u32
     assert c.read32(0x13104u32) == 777u32
     assert c.adc_irq
@@ -386,12 +434,21 @@ test "SARADC pot battery conversion done and IRQ 24" {
     assert (c.read32(0x13100u32) & 0x80u32) == 0u32
     assert !c.adc_irq
     assert c.pending_irq() is .None
-    // Battery channel 3
+    // Battery channel 3, instant by default
     c.write32(0x13100u32, 0x40u32 | 0x300u32 | 0x10u32 | 0x40u32)
-    c.tick(9600u64)
     assert c.read32(0x13104u32) == 640u32
-    // Reading RES and CON does not clear done
     assert (c.read32(0x13100u32) & 0x80u32) != 0u32
+    // Optional deterministic delay (used by tests/SMK-style boards)
+    c.adc_delay = 9600u64
+    c.write32(0x13100u32, 0x4000u32 | 0x400u32 | 0x10u32 | 0x40u32 | 0x20u32)
+    assert (c.read32(0x13100u32) & 0x80u32) == 0u32
+    c.tick(9599u64)
+    assert (c.read32(0x13100u32) & 0x80u32) == 0u32
+    c.tick(1u64)
+    assert (c.read32(0x13100u32) & 0x80u32) != 0u32
+    assert c.adc_irq
+    // Reading RES and CON does not clear done
+    assert (c.read32(0x13104u32) == 777u32)
 }
 
 test "CRC16 known vectors and register semantics" {

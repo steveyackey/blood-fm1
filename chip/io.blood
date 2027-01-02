@@ -5,6 +5,50 @@ namespace chip
 
 @overflow(wrap)
 pub fn Chip.read_io(mut c: Chip, a: u32) -> Option<u32> {
+    // Resampler (0x14300) and HW EQ (0x1E000 regs + 0x1E800 RAM).
+    if a >= HWSRC_BASE && a <= HWSRC_END {
+        return .Some(Chip.read_hwsrc(c, a))
+    }
+    if (a >= HWEQ_BASE && a <= HWEQ_END) || (a >= HWEQ_RAM_BASE && a <= HWEQ_RAM_END) {
+        return .Some(Chip.read_hweq(c, a))
+    }
+    if a >= HWDSP_BASE && a <= HWDSP_END {
+        return .Some(Chip.read_hwdsp(c, a))
+    }
+    // Chip ID / eFuse window next to the EQ RAM (dubplate reads 0x1EC00):
+    // deterministic zero reads, writes ignored.
+    if a >= CHIPID_BASE && a <= CHIPID_END {
+        return .Some(0u32)
+    }
+    // SDRAM controller (no SDRAM on the FM-1: power-on zeros), wireless
+    // control window and the 0x15000 DMA controller window: storage only.
+    if a >= SDRAM_BASE && a <= SDRAM_END {
+        let idx: u64 = ((a - SDRAM_BASE) / 4u32).to_u64()
+        if idx < c.sdram_regs.len() {
+            return .Some(c.sdram_regs[idx])
+        }
+        return .None
+    }
+    if a >= WIRELESS_BASE && a <= WIRELESS_END {
+        let idx: u64 = ((a - WIRELESS_BASE) / 4u32).to_u64()
+        if idx < c.wireless_regs.len() {
+            return .Some(c.wireless_regs[idx])
+        }
+        return .None
+    }
+    if a >= DMA_BASE && a <= DMA_END {
+        let idx: u64 = ((a - DMA_BASE) / 4u32).to_u64()
+        if idx < c.dma_regs.len() {
+            return .Some(c.dma_regs[idx])
+        }
+        return .None
+    }
+    if a >= USB2_BASE && a <= USB2_END {
+        return .Some(0u32)
+    }
+    if a >= WIFI_BASE && a <= WIFI_END {
+        return .Some(0u32)
+    }
     // SFR window 0x10000..0x14000 (devices live here, not at 0x01C1xxxx).
     if a >= 0x10000u32 && a < 0x14000u32 {
         if a <= 0x1001Fu32 {
@@ -53,6 +97,12 @@ pub fn Chip.read_io(mut c: Chip, a: u32) -> Option<u32> {
         if a >= 0x13E08u32 && a <= 0x13E0Fu32 {
             return .Some(P33.read(c.p33, a))
         }
+        if (a >= 0x10200u32 && a <= 0x1020Fu32)
+            || (a >= 0x13400u32 && a <= 0x134FFu32)
+            || (a >= 0x13600u32 && a <= 0x136FFu32)
+            || (a >= 0x13E00u32 && a <= 0x13E07u32) {
+            return .Some(0u32)
+        }
         return .None
     }
 
@@ -96,6 +146,9 @@ pub fn Chip.read_io(mut c: Chip, a: u32) -> Option<u32> {
         }
         return .None
     }
+    if a >= HS_BASE && a <= HS_END {
+        return .Some(0u32)
+    }
 
     // Core control / guards / cycle counter.
     if a >= CORE_BASE && a < CORE_END {
@@ -126,6 +179,45 @@ pub fn Chip.read_io(mut c: Chip, a: u32) -> Option<u32> {
 /// Non-mutating register read for debugger peeks (rule 6).
 @overflow(wrap)
 pub fn Chip.peek_io(c: Chip, a: u32) -> Option<u32> {
+    if a >= HWSRC_BASE && a <= HWSRC_END {
+        return .Some(Chip.peek_hwsrc(c, a))
+    }
+    if (a >= HWEQ_BASE && a <= HWEQ_END) || (a >= HWEQ_RAM_BASE && a <= HWEQ_RAM_END) {
+        return .Some(Chip.peek_hweq(c, a))
+    }
+    if a >= HWDSP_BASE && a <= HWDSP_END {
+        return .Some(Chip.peek_hwdsp(c, a))
+    }
+    if a >= CHIPID_BASE && a <= CHIPID_END {
+        return .Some(0u32)
+    }
+    if a >= SDRAM_BASE && a <= SDRAM_END {
+        let idx: u64 = ((a - SDRAM_BASE) / 4u32).to_u64()
+        if idx < c.sdram_regs.len() {
+            return .Some(c.sdram_regs[idx])
+        }
+        return .None
+    }
+    if a >= WIRELESS_BASE && a <= WIRELESS_END {
+        let idx: u64 = ((a - WIRELESS_BASE) / 4u32).to_u64()
+        if idx < c.wireless_regs.len() {
+            return .Some(c.wireless_regs[idx])
+        }
+        return .None
+    }
+    if a >= DMA_BASE && a <= DMA_END {
+        let idx: u64 = ((a - DMA_BASE) / 4u32).to_u64()
+        if idx < c.dma_regs.len() {
+            return .Some(c.dma_regs[idx])
+        }
+        return .None
+    }
+    if a >= USB2_BASE && a <= USB2_END {
+        return .Some(0u32)
+    }
+    if a >= WIFI_BASE && a <= WIFI_END {
+        return .Some(0u32)
+    }
     if a >= 0x10000u32 && a < 0x14000u32 {
         if a <= 0x1001Fu32 {
             return .Some(Chip.sfr_get(c, a))
@@ -179,6 +271,12 @@ pub fn Chip.peek_io(c: Chip, a: u32) -> Option<u32> {
         if a >= 0x13E08u32 && a <= 0x13E0Fu32 {
             return .Some(P33.read(c.p33, a))
         }
+        if (a >= 0x10200u32 && a <= 0x1020Fu32)
+            || (a >= 0x13400u32 && a <= 0x134FFu32)
+            || (a >= 0x13600u32 && a <= 0x136FFu32)
+            || (a >= 0x13E00u32 && a <= 0x13E07u32) {
+            return .Some(0u32)
+        }
         return .None
     }
     if a >= GPIO_BASE && a < GPIO_END {
@@ -214,6 +312,9 @@ pub fn Chip.peek_io(c: Chip, a: u32) -> Option<u32> {
         }
         return .None
     }
+    if a >= HS_BASE && a <= HS_END {
+        return .Some(0u32)
+    }
     if a >= CORE_BASE && a < CORE_END {
         return Chip.peek_core(c, a)
     }
@@ -231,6 +332,51 @@ pub fn Chip.peek_io(c: Chip, a: u32) -> Option<u32> {
 
 @overflow(wrap)
 pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
+    if a >= HWSRC_BASE && a <= HWSRC_END {
+        Chip.write_hwsrc(mut c, a, v)
+        return true
+    }
+    if (a >= HWEQ_BASE && a <= HWEQ_END) || (a >= HWEQ_RAM_BASE && a <= HWEQ_RAM_END) {
+        Chip.write_hweq(mut c, a, v)
+        return true
+    }
+    if a >= HWDSP_BASE && a <= HWDSP_END {
+        Chip.write_hwdsp(mut c, a, v)
+        return true
+    }
+    if a >= CHIPID_BASE && a <= CHIPID_END {
+        return true
+    }
+    if a >= SDRAM_BASE && a <= SDRAM_END {
+        let idx: u64 = ((a - SDRAM_BASE) / 4u32).to_u64()
+        if idx < c.sdram_regs.len() {
+            c.sdram_regs[idx] = v
+            return true
+        }
+        return false
+    }
+    if a >= WIRELESS_BASE && a <= WIRELESS_END {
+        let idx: u64 = ((a - WIRELESS_BASE) / 4u32).to_u64()
+        if idx < c.wireless_regs.len() {
+            c.wireless_regs[idx] = v
+            return true
+        }
+        return false
+    }
+    if a >= DMA_BASE && a <= DMA_END {
+        let idx: u64 = ((a - DMA_BASE) / 4u32).to_u64()
+        if idx < c.dma_regs.len() {
+            c.dma_regs[idx] = v
+            return true
+        }
+        return false
+    }
+    if a >= USB2_BASE && a <= USB2_END {
+        return true
+    }
+    if a >= WIFI_BASE && a <= WIFI_END {
+        return true
+    }
     if a >= 0x10000u32 && a < 0x14000u32 {
         if a <= 0x1001Fu32 {
             if a == 0x10008u32 {
@@ -285,6 +431,12 @@ pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
         if a >= 0x13E08u32 && a <= 0x13E0Fu32 {
             P33.write(mut c.p33, a, v)
             Chip.p33_after_write(mut c)
+            return true
+        }
+        if (a >= 0x10200u32 && a <= 0x1020Fu32)
+            || (a >= 0x13400u32 && a <= 0x134FFu32)
+            || (a >= 0x13600u32 && a <= 0x136FFu32)
+            || (a >= 0x13E00u32 && a <= 0x13E07u32) {
             return true
         }
         return false
@@ -344,6 +496,9 @@ pub fn Chip.write_io(mut c: Chip, a: u32, v: u32) -> bool {
     }
     if a >= SFCENC_BASE && a < SFCENC_END {
         return Chip.write_sfcenc(mut c, a, v)
+    }
+    if a >= HS_BASE && a <= HS_END {
+        return true
     }
 
     if a >= CORE_BASE && a < CORE_END {
@@ -623,6 +778,11 @@ pub fn Chip.take_reset(mut c: Chip) -> Option<u8> {
     c.t5_prd = 0u32
     c.t5_next = NEVER
     c.t5_pending = false
+    let tm: u64 = 0u64
+    while tm < c.tmr.len() {
+        c.tmr[tm] = Tmr.new()
+        tm = tm + 1u64
+    }
     c.alnk_con0 = 0u32
     c.alnk_con1 = 0u32
     c.alnk_con3 = 0u32
@@ -687,6 +847,29 @@ pub fn Chip.take_reset(mut c: Chip) -> Option<u8> {
     c.core_regs[(0x1EEE004u32 - CORE_BASE).to_u64() / 4u64] = 2u32
     c.core_regs[(0x1EEE380u32 - CORE_BASE).to_u64() / 4u64] = 0x07FFFFFFu32
     c.core_regs[(0x1EEE388u32 - CORE_BASE).to_u64() / 4u64] = 0x07FFFFFFu32
+    // Calculating units: registers and done state as at power-on; their
+    // RAM (EQ RAM and SRAM2), job/run counters survive.
+    c.hwdsp_con = 0u32
+    c.hwdsp_cadr = 0u32
+    c.hwdsp_cnst = 0u32
+    c.hwdsp_test1 = 0u32
+    c.hwdsp_pending = false
+    c.hwdsp_ran = false
+    c.hwdsp_done_at = 0u64
+    let he: u64 = 0u64
+    while he < c.hweq_regs.len() {
+        c.hweq_regs[he] = 0u32
+        he = he + 1u64
+    }
+    c.hweq_pending = false
+    c.hweq_done_at = 0u64
+    let hs: u64 = 0u64
+    while hs < c.hwsrc_regs.len() {
+        c.hwsrc_regs[hs] = 0u32
+        hs = hs + 1u64
+    }
+    c.hwsrc_pending = false
+    c.hwsrc_done_at = 0u64
     // USB: a fresh controller; a plugged cable stays plugged.
     c.usb = Usb.new()
     c.usb_next = NEVER

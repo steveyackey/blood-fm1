@@ -261,6 +261,19 @@ pub fn Chip.append_state(c: Chip, mut out: std.bytes.Bytes) {
     wb(mut out, c.t5_pending)
     out.push_u64_le(c.t5_ticks)
 
+    out.push_u32_le(c.tmr.len().to_u32())
+    for i in 0..c.tmr.len() {
+        let t: Tmr = c.tmr[i]
+        out.push_u32_le(t.con)
+        out.push_u32_le(t.prd)
+        out.push_u32_le(t.cnt0)
+        out.push_u64_le(t.start)
+        out.push_u64_le(t.done)
+        out.push_u64_le(t.due)
+        out.push_u64_le(t.next)
+        wb(mut out, t.pending)
+    }
+
     wvec_u32(mut out, c.icfg0.view_of())
     wvec_u32(mut out, c.icfg1.view_of())
     out.push_u32_le(c.ilat)
@@ -402,6 +415,32 @@ pub fn Chip.append_state(c: Chip, mut out: std.bytes.Bytes) {
     usb_append_state(c.usb, mut out)
     out.push_u64_le(c.usb_next)
     out.push_u64_le(c.usb_period)
+
+    wvec_u8(mut out, c.sram2.view_of())
+    wvec_u8(mut out, c.ovl.view_of())
+    wvec_u32(mut out, c.sdram_regs.view_of())
+    wvec_u32(mut out, c.wireless_regs.view_of())
+    wvec_u32(mut out, c.dma_regs.view_of())
+
+    out.push_u32_le(c.hwdsp_con)
+    out.push_u32_le(c.hwdsp_cadr)
+    out.push_u32_le(c.hwdsp_cnst)
+    out.push_u32_le(c.hwdsp_test1)
+    wb(mut out, c.hwdsp_pending)
+    wb(mut out, c.hwdsp_ran)
+    out.push_u64_le(c.hwdsp_done_at)
+    out.push_u64_le(c.hwdsp_jobs)
+
+    wvec_u32(mut out, c.hweq_regs.view_of())
+    wvec_u32(mut out, c.hweq_ram.view_of())
+    wb(mut out, c.hweq_pending)
+    out.push_u64_le(c.hweq_done_at)
+    out.push_u64_le(c.hweq_runs)
+
+    wvec_u32(mut out, c.hwsrc_regs.view_of())
+    wb(mut out, c.hwsrc_pending)
+    out.push_u64_le(c.hwsrc_done_at)
+    out.push_u64_le(c.hwsrc_runs)
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +545,29 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
     let t5_next: u64 = r.u64()?
     let t5_pending: bool = r.bool("chip.t5_pending")?
     let t5_ticks: u64 = r.u64()?
+    let tn: u64 = r.len_u32(16u64)?
+    rlen_exact(tn, 4u64, "chip.tmr")?
+    let tmr = Vec.with_capacity<Tmr>(4u64)
+    for _i in 0..tn {
+        let con: u32 = r.u32()?
+        let prd: u32 = r.u32()?
+        let cnt0: u32 = r.u32()?
+        let start: u64 = r.u64()?
+        let done: u64 = r.u64()?
+        let due: u64 = r.u64()?
+        let next: u64 = r.u64()?
+        let pending: bool = r.bool("chip.tmr.pending")?
+        tmr.push(Tmr {
+            con: con,
+            prd: prd,
+            cnt0: cnt0,
+            start: start,
+            done: done,
+            due: due,
+            next: next,
+            pending: pending,
+        })
+    }
 
     let icfg0: Vec<u32> = r.vec_u32(1024u64)?
     let icfg1: Vec<u32> = r.vec_u32(1024u64)?
@@ -660,6 +722,40 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
     let usb_next: u64 = r.u64()?
     let usb_period: u64 = r.u64()?
 
+    let sram2: Vec<u8> = rvec_u8(mut r, STATE_VEC_LIMIT)?
+    rlen_exact(sram2.len(), SRAM2_SIZE, "chip.sram2")?
+    let ovl: Vec<u8> = rvec_u8(mut r, STATE_VEC_LIMIT)?
+    rlen_exact(ovl.len(), OVL_SIZE, "chip.ovl")?
+    let sdram_regs: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(sdram_regs.len(), 128u64, "chip.sdram_regs")?
+    let wireless_regs: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(wireless_regs.len(), 24u64, "chip.wireless_regs")?
+    let dma_regs: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(dma_regs.len(), 128u64, "chip.dma_regs")?
+
+    let hwdsp_con: u32 = r.u32()?
+    let hwdsp_cadr: u32 = r.u32()?
+    let hwdsp_cnst: u32 = r.u32()?
+    let hwdsp_test1: u32 = r.u32()?
+    let hwdsp_pending: bool = r.bool("chip.hwdsp_pending")?
+    let hwdsp_ran: bool = r.bool("chip.hwdsp_ran")?
+    let hwdsp_done_at: u64 = r.u64()?
+    let hwdsp_jobs: u64 = r.u64()?
+
+    let hweq_regs: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(hweq_regs.len(), 8u64, "chip.hweq_regs")?
+    let hweq_ram: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(hweq_ram.len(), 208u64, "chip.hweq_ram")?
+    let hweq_pending: bool = r.bool("chip.hweq_pending")?
+    let hweq_done_at: u64 = r.u64()?
+    let hweq_runs: u64 = r.u64()?
+
+    let hwsrc_regs: Vec<u32> = r.vec_u32(1024u64)?
+    rlen_exact(hwsrc_regs.len(), 9u64, "chip.hwsrc_regs")?
+    let hwsrc_pending: bool = r.bool("chip.hwsrc_pending")?
+    let hwsrc_done_at: u64 = r.u64()?
+    let hwsrc_runs: u64 = r.u64()?
+
     Chip {
         ram_base: ram_base,
         ram: ram,
@@ -682,6 +778,7 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
         t5_next: t5_next,
         t5_pending: t5_pending,
         t5_ticks: t5_ticks,
+        tmr: tmr,
         icfg0: icfg0,
         icfg1: icfg1,
         ilat: ilat,
@@ -785,5 +882,27 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
         usb: usb,
         usb_next: usb_next,
         usb_period: usb_period,
+        sram2: sram2,
+        ovl: ovl,
+        sdram_regs: sdram_regs,
+        wireless_regs: wireless_regs,
+        dma_regs: dma_regs,
+        hwdsp_con: hwdsp_con,
+        hwdsp_cadr: hwdsp_cadr,
+        hwdsp_cnst: hwdsp_cnst,
+        hwdsp_test1: hwdsp_test1,
+        hwdsp_pending: hwdsp_pending,
+        hwdsp_ran: hwdsp_ran,
+        hwdsp_done_at: hwdsp_done_at,
+        hwdsp_jobs: hwdsp_jobs,
+        hweq_regs: hweq_regs,
+        hweq_ram: hweq_ram,
+        hweq_pending: hweq_pending,
+        hweq_done_at: hweq_done_at,
+        hweq_runs: hweq_runs,
+        hwsrc_regs: hwsrc_regs,
+        hwsrc_pending: hwsrc_pending,
+        hwsrc_done_at: hwsrc_done_at,
+        hwsrc_runs: hwsrc_runs,
     }
 }

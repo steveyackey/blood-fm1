@@ -65,6 +65,31 @@ pub const CORE_END: u32 = 0x01EEE400
 pub const IRQ_BASE: u32 = 0x01EEF000
 pub const IRQ_END: u32 = 0x01EEF400
 pub const HWDSP_BASE: u32 = 0x01EE0400
+pub const HWDSP_END: u32 = 0x01EE040Fu32
+pub const HWEQ_BASE: u32 = 0x0001E000u32
+pub const HWEQ_END: u32 = 0x0001E01Fu32
+pub const HWEQ_RAM_BASE: u32 = 0x0001E800u32
+pub const HWEQ_RAM_END: u32 = 0x0001EB3Fu32
+pub const HWSRC_BASE: u32 = 0x00014300u32
+pub const HWSRC_END: u32 = 0x00014323u32
+pub const SRAM2_BASE: u32 = 0x01F00000u32
+pub const SRAM2_SIZE: u64 = 256u64 * 1024u64
+pub const OVL_BASE: u32 = 0x04000000u32
+pub const OVL_SIZE: u64 = 512u64 * 1024u64
+pub const SDRAM_BASE: u32 = 0x00040400u32
+pub const SDRAM_END: u32 = 0x000405FFu32
+pub const WIRELESS_BASE: u32 = 0x00014000u32
+pub const WIRELESS_END: u32 = 0x0001405Fu32
+pub const DMA_BASE: u32 = 0x00015000u32
+pub const DMA_END: u32 = 0x000151FFu32
+pub const HS_BASE: u32 = 0x00040000u32
+pub const HS_END: u32 = 0x00041FFFu32
+pub const WIFI_BASE: u32 = 0x00030000u32
+pub const WIFI_END: u32 = 0x0003FFFFu32
+pub const USB2_BASE: u32 = 0x00016800u32
+pub const USB2_END: u32 = 0x00016A1Fu32
+pub const CHIPID_BASE: u32 = 0x0001EC00u32
+pub const CHIPID_END: u32 = 0x0001ECFFu32
 
 pub const PLL0_CON0: u32 = 0x000119A0
 pub const PLL0_CON1: u32 = 0x000119A4
@@ -159,6 +184,7 @@ pub struct Chip {
     pub t5_next: u64
     pub t5_pending: bool
     pub t5_ticks: u64
+    pub tmr: Vec<Tmr>
 
     // Interrupt controller (core 0 bank, core 1 bank)
     pub icfg0: Vec<u32>
@@ -286,6 +312,52 @@ pub struct Chip {
     pub usb: Usb
     pub usb_next: u64
     pub usb_period: u64
+
+    // Extra RAM banks (SRAM2 at 0x01F00000 incl. data-cache RAM ways; overlay
+    // RAM at 0x04000000). Both are plain zeroed RAM on the FM-1.
+    pub sram2: Vec<u8>
+    pub ovl: Vec<u8>
+
+    // SDRAM controller (0x40400..0x405FF): storage-only on the FM-1, which has
+    // no SDRAM fitted (power-on zeros are what firmware probes read).
+    pub sdram_regs: Vec<u32>
+    // Wireless control window (0x14000..0x1405F): storage-only stub.
+    pub wireless_regs: Vec<u32>
+    // DMA controller window (0x15000..0x151FF): storage-only stub.
+    pub dma_regs: Vec<u32>
+
+    // HW DSP: FFT / vector engine (0x1EE0400..0x1EE040F).
+    pub hwdsp_con: u32
+    pub hwdsp_cadr: u32
+    pub hwdsp_cnst: u32
+    pub hwdsp_test1: u32
+    pub hwdsp_pending: bool
+    pub hwdsp_ran: bool
+    pub hwdsp_done_at: u64
+    pub hwdsp_jobs: u64
+
+    // HW EQ (0x1E000 regs, 0x1E800 RAM).
+    pub hweq_regs: Vec<u32>
+    pub hweq_ram: Vec<u32>
+    pub hweq_pending: bool
+    pub hweq_done_at: u64
+    pub hweq_runs: u64
+
+    // Resampler (0x14300..0x14323).
+    pub hwsrc_regs: Vec<u32>
+    pub hwsrc_pending: bool
+    pub hwsrc_done_at: u64
+    pub hwsrc_runs: u64
+}
+
+fn Chip.new_tmrs() -> Vec<Tmr> {
+    let v = Vec.with_capacity<Tmr>(4u64)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        v.push(Tmr.new())
+        i = i + 1u64
+    }
+    v
 }
 
 pub fn Chip.new() -> Chip {
@@ -368,6 +440,7 @@ pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
         t5_next: NEVER,
         t5_pending: false,
         t5_ticks: 0u64,
+        tmr: Chip.new_tmrs(),
         icfg0: Vec.filled<u32>(32u64, 0u32),
         icfg1: Vec.filled<u32>(32u64, 0u32),
         ilat: 0u32,
@@ -448,7 +521,7 @@ pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
         adc_irq: false,
         adc_pending: false,
         adc_done_at: NEVER,
-        adc_delay: 9600u64,
+        adc_delay: 0u64,
         uart_con0: 0u32,
         uart_rxsadr: 0u32,
         uart_rxeadr: 0u32,
@@ -471,16 +544,34 @@ pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
         usb: Usb.new(),
         usb_next: NEVER,
         usb_period: 0u64,
+        sram2: Vec.filled<u8>(SRAM2_SIZE, 0u8),
+        ovl: Vec.filled<u8>(OVL_SIZE, 0u8),
+        sdram_regs: Vec.filled<u32>(128u64, 0u32),
+        wireless_regs: Vec.filled<u32>(24u64, 0u32),
+        dma_regs: Vec.filled<u32>(128u64, 0u32),
+        hwdsp_con: 0u32,
+        hwdsp_cadr: 0u32,
+        hwdsp_cnst: 0u32,
+        hwdsp_test1: 0u32,
+        hwdsp_pending: false,
+        hwdsp_ran: false,
+        hwdsp_done_at: 0u64,
+        hwdsp_jobs: 0u64,
+        hweq_regs: Vec.filled<u32>(8u64, 0u32),
+        hweq_ram: Vec.filled<u32>(208u64, 0u32),
+        hweq_pending: false,
+        hweq_done_at: 0u64,
+        hweq_runs: 0u64,
+        hwsrc_regs: Vec.filled<u32>(9u64, 0u32),
+        hwsrc_pending: false,
+        hwsrc_done_at: 0u64,
+        hwsrc_runs: 0u64,
     }
 }
 
 pub fn Chip.set_hz(mut c: Chip, hz: u64) {
     if hz > 0u64 {
         c.hz = hz
-        // adc delay follows hz if it was left at the default 40 us
-        if c.adc_delay == 0u64 {
-            c.adc_delay = max_u64(hz / 25000u64, 1u64)
-        }
         if c.usb.cable {
             c.usb.sie_cycles = max_u64(hz / 1_000_000u64, 1u64)
             c.usb_period = max_u64(hz / 1000u64, 1u64)
@@ -620,6 +711,14 @@ pub fn Chip.read32_opt(mut c: Chip, addr: u32) -> Option<u32> {
     if roff.to_u64() + 4u64 <= c.ram.len() {
         return .Some(read_le_at(c.ram, roff.to_u64(), 4u64))
     }
+    let soff: u32 = ra.wrapping_sub(SRAM2_BASE)
+    if soff.to_u64() + 4u64 <= c.sram2.len() {
+        return .Some(read_le_at(c.sram2, soff.to_u64(), 4u64))
+    }
+    let ooff: u32 = ra.wrapping_sub(OVL_BASE)
+    if ooff.to_u64() + 4u64 <= c.ovl.len() {
+        return .Some(read_le_at(c.ovl, ooff.to_u64(), 4u64))
+    }
     // XIP: read exact address across bytes, zero-pad near the image edge.
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
     if xoff.to_u64() < c.xip.len() {
@@ -669,6 +768,14 @@ pub fn Chip.read8(mut c: Chip, addr: u32) -> u8 {
     let off: u32 = addr.wrapping_sub(c.ram_base)
     if off.to_u64() < c.ram.len() {
         return c.ram[off.to_u64()]
+    }
+    let soff: u32 = addr.wrapping_sub(SRAM2_BASE)
+    if soff.to_u64() < c.sram2.len() {
+        return c.sram2[soff.to_u64()]
+    }
+    let ooff: u32 = addr.wrapping_sub(OVL_BASE)
+    if ooff.to_u64() < c.ovl.len() {
+        return c.ovl[ooff.to_u64()]
     }
     // XIP byte fast path.
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
@@ -723,6 +830,16 @@ pub fn Chip.write32(mut c: Chip, addr: u32, value: u32) {
         write_le_at(mut c.ram, roff.to_u64(), 4u64, value)
         return
     }
+    let soff: u32 = ra.wrapping_sub(SRAM2_BASE)
+    if soff.to_u64() + 4u64 <= c.sram2.len() {
+        write_le_at(mut c.sram2, soff.to_u64(), 4u64, value)
+        return
+    }
+    let ooff: u32 = ra.wrapping_sub(OVL_BASE)
+    if ooff.to_u64() + 4u64 <= c.ovl.len() {
+        write_le_at(mut c.ovl, ooff.to_u64(), 4u64, value)
+        return
+    }
     // Flash window writes are never silently swallowed.
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
     if addr >= c.xip_base && xoff.to_u64() < FLASH_SIZE {
@@ -741,6 +858,16 @@ pub fn Chip.write16(mut c: Chip, addr: u32, value: u16) {
     let roff: u32 = ha.wrapping_sub(c.ram_base)
     if roff.to_u64() + 2u64 <= c.ram.len() {
         write_le_at(mut c.ram, roff.to_u64(), 2u64, value.to_u32())
+        return
+    }
+    let sh: u32 = ha.wrapping_sub(SRAM2_BASE)
+    if sh.to_u64() + 2u64 <= c.sram2.len() {
+        write_le_at(mut c.sram2, sh.to_u64(), 2u64, value.to_u32())
+        return
+    }
+    let oh: u32 = ha.wrapping_sub(OVL_BASE)
+    if oh.to_u64() + 2u64 <= c.ovl.len() {
+        write_le_at(mut c.ovl, oh.to_u64(), 2u64, value.to_u32())
         return
     }
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
@@ -768,6 +895,16 @@ pub fn Chip.write8(mut c: Chip, addr: u32, value: u8) {
     let roff: u32 = addr.wrapping_sub(c.ram_base)
     if roff.to_u64() < c.ram.len() {
         c.ram[roff.to_u64()] = value
+        return
+    }
+    let soff: u32 = addr.wrapping_sub(SRAM2_BASE)
+    if soff.to_u64() < c.sram2.len() {
+        c.sram2[soff.to_u64()] = value
+        return
+    }
+    let ooff: u32 = addr.wrapping_sub(OVL_BASE)
+    if ooff.to_u64() < c.ovl.len() {
+        c.ovl[ooff.to_u64()] = value
         return
     }
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
@@ -833,6 +970,15 @@ pub fn Chip.peek32(c: Chip, addr: u32) -> u32 {
         let w: u64 = if rem < 4u64 { rem } else { 4u64 }
         return read_le_padded(c.ram, roff.to_u64(), w)
     }
+    let ra: u32 = addr & 0xFFFFFFFCu32
+    let soff: u32 = ra.wrapping_sub(SRAM2_BASE)
+    if soff.to_u64() + 4u64 <= c.sram2.len() {
+        return read_le_at(c.sram2, soff.to_u64(), 4u64)
+    }
+    let ooff: u32 = ra.wrapping_sub(OVL_BASE)
+    if ooff.to_u64() + 4u64 <= c.ovl.len() {
+        return read_le_at(c.ovl, ooff.to_u64(), 4u64)
+    }
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
     if xoff.to_u64() < c.xip.len() {
         let rem: u64 = c.xip.len() - xoff.to_u64()
@@ -870,6 +1016,14 @@ pub fn Chip.peek8(c: Chip, addr: u32) -> u8 {
     let roff: u32 = addr.wrapping_sub(c.ram_base)
     if roff.to_u64() < c.ram.len() {
         return c.ram[roff.to_u64()]
+    }
+    let soff: u32 = addr.wrapping_sub(SRAM2_BASE)
+    if soff.to_u64() < c.sram2.len() {
+        return c.sram2[soff.to_u64()]
+    }
+    let ooff: u32 = addr.wrapping_sub(OVL_BASE)
+    if ooff.to_u64() < c.ovl.len() {
+        return c.ovl[ooff.to_u64()]
     }
     let xoff: u32 = addr.wrapping_sub(c.xip_base)
     if xoff.to_u64() < c.xip.len() {

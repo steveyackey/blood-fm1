@@ -1,0 +1,250 @@
+namespace chip
+
+// Tests for the extra RAM banks, storage-only high-speed windows and the
+// calculating engines (FFT/vector, EQ, resampler).
+
+priv fn t_abs(x: f64) -> f64 {
+    if x < 0.0f64 { -x } else { x }
+}
+
+priv fn t_f32_word(x: f32) -> u32 {
+    x.to_bits()
+}
+
+test "sram2 ovl and high-speed storage windows are mapped" {
+    let c: Chip = Chip.new()
+    // SRAM2 (cache arrays + data-cache RAM ways) and the overlay RAM.
+    c.write32(SRAM2_BASE + 0x100u32, 0x12345678u32)
+    c.write8(SRAM2_BASE + 0x104u32, 0xABu8)
+    c.write16(SRAM2_BASE + 0x106u32, 0xCDEFu16)
+    assert c.read32(SRAM2_BASE + 0x100u32) == 0x12345678u32
+    assert c.read8(SRAM2_BASE + 0x104u32) == 0xABu8
+    assert c.read16(SRAM2_BASE + 0x106u32) == 0xCDEFu16
+    assert c.peek32(SRAM2_BASE + 0x100u32) == 0x12345678u32
+    c.write32(OVL_BASE + 0x204u32, 0xCAFEBABEu32)
+    assert c.read32(OVL_BASE + 0x204u32) == 0xCAFEBABEu32
+    assert c.peek8(OVL_BASE + 0x204u32) == 0xBEu8
+    // SDRAM controller probe reads zeros on the FM-1 (no SDRAM fitted) and
+    // retains writes; the wireless and 0x15000 windows store.
+    assert c.read32(SDRAM_BASE) == 0u32
+    assert c.read32(SDRAM_BASE + 0x100u32) == 0u32
+    c.write32(SDRAM_BASE, 0x1234u32)
+    assert c.read32(SDRAM_BASE) == 0x1234u32
+    c.write32(WIRELESS_BASE, 3u32)
+    assert c.read32(WIRELESS_BASE) == 3u32
+    c.write32(DMA_BASE + 0xE4u32, 0xFFFFFFFFu32)
+    assert c.read32(DMA_BASE + 0xE4u32) == 0xFFFFFFFFu32
+    // Unmodelled status/control windows read 0 and ignore writes (same as
+    // fm1-emu's unknown policy) rather than echoing values firmware polls.
+    c.write32(0x16800u32, 0x10u32)
+    assert c.read32(0x16800u32) == 0u32
+    c.write32(0x30F04u32, 0x800u32)
+    assert c.read32(0x30F04u32) == 0u32
+    c.write32(0x41C00u32, 0x1u32)
+    assert c.read32(0x41C00u32) == 0u32
+    c.write32(0x13600u32, 0x1u32)
+    assert c.read32(0x13600u32) == 0u32
+    c.write32(0x13E04u32, 0x10u32)
+    assert c.read32(0x13E04u32) == 0u32
+    assert c.read32(CHIPID_BASE + 4u32) == 0u32
+    assert c.unknown_count == 0u64
+}
+
+test "hwdsp real fft impulse and vector add" {
+    let c: Chip = Chip.new()
+    let desc: u32 = RAM_BASE + 0x100u32
+    let input: u32 = RAM_BASE + 0x1000u32
+    let output: u32 = RAM_BASE + 0x2000u32
+    // Real forward FFT, N = 64 (bit 1 real), in place off (bit 0 clear).
+    c.put32(desc, (64u32 << 16u32) | 2u32)
+    c.put32(desc + 4u32, input)
+    c.put32(desc + 8u32, output)
+    c.put32(input, 1000u32)
+    c.write32(HWDSP_BASE + 4u32, desc)
+    c.write32(HWDSP_BASE, (1u32 << 8u32) | (1u32 << 6u32) | 1u32)
+    // Indicator: impulse -> flat 1000 + 0i in bins 0..32.
+    assert c.read32(output) == 1000u32
+    assert c.read32(output + 4u32) == 0u32
+    assert c.read32(output + 64u32 * 2u32) == 1000u32
+    assert c.read32(output + 64u32 * 2u32 + 4u32) == 0u32
+    // Busy until its cycle cost elapses; then CON reports done, en clear, bit 16.
+    let con0: u32 = c.read32(HWDSP_BASE)
+    assert (con0 & 0x80u32) == 0u32
+    c.tick(100_000u64)
+    let con1: u32 = c.read32(HWDSP_BASE)
+    assert (con1 & 0x80u32) != 0u32
+    assert (con1 & 1u32) == 0u32
+    assert (con1 & 0x10000u32) != 0u32
+    // Clearing with bit 6.
+    c.write32(HWDSP_BASE, con1 | 0x40u32)
+    let con2: u32 = c.read32(HWDSP_BASE)
+    assert (con2 & 0x80u32) == 0u32
+    assert (con2 & 0x10000u32) != 0u32
+    assert c.hwdsp_jobs == 1u64
+
+    // Vector z = x + y, 32-bit lanes, one element.
+    let vdesc: u32 = RAM_BASE + 0x300u32
+    let xa: u32 = RAM_BASE + 0x3000u32
+    let ya: u32 = RAM_BASE + 0x3100u32
+    let za: u32 = RAM_BASE + 0x3200u32
+    let w32: u32 = (2u32 << 6u32) | (2u32 << 8u32) | (2u32 << 10u32)
+    c.put32(vdesc, w32)
+    c.put32(vdesc + 4u32, xa)
+    c.put32(vdesc + 8u32, ya)
+    c.put32(vdesc + 12u32, za)
+    c.put32(vdesc + 16u32, 1u32)
+    c.put32(xa, 7u32)
+    c.put32(ya, 6u32)
+    c.write32(HWDSP_BASE + 4u32, vdesc)
+    c.write32(HWDSP_BASE, (1u32 << 8u32) | (1u32 << 6u32) | (1u32 << 3u32) | 1u32)
+    assert c.read32(za) == 13u32
+    assert c.hwdsp_jobs == 2u64
+    assert c.unknown_count == 0u64
+}
+
+test "hweq impulse response and state words" {
+    let c: Chip = Chip.new()
+    let xa: u32 = RAM_BASE + 0x1000u32
+    let ya: u32 = RAM_BASE + 0x2000u32
+    // One mono float section: g=1, c1=0.25, c2=0, c3=0, c4=0.
+    c.write32(HWEQ_RAM_BASE, t_f32_word(1.0f32))
+    c.write32(HWEQ_RAM_BASE + 4u32, t_f32_word(0.25f32))
+    c.write32(HWEQ_RAM_BASE + 8u32, 0u32)
+    c.write32(HWEQ_RAM_BASE + 12u32, 0u32)
+    c.write32(HWEQ_RAM_BASE + 16u32, 0u32)
+    c.put32(xa, t_f32_word(1.0f32))
+    c.put32(xa + 4u32, 0u32)
+    c.put32(xa + 8u32, 0u32)
+    c.put32(xa + 12u32, 0u32)
+    c.put32(xa + 16u32, 0u32)
+    c.put32(xa + 20u32, 0u32)
+    // CON1: 4 n<<16 | 4 n = 24 in both halves; CON2 = 0; CON3 = 4<<16|4.
+    c.write32(HWEQ_BASE + 4u32, (24u32 << 16u32) | 24u32)
+    c.write32(HWEQ_BASE + 8u32, 0u32)
+    c.write32(HWEQ_BASE + 12u32, (4u32 << 16u32) | 4u32)
+    c.write32(HWEQ_BASE + 16u32, xa)
+    c.write32(HWEQ_BASE + 20u32, ya)
+    c.write32(HWEQ_BASE + 24u32, 5u32)
+    c.write32(HWEQ_BASE + 28u32, RAM_BASE + 0x3000u32)
+    // Float in and out, one section (bits 6-7 out, 4-5 in = 2,2), start with
+    // bit 30 clear: 0xA0 then bit 30 clear + 3.
+    c.write32(HWEQ_BASE, (2u32 << 4u32) | (2u32 << 6u32))
+    c.write32(HWEQ_BASE, (2u32 << 4u32) | (2u32 << 6u32) | 0x40000000u32)
+    c.write32(HWEQ_BASE, (2u32 << 4u32) | (2u32 << 6u32) | 3u32)
+    c.tick(1_000_000u64)
+    let con: u32 = c.read32(HWEQ_BASE)
+    assert (con & 0x80000000u32) != 0u32
+    assert (con & 1u32) == 0u32
+    assert (con & 2u32) != 0u32
+    let want: [f64; 6] = [1.0f64, 0.0f64, 0.25f64, 0.0f64, 0.0625f64, 0.0f64]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let got: f64 = std.f32.from_bits(c.read32(ya + (4u64 * i).to_u32())).to_f64()
+        assert t_abs(got - want[i]) < 1.0e-5f64
+        i = i + 1u64
+    }
+    // State tag in word 7 of the slot; s1/s2 words written.
+    assert c.read32(HWEQ_RAM_BASE + 28u32) == HWEQ_STATE_TAG
+    // Zeroing the state words restarts from silence; a second run in place
+    // (tag present) keeps the state.
+    assert c.hweq_runs == 1u64
+    assert c.unknown_count == 0u64
+}
+
+test "hwsrc phase advancement and done bit" {
+    let c: Chip = Chip.new()
+    let xa: u32 = RAM_BASE + 0x1000u32
+    let ya: u32 = RAM_BASE + 0x2000u32
+    let fltb: u32 = RAM_BASE + 0x4000u32
+    let i: u64 = 0u64
+    while i < 600u64 {
+        let v: i32 = ((i * 7919u64) % 16001u64).to_i32() - 8000i32
+        c.write16(xa + (2u64 * i).to_u32(), (v.to_u16()))
+        i = i + 1u64
+    }
+    c.write32(HWSRC_BASE + 32u32, fltb)
+    c.write32(HWSRC_BASE + 4u32, (48000u32 << 16u32) | 44100u32)
+    c.write32(HWSRC_BASE + 8u32, (1u32 << 16u32) | 1u32)
+    c.write32(HWSRC_BASE + 12u32, (1u32 << 16u32) | 1u32)
+    c.write32(HWSRC_BASE + 28u32, 700u32)
+    c.write32(HWSRC_BASE + 24u32, ya)
+    c.write32(HWSRC_BASE + 20u32, 600u32)
+    c.write32(HWSRC_BASE + 16u32, xa)
+    c.write32(HWSRC_BASE, 0x40u32)
+    c.write32(HWSRC_BASE, 8u32)
+    let con_run: u32 = c.read32(HWSRC_BASE)
+    assert (con_run & 8u32) == 0u32
+    c.tick(1_000_000u64)
+    let con: u32 = c.read32(HWSRC_BASE)
+    assert (con & 0x80u32) != 0u32
+    // 600 in at 44100 -> 48000: 654 outputs and phase 0xa1b8 (fm1-emu test).
+    let phase: u32 = (con >> 8u32) & 0x1FFFFu32
+    assert phase == 0xA1B8u32
+    assert c.read32(HWSRC_BASE + 28u32) == 46u32
+    assert c.hwsrc_runs == 1u64
+    // Output is non-zero (the stream went through the filter).
+    let seen_nonzero: bool = false
+    let k: u64 = 0u64
+    while k < 654u64 {
+        if c.read16(ya + (2u64 * k).to_u32()) != 0u16 {
+            seen_nonzero = true
+        }
+        k = k + 1u64
+    }
+    assert seen_nonzero
+    assert c.unknown_count == 0u64
+}
+
+test "reset keeps extra RAM and clears accel registers" {
+    let c: Chip = Chip.new()
+    c.write32(SRAM2_BASE + 0x40u32, 0xDEADBEEFu32)
+    c.write32(OVL_BASE + 0x50u32, 0xCAFEF00Du32)
+    c.write32(HWDSP_BASE + 4u32, 0x1234u32)
+    c.write32(HWSRC_BASE + 4u32, 0x48000u32)
+    c.write32(HWEQ_RAM_BASE + 8u32, 0x99u32)
+    c.write32(HWEQ_BASE + 4u32, 0x77u32)
+    c.request_reset(P33_RST_SOFT)
+    let cause: Option<u8> = c.take_reset()
+    assert cause is .Some
+    assert c.read32(SRAM2_BASE + 0x40u32) == 0xDEADBEEFu32
+    assert c.read32(OVL_BASE + 0x50u32) == 0xCAFEF00Du32
+    assert c.read32(HWDSP_BASE + 4u32) == 0u32
+    assert c.read32(HWSRC_BASE + 4u32) == 0u32
+    assert c.read32(HWEQ_RAM_BASE + 8u32) == 0x99u32
+    assert c.read32(HWEQ_BASE + 4u32) == 0u32
+}
+
+test "accel chip state round trip" {
+    let c: Chip = Chip.new()
+    c.write32(SRAM2_BASE + 0x10u32, 0x11223344u32)
+    c.write32(OVL_BASE + 0x20u32, 0x55667788u32)
+    c.write32(SDRAM_BASE, 0x101u32)
+    c.write32(WIRELESS_BASE + 4u32, 0x202u32)
+    c.write32(DMA_BASE + 0xE4u32, 0x303u32)
+    c.write32(HWDSP_BASE + 4u32, 0x100u32)
+    c.write32(HWDSP_BASE + 8u32, 0x77u32)
+    c.write32(HWEQ_RAM_BASE + 4u32, 0x123u32)
+    c.write32(HWSRC_BASE + 4u32, 0x48000u32)
+    c.write32(0x10508u32, 12000u32)
+    c.write32(0x10500u32, 0x19u32)
+    c.tick(1000u64)
+    assert c.read32(0x10504u32) == 25u32
+    let out = std.bytes.Bytes.new()
+    Chip.append_state(c, mut out)
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let r: StateReader = StateReader.new(bytes.view_of())
+    let d: Chip = Chip.decode_state(mut r)?
+    assert r.remaining() == 0u64
+    assert d.read32(SRAM2_BASE + 0x10u32) == 0x11223344u32
+    assert d.read32(OVL_BASE + 0x20u32) == 0x55667788u32
+    assert d.read32(SDRAM_BASE) == 0x101u32
+    assert d.read32(WIRELESS_BASE + 4u32) == 0x202u32
+    assert d.read32(DMA_BASE + 0xE4u32) == 0x303u32
+    assert d.read32(HWDSP_BASE + 4u32) == 0x100u32
+    assert d.read32(HWDSP_BASE + 8u32) == 0x77u32
+    assert d.read32(HWEQ_RAM_BASE + 4u32) == 0x123u32
+    assert d.read32(HWSRC_BASE + 4u32) == 0x48000u32
+    assert d.read32(0x10500u32) == 0x19u32
+    assert d.read32(0x10508u32) == 12000u32
+    assert d.read32(0x10504u32) == 25u32
+}

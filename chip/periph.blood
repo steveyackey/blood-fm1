@@ -472,15 +472,18 @@ pub fn Chip.write_adc(mut c: Chip, a: u32, v: u32) -> bool {
             if (v & 0x10u32) != 0u32 {
                 let ch: u8 = ((v >> 8u32) & 0xFu32).to_u8()
                 c.adc_sample = c.adc_in[ch.to_u64()]
-                c.adc_done = false
-                c.adc_irq = false
-                c.adc_pending = true
-                let delay: u64 = if c.adc_delay == 0u64 {
-                    max_u64(c.hz / 25000u64, 1u64)
+                c.adc_irq = (v & 0x20u32) != 0u32
+                if c.adc_delay == 0u64 {
+                    // FM-1 conversions finish at once (fm1-emu's FM-1 branch).
+                    c.adc_done = true
+                    c.adc_pending = false
+                    c.adc_done_at = NEVER
                 } else {
-                    c.adc_delay
+                    c.adc_done = false
+                    c.adc_pending = true
+                    c.adc_irq = false
+                    c.adc_done_at = c.cycles.wrapping_add(c.adc_delay)
                 }
-                c.adc_done_at = c.cycles.wrapping_add(delay)
             } else {
                 c.adc_done = false
                 c.adc_irq = false

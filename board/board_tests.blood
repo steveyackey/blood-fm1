@@ -409,6 +409,42 @@ priv fn b_put_tone(mut c: chip.Chip, addr: u32, a: u32, b: u32) {
     c.put32(addr + 12u32, b)
 }
 
+test "ADC key rows read pills on configured rows and keep row_analog fallback" {
+    let b: Board = Board.new()
+    let c: chip.Chip = chip.Chip.new()
+    // No row pin configuration: the synthetic row_analog value reaches the ADC.
+    b.set_row_analog(0u8, 1001u16)
+    b.sync(mut c)
+    assert c.adc_in[0] == 1001u16
+    // PA7 as input with pull-up, column 0 latched (active low): open = 1023.
+    c.write32(0x50008u32, 1u32 << 7u32)
+    c.write32(0x50010u32, 1u32 << 7u32)
+    b.keys.latched = (0xFFFFu32 ^ 1u32).to_u16()
+    b.sync(mut c)
+    assert c.adc_in[0] == 1023u16
+    // Key 23 (row 3 PA7, column 0): pressed pill reads well below open.
+    b.set_key(23u8, true)
+    b.sync(mut c)
+    let pressed: u16 = c.adc_in[0]
+    assert pressed > 150u16 && pressed < 260u16
+    // A different latched column sees no key.
+    b.keys.latched = (0xFFFFu32 ^ 2u32).to_u16()
+    b.sync(mut c)
+    assert c.adc_in[0] == 1023u16
+    // Released returns to open.
+    b.keys.latched = (0xFFFFu32 ^ 1u32).to_u16()
+    b.set_key(23u8, false)
+    b.sync(mut c)
+    assert c.adc_in[0] == 1023u16
+    // The ADC conversion takes the row reading at its start.
+    b.set_key(23u8, true)
+    b.sync(mut c)
+    c.write32(0x13100u32, 0x40u32 | 0x10u32)
+    c.tick(9600u64)
+    let res: u32 = c.read32(0x13104u32)
+    assert res == pressed.to_u32()
+}
+
 test "ALNK0 audio halves IRQ 11 ring and dropouts" {
     let b: Board = Board.with_audio_capacity(64u64)
     let c: chip.Chip = chip.Chip.new()
@@ -488,6 +524,40 @@ test "ALNK0 audio halves IRQ 11 ring and dropouts" {
     let pv: u32 = popped ?? 0u32
     assert pv == 2000u32
     assert b2.audio.count == 3u64
+}
+
+test "ALNK0 audio half in SRAM2 is captured" {
+    let b: Board = Board.with_audio_capacity(16u64)
+    let c: chip.Chip = chip.Chip.new()
+    let addr: u32 = chip.SRAM2_BASE + 0x100u32
+    c.write32(addr, 1000u32)
+    c.write32(addr + 4u32, 0xFFFFFC18u32)
+    let ev: chip.AudioHalf = chip.AudioHalf { addr: addr, words: 2u32, cycle: 0u64 }
+    b.audio.accept_half(c, ev.addr, ev.words, ev.cycle)
+    assert b.audio.count == 2u64
+    assert b.audio.peak == 1000u32
+    assert b.audio.word_at(0u64) == 1000u32
+    assert b.audio.word_at(1u64) == 0xFFFFFC18u32
+}
+
+test "board state round trip" {
+    let b: Board = Board.new()
+    b.set_key(14u8, true)
+    b.set_pot(321u16)
+    b.set_battery(700u16)
+    b.screen.feed(0x2Cu8, false)
+    b.screen.feed(0xF8u8, true)
+    b.screen.feed(0x00u8, true)
+    let out = std.bytes.Bytes.new()
+    Board.append_state(b, mut out)
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move out)
+    let r: chip.StateReader = chip.StateReader.new(bytes.view_of())
+    let d: Board = Board.decode_state(mut r)?
+    assert r.remaining() == 0u64
+    assert d.key_down(14u8)
+    assert d.pot == 321u16
+    assert d.battery == 700u16
+    assert d.screen.peek_pixel(0u64, 0u64) == 0xF800u16
 }
 
 test "board and chip copies are independent snapshots" {

@@ -16,22 +16,27 @@ threads, random source or filesystem.
 | `flash.blood` | SPI0 flash controller, 1 MiB SPI NOR chip image, JEDEC/read/erase/program command state machine, SFCENC XIP unscrambling, power-cut injection |
 | `p33.blood` | P33 byte-serial port, watchdog control, soft reset, reset cause |
 | `usb.blood` | USB device controller (Mentor MUSB FS byte map at 0x11800) + deterministic host: attach/detach, 1 ms frames/SOF, bus reset, descriptor-driven enumeration, control EP0, USB-MIDI bulk endpoints, packet conversion, snapshot serialization |
+| `accel.blood` | Calculating hardware: FFT/vector engine (`0x01EE0400`), hardware EQ (`0x01E000` registers + `0x01E800` RAM) and sample-rate converter (`0x14300`) |
 | `chip_tests.blood` | Unit tests for all of the above |
 | `usb_tests.blood` | USB SOF/IRQ, enumeration, bulk MIDI both ways, sysex packets, reset retention |
+| `accel_tests.blood` | Tests for SRAM2/overlay RAM, stub windows, FFT/vector jobs, EQ impulse response and state words, resampler phase/done, complete chip-state round trip |
 
 Device bases are the real AC791N/fm1-emu bases (`hardware.md`): the SFR window
 is `0x00010000..0x00014000`, SPI0 flash at `0x00011C00` (CS = PD0 at
 `0x000500C0`), GPIO `0x00050000`, pinmux `0x00051000`, SFC `0x00040200` /
 SFCENC `0x00040300`. They do **not** have a `0x01C` prefix; `0x01C00000` is
 RAM (so `0x01C10000` is RAM, not clocks). RAM is at `0x01C00000` (default
-512 KiB, configurable); the 1 MiB flash chip is owned as `Chip.flash` (offset
-0 is the chip's address 0; XIP `0x02000000` shows flash offset `0x4000`).
+512 KiB, configurable; SRAM2/cache RAM at `0x01F00000` is another 256 KiB and
+the overlay window at `0x04000000` 512 KiB, both plain zeroed RAM); the 1 MiB
+flash chip is owned as `Chip.flash` (offset 0 is the chip's address 0; XIP
+`0x02000000` shows flash offset `0x4000`).
 
 ## Public API
 
 Constructors / setup:
 
-- `Chip.new()` — 512 KiB zeroed RAM, empty XIP image.
+- `Chip.new()` — 512 KiB zeroed RAM, 256 KiB SRAM2, 512 KiB overlay RAM,
+  empty XIP image.
 - `Chip.with_ram_size(ram_size)`, `Chip.with_xip(xip)`,
   `Chip.with_memory(ram_size, xip)` — the main constructor. A 1 MiB flash
   chip image (`flash`, erased to 0xFF) is owned by `Chip`; the supplied XIP
@@ -132,16 +137,30 @@ Reset:
 
 ## Device notes / approximations (step 3)
 
+- TIMER0..3 (`0x10400 + 0x100 n`): CON (bit 0 on, low two mode bits, bits
+  4..7 prescaler index into `TMR_DIV`, bit 15 pending, write bit 14 clears
+  pending), CNT (+4), PRD (+8), IRQ 4+n. They count the 24 MHz crystal through
+  the selected prescaler, keep periods exact from their start cycle, and
+  restart from CNT/PRD values on writes, following fm1-emu's `Periph` timer
+  model (including `CNT` continuing while pending). Their pending bits are
+  also mirrored into `extra_pending[0]` bits 4..7 (cleared on acknowledge) so
+  the existing emulator IRQ fast-path delivers them without an emulator edit;
+  `pending_irq_for` also considers them in fm1-emu's source order. Optional
+  emulator refinement for exact `compat` idle-skip pacing: include
+  `c.tmr[i].next` in `emulator/machine.blood`'s `compat_next_event` (and a
+  timer-pending check in `irq_source_maybe_pending` if the mirror is ever
+  removed).
 - TIMER4 free-running 24 MHz (CON/CNT/PRD; CNT write resets base; disabled
   reads 0). TIMER5 6 MHz source, PRD counts, CON bit 15 pending, write bit 14
-  clears, reads CNT from the running period; IRQ 63. TIMER0..3 are plain SFR
-  storage only (no timers/interrupts yet).
+  clears, reads CNT from the running period; IRQ 63.
 - OS tick block `0x1EEF0EC/0F0/0F4`: 10 ms period at any `hz` (as emu), IRQ 3.
 - ADC: CON bit 6+4 starts conversion, channel bits 8..11, bit 5 IRQ enable,
-  bit 7 done, RES at +4; completion is scheduled deterministically at
-  `adc_delay` cycles (default 40 µs = `hz/25000`), latching the channel input
-  at start. Clear with CON bit 6 without bit 4 (`0x40`). Defaults:
-  ch3 battery 640, ch4 master pot 900, others 512.
+  bit 7 done, RES at +4; the channel input is latched at start. As in
+  fm1-emu's FM-1 branch, conversions finish at once by default (done bit and
+  IRQ set immediately); setting nonzero `adc_delay` schedules completion at
+  that many cycles instead (tests/SMK-style delayed mode). Clear with CON bit
+  6 without bit 4 (`0x40`). Defaults: ch3 battery 640, ch4 master pot 900,
+  others 512.
 - SPI1: single BUF byte and CNT DMA from RAM/bus; bytes are tagged with the
   PC8 D/C state at transfer time. Done bit reads set immediately unless
   `spi1_timed` is true; IRQ 16, when CON bit 13 is set, arrives after
@@ -172,9 +191,60 @@ Reset:
   0x1EEE000/004 pause/resume bits and core-1 release latches; 0x1EEE218/21C
   cycle counter reads `cycles` only when DBG_CON (0x1EEE344) bits 0..2 are
   set (0 otherwise); guards/DBG words store; guard enforcement exceptions,
-  PC-window checks, bus-invalid cause bits and SRAM2/cache RAM/0x01F00000 are
-  not modeled yet. PLL0 reset words are set to the bootloader values
-  `0x45400203`/`0x3F503026`.
+  PC-window checks and bus-invalid cause bits are not modeled yet. PLL0 reset
+  words are set to the bootloader values `0x45400203`/`0x3F503026`.
+- Extra RAM: SRAM2 at `0x01F00000` (256 KiB) includes the cache internal
+  arrays the loaders invalidate and the data-cache ways usable as RAM at
+  `0x01F28000` (7 × 4 KiB); the overlay window at `0x04000000` is 512 KiB of
+  plain RAM. All three banks (RAM, SRAM2, overlay) are zeroed at power-on,
+  read/write with the same byte/halfword/word paths as main RAM, and survive
+  chip reset; `Chip.sram2` and `Chip.ovl` are public byte vectors.
+- SDRAM controller `0x40400..0x405FF`, wireless control `0x14000..0x1405F`
+  and the `0x15000..0x151FF` DMA window are storage-only stubs (power-on
+  zeros; writes retained). These cover the SDRAM probe and tessera/Melodee
+  init writes that fm1-emu logs as unknown.
+- Unmodelled status/control windows match fm1-emu's benign-unknown policy:
+  reads return 0 and writes are dropped. Covered: `0x10200..0x1020F`,
+  `0x13400..0x134FF`, `0x13600..0x136FF`, `0x13E00..0x13E07` (the P33 bridge
+  window before the modeled `0x13E08 CON`/`0x13E0C DAT` pair),
+  `0x16800..0x16A1F` (second USB PHY on SMK-37; absent on the FM-1),
+  `0x1EC00..0x1ECFF` (the chip-ID/eFuse window beside the EQ RAM),
+  `0x30000..0x3FFFF` (WiFi MAC/BBP window; includes the `0x36000`/`0x37000`
+  SKEY/RF registers used by SUM-1 and the BSP) and `0x40000..0x41FFF`
+  (high-speed peripherals besides SFC/SFCENC). Returning 0 rather than an
+  echoed write is deliberate: firmware polls status bits there.
+- Hardware FFT/vector engine at `0x01EE0400..0x01EE040F`: CON (bit 0 starts,
+  bit 7 done, bit 6 clears done, bit 3 selects vector, bits 8..15 descriptor
+  count), CADR, CONST, TEST1. FFT descriptors (4 words: con, input, output,
+  pad) run a mixed-radix discrete Fourier transform for arbitrary N, handle
+  complex/real forward/inverse layouts and 29-bit wrapping, and report the
+  fm1-emu cycle cost via the CON busy/done bits; sizes past `FFT_WORK` are
+  skipped. Vector descriptors (8 words) implement add/sub, multiply/dot,
+  constant multiply, complex multiply/accumulate, |x|², max/min and 32-bit
+  saturation/wrapping, rounded half away from zero (`q`), with wrapping
+  accumulators. 64-bit lanes use wrapping i64 rather than i128 products, and
+  FFT forward/inverse are mathematically exact in f64 rather than bit-exact
+  to the fixed-point ASIC (fm1-emu is also a few LSB off).
+- Hardware EQ at `0x01E000` (CON0..3, DATA_IN/DATA_OUT addresses, length,
+  FLT_ADR) and `0x01E800..0x01EB3F` (208-word coefficient/state RAM): runs
+  up to 16 channels × 64 transposed-direct-II biquad sections in f64,
+  handling s16/s32/f32 input/output formats, channel/sample strides and the
+  first 20 slots in internal RAM with later slots at `FLT_ADR`. State is
+  kept in words 5/6/7 (s2, s1 as f32 bits + `STATE_TAG`), so it survives
+  runs and snapshot/restore without an unbounded side map; it reads the
+  hardware's fixed-point state when the tag is absent. Completion sets
+  CON0 bit 31 and clears the enable bit after the fm1-emu cycle cost.
+- Sample-rate converter at `0x14300..0x14323` (9 words): implements the
+  channel count, phase/history-offset carry, in/out rates, channel/sample
+  strides, IDAT/ODAT addresses and remaining lengths, 24-halfword per-channel
+  history at `FLTB_ADR`, 1..8 channels, output saturation and the `RUN_MAX`
+  bound. The 24-tap interpolation filter is a Hann-windowed sinc
+  approximation rather than fm1-emu's fitted `KERNEL` table (minimal real
+  behavior, not bit-exact). A run starts on bit 3, clears bit 3, sets done
+  bit 7 after the modeled cycle cost, and bit 6 clears done.
+- Chip reset clears the FFT/EQ/SRC registers, pending/done flags and done
+  times; their job/run counters and RAM (including EQ RAM and SRAM2) survive,
+  matching fm1-emu's unit reset.
 - SPI0 flash at `0x00011C00` (CON +0, BUF +8; CS = GPIO PD0 at `0x000500C0`,
   active low) drives a 1 MiB SPI NOR chip image, following fm1-emu's
   `spiflash.rs`: CON bit 15 = transfer pending (read-only), bit 14 = clear
@@ -229,8 +299,9 @@ Reset:
   the shared priority order per core bank; acknowledged through CON0 bit 12
   (SOF) and SIE register reads/writes. Chip reset replaces the controller
   (keeping the cable plugged). USB audio recording is not modeled yet.
-- Bluetooth region returns 0 except the `0x2FC44` window word.
-  HWDSP/EQ/SRC (FFT etc) are not mapped yet and log as unknown.
+- Bluetooth region returns 0 except the `0x2FC44` window word. The WiFi
+  window, second USB PHY and high-speed peripheral storage window are mapped
+  as benign read-0/write-drop stubs (see the device notes above).
 - EMU_CON (0x1EEF0D0) and EMU_MSG (0x1EEF0D4) are mirrored in `emu_con_reg`,
   `emu_msg`, `emu_cause`. Because the CPU package keeps its own `emu_con` /
   `emu_msg` fields, the emulator integration must mirror them in both
@@ -238,7 +309,11 @@ Reset:
 
 ## Tests
 
-`blood test chip` (24 tests) covers memory map/unknown log/peek, TIMER4/5
+`blood test chip` (31 tests) covers memory map/unknown log/peek, TIMER0..3
+crystal periods/pending/IRQ, SRAM2 and
+overlay RAM, storage/read-0 high-speed windows, FFT/vector jobs, EQ impulse
+response and state words, resampler phase/done and the complete chip-state
+round trip, plus TIMER4/5
 counting and IRQ 63, interrupt controller enable/priority/pending/latch/OS
 tick, GPIO/pinmux/pin events/core/cycle counter, SPI1/SPI2 streams and IRQ
 timing, ADC pot/battery completion and IRQ 24, CRC-16 vectors, deterministic
