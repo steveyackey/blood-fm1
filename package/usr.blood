@@ -1,0 +1,297 @@
+namespace package
+
+// USR patch-bank defaults and the SMK-37 trim record, ported from fm1-emu
+// crates/fm1-soc/src/fwsc.rs at pinned commit 80943d6 (MIT, Joakim Eriksson):
+// `default_voices`, `usr_fill_defaults`, `UsrLayout`, `smk_trim_fill_defaults`,
+// and the `Board::of_identity` split used by `stock_from_package`.
+// The bank is this emulator's own voices, not Yamaha's factory data.
+
+pub const USR_SLOTS: u64 = 128
+pub const USR_VOICE_LEN: u64 = 128
+pub const SMK_TRIM_AT: u64 = 0xC1000
+pub const SMK_TRIM_LEN: u64 = 0x22C
+
+/// Where a stock firmware keeps its patch bank inside the USR area: `USR_SLOTS`
+/// voices of 128 bytes at `voices`, one per-slot settings record of
+/// `settings_len` bytes at `settings`, and `tail` more zeroed bytes after them.
+@derive(Copy, Eq)
+pub struct UsrLayout {
+    pub voices: u64,
+    pub settings: u64,
+    pub settings_len: u64,
+    pub tail: u64,
+}
+
+/// The FM-1's layout (dx7patch_load_or_store): voices at +0x4000, 59-byte
+/// settings at +0x10000.
+pub fn UsrLayout.fm1() -> UsrLayout {
+    UsrLayout { voices: 0x4000u64, settings: 0x10000u64, settings_len: 59u64, tail: 0u64 }
+}
+
+/// The SMK-37 Pro's layout: 4 banks of 32 voices at +0 (slot i at +0x80 i),
+/// 163-byte records at +0x4000, then a 128-byte block the firmware reads with
+/// its 9-byte state at +0x9200 (left erased by the fill).
+pub fn UsrLayout.smk37() -> UsrLayout {
+    UsrLayout { voices: 0u64, settings: 0x4000u64, settings_len: 163u64, tail: 128u64 }
+}
+
+/// Board split by package identity: uppercase prefix SMK, MKE or STARRYKEY
+/// selects the SMK-37 layout; everything else is an FM-1.
+pub fn is_smk37_identity(identity: str) -> bool {
+    let u: str = std.text.ascii_upper_str(identity)
+    u.starts_with("SMK") || u.starts_with("MKE") || u.starts_with("STARRYKEY")
+}
+
+pub fn usr_layout_for_identity(identity: str) -> UsrLayout {
+    if is_smk37_identity(identity) {
+        UsrLayout.smk37()
+    } else {
+        UsrLayout.fm1()
+    }
+}
+
+/// The USR area's flash offset from a package's app-area directory, if it has one.
+pub fn usr_offset(pkg: Package) -> Option<u64> {
+    for h in pkg.dir {
+        if h.name == "USR" {
+            return .Some(h.offset)
+        }
+    }
+    .None
+}
+
+fn put_voice_byte(mut bank: Vec<u8>, at: u64, v: u8) {
+    std.bytes.set_byte(mut bank, at, v)
+}
+
+/// One DX7 operator, packed (17 bytes): EG rates and levels, keyboard scaling
+/// off, detune (7 = none), key-velocity sensitivity, output level, frequency
+/// (coarse 0 = ratio 0.5, fine).
+fn put_op(
+    mut bank: Vec<u8>,
+    slot: u64,
+    op: u64,
+    level: u8,
+    coarse: u8,
+    fine: u8,
+    detune: u8,
+    rates: [u8],
+    levels: [u8],
+    vel: u8,
+) {
+    let at: u64 = slot * USR_VOICE_LEN + (5u64 - op) * 17u64
+    let i = 0u64
+    while i < 4u64 {
+        put_voice_byte(mut bank, at + i, rates[i])
+        i = i + 1u64
+    }
+    i = 0u64
+    while i < 4u64 {
+        put_voice_byte(mut bank, at + 4u64 + i, levels[i])
+        i = i + 1u64
+    }
+    put_voice_byte(mut bank, at + 8u64, 39u8)
+    put_voice_byte(mut bank, at + 12u64, detune << 3u8)
+    put_voice_byte(mut bank, at + 13u64, vel << 2u8)
+    put_voice_byte(mut bank, at + 14u64, level)
+    put_voice_byte(mut bank, at + 15u64, coarse << 1u8)
+    put_voice_byte(mut bank, at + 16u64, fine)
+}
+
+/// An operator switched off (same bytes as fm1-emu's `OFF`).
+fn put_off(mut bank: Vec<u8>, slot: u64, op: u64) {
+    let at: u64 = slot * USR_VOICE_LEN + (5u64 - op) * 17u64
+    let off: [u8; 17] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 0u8, 39u8, 0u8, 0u8, 0u8, 56u8, 0u8, 0u8, 2u8, 0u8]
+    let i = 0u64
+    while i < 17u64 {
+        put_voice_byte(mut bank, at + i, off[i])
+        i = i + 1u64
+    }
+}
+
+/// Start a packed voice in `slot`: all six operators off, pitch EG flat, the
+/// algorithm/feedback, oscillator key sync, LFO off-ish, transpose C3, and the
+/// 10-byte space-padded name.
+fn init_voice(mut bank: Vec<u8>, slot: u64, algorithm: u8, feedback: u8, name: str) {
+    let op = 0u64
+    while op < 6u64 {
+        put_off(mut bank, slot, op)
+        op = op + 1u64
+    }
+    let base: u64 = slot * USR_VOICE_LEN
+    let pitch: [u8; 8] = [99u8, 99u8, 99u8, 99u8, 50u8, 50u8, 50u8, 50u8]
+    let i = 0u64
+    while i < 8u64 {
+        put_voice_byte(mut bank, base + 102u64 + i, pitch[i])
+        i = i + 1u64
+    }
+    put_voice_byte(mut bank, base + 110u64, algorithm - 1u8)
+    put_voice_byte(mut bank, base + 111u64, 8u8 + feedback)
+    put_voice_byte(mut bank, base + 112u64, 35u8)
+    put_voice_byte(mut bank, base + 116u64, 48u8)
+    put_voice_byte(mut bank, base + 117u64, 24u8)
+    // Name padded with spaces to 10 bytes.
+    i = 0u64
+    while i < 10u64 {
+        put_voice_byte(mut bank, base + 118u64 + i, 32u8)
+        i = i + 1u64
+    }
+    let nb: Vec<u8> = std.bytes.of_str(name)
+    let nv = nb.view_of()
+    i = 0u64
+    while i < 10u64 && i < nv.len() {
+        put_voice_byte(mut bank, base + 118u64 + i, nv[i])
+        i = i + 1u64
+    }
+}
+
+/// This emulator's 128-voice bank (16384 bytes, packed DX7 VMEM): eight classic
+/// FM shapes, then `INIT VOICE` for the remaining 120 slots.
+pub fn default_voice_bank() -> Vec<u8> {
+    let bank: Vec<u8> = Vec.filled(USR_SLOTS * USR_VOICE_LEN, 0u8)
+
+    // 0: EMU E.PNO (two-operator stacks, algorithm 5)
+    init_voice(mut bank, 0u64, 5u8, 0u8, "EMU E.PNO ")
+    put_op(mut bank, 0u64, 0u64, 99u8, 1u8, 0u8, 7u8, [96u8, 28u8, 22u8, 65u8], [99u8, 80u8, 0u8, 0u8], 2u8)
+    put_op(mut bank, 0u64, 1u64, 58u8, 14u8, 0u8, 7u8, [99u8, 60u8, 40u8, 70u8], [99u8, 0u8, 0u8, 0u8], 3u8)
+    put_op(mut bank, 0u64, 2u64, 92u8, 1u8, 0u8, 9u8, [95u8, 30u8, 24u8, 65u8], [99u8, 78u8, 0u8, 0u8], 2u8)
+    put_op(mut bank, 0u64, 3u64, 76u8, 1u8, 0u8, 5u8, [94u8, 40u8, 30u8, 70u8], [99u8, 60u8, 0u8, 0u8], 2u8)
+
+    // 1: EMU BASS
+    init_voice(mut bank, 1u64, 5u8, 5u8, "EMU BASS  ")
+    put_op(mut bank, 1u64, 0u64, 99u8, 0u8, 0u8, 7u8, [99u8, 40u8, 30u8, 70u8], [99u8, 85u8, 70u8, 0u8], 1u8)
+    put_op(mut bank, 1u64, 1u64, 82u8, 0u8, 0u8, 7u8, [99u8, 45u8, 35u8, 70u8], [99u8, 60u8, 40u8, 0u8], 2u8)
+
+    // 2: EMU BELL
+    init_voice(mut bank, 2u64, 5u8, 0u8, "EMU BELL  ")
+    put_op(mut bank, 2u64, 0u64, 99u8, 1u8, 0u8, 7u8, [99u8, 22u8, 18u8, 30u8], [99u8, 60u8, 0u8, 0u8], 1u8)
+    put_op(mut bank, 2u64, 1u64, 74u8, 3u8, 50u8, 7u8, [99u8, 20u8, 18u8, 30u8], [99u8, 50u8, 0u8, 0u8], 2u8)
+    put_op(mut bank, 2u64, 2u64, 80u8, 1u8, 0u8, 10u8, [99u8, 25u8, 20u8, 30u8], [99u8, 55u8, 0u8, 0u8], 1u8)
+    put_op(mut bank, 2u64, 3u64, 60u8, 4u8, 0u8, 7u8, [99u8, 25u8, 20u8, 30u8], [99u8, 40u8, 0u8, 0u8], 2u8)
+
+    // 3: EMU BRASS
+    init_voice(mut bank, 3u64, 5u8, 6u8, "EMU BRASS ")
+    put_op(mut bank, 3u64, 0u64, 99u8, 1u8, 0u8, 7u8, [60u8, 40u8, 30u8, 55u8], [99u8, 90u8, 88u8, 0u8], 1u8)
+    put_op(mut bank, 3u64, 1u64, 80u8, 1u8, 0u8, 7u8, [52u8, 35u8, 30u8, 55u8], [99u8, 85u8, 80u8, 0u8], 2u8)
+    put_op(mut bank, 3u64, 2u64, 95u8, 1u8, 0u8, 9u8, [62u8, 40u8, 30u8, 55u8], [99u8, 90u8, 88u8, 0u8], 1u8)
+    put_op(mut bank, 3u64, 3u64, 72u8, 1u8, 0u8, 5u8, [55u8, 35u8, 30u8, 55u8], [99u8, 85u8, 80u8, 0u8], 2u8)
+
+    // 4: EMU PAD
+    init_voice(mut bank, 4u64, 5u8, 0u8, "EMU PAD   ")
+    put_op(mut bank, 4u64, 0u64, 95u8, 1u8, 0u8, 4u8, [40u8, 30u8, 30u8, 45u8], [99u8, 95u8, 95u8, 0u8], 0u8)
+    put_op(mut bank, 4u64, 1u64, 55u8, 1u8, 0u8, 7u8, [40u8, 30u8, 30u8, 45u8], [99u8, 90u8, 90u8, 0u8], 0u8)
+    put_op(mut bank, 4u64, 2u64, 95u8, 1u8, 0u8, 10u8, [40u8, 30u8, 30u8, 45u8], [99u8, 95u8, 95u8, 0u8], 0u8)
+    put_op(mut bank, 4u64, 3u64, 55u8, 1u8, 0u8, 7u8, [40u8, 30u8, 30u8, 45u8], [99u8, 90u8, 90u8, 0u8], 0u8)
+    put_op(mut bank, 4u64, 4u64, 90u8, 2u8, 0u8, 7u8, [40u8, 30u8, 30u8, 45u8], [99u8, 95u8, 95u8, 0u8], 0u8)
+    put_op(mut bank, 4u64, 5u64, 45u8, 1u8, 0u8, 7u8, [40u8, 30u8, 30u8, 45u8], [99u8, 90u8, 90u8, 0u8], 0u8)
+
+    // 5: EMU CLAV
+    init_voice(mut bank, 5u64, 5u8, 4u8, "EMU CLAV  ")
+    put_op(mut bank, 5u64, 0u64, 99u8, 1u8, 0u8, 7u8, [99u8, 30u8, 25u8, 60u8], [99u8, 70u8, 0u8, 0u8], 3u8)
+    put_op(mut bank, 5u64, 1u64, 78u8, 3u8, 0u8, 7u8, [99u8, 45u8, 35u8, 70u8], [99u8, 40u8, 0u8, 0u8], 3u8)
+
+    // 6: EMU MARIMB
+    init_voice(mut bank, 6u64, 5u8, 0u8, "EMU MARIMB")
+    put_op(mut bank, 6u64, 0u64, 99u8, 1u8, 0u8, 7u8, [99u8, 40u8, 30u8, 50u8], [99u8, 0u8, 0u8, 0u8], 2u8)
+    put_op(mut bank, 6u64, 1u64, 70u8, 4u8, 0u8, 7u8, [99u8, 60u8, 40u8, 60u8], [99u8, 0u8, 0u8, 0u8], 3u8)
+    put_op(mut bank, 6u64, 2u64, 85u8, 4u8, 0u8, 7u8, [99u8, 55u8, 40u8, 55u8], [99u8, 0u8, 0u8, 0u8], 1u8)
+
+    // 7: EMU ORGAN
+    init_voice(mut bank, 7u64, 32u8, 0u8, "EMU ORGAN ")
+    put_op(mut bank, 7u64, 0u64, 99u8, 1u8, 0u8, 7u8, [99u8, 99u8, 99u8, 70u8], [99u8, 99u8, 99u8, 0u8], 0u8)
+    put_op(mut bank, 7u64, 1u64, 92u8, 2u8, 0u8, 7u8, [99u8, 99u8, 99u8, 70u8], [99u8, 99u8, 99u8, 0u8], 0u8)
+    put_op(mut bank, 7u64, 2u64, 86u8, 4u8, 0u8, 7u8, [99u8, 99u8, 99u8, 70u8], [99u8, 99u8, 99u8, 0u8], 0u8)
+    put_op(mut bank, 7u64, 3u64, 80u8, 8u8, 0u8, 7u8, [99u8, 99u8, 99u8, 70u8], [99u8, 99u8, 99u8, 0u8], 0u8)
+
+    let slot = 8u64
+    while slot < USR_SLOTS {
+        init_voice(mut bank, slot, 1u8, 0u8, "INIT VOICE")
+        put_op(mut bank, slot, 0u64, 99u8, 1u8, 0u8, 7u8, [99u8, 99u8, 99u8, 99u8], [99u8, 99u8, 99u8, 0u8], 0u8)
+        slot = slot + 1u64
+    }
+    bank
+}
+
+/// Put the default bank into the USR area (laid out as `layout`) if no voice
+/// there was ever written. Returns whether it did. Leaves a written bank alone.
+pub fn usr_fill_defaults(mut flash: Vec<u8>, usr: u64, layout: UsrLayout) -> bool {
+    if usr > flash.len() {
+        return false
+    }
+    let voices_start: u64 = usr + layout.voices
+    let voices_end: u64 = voices_start + USR_SLOTS * USR_VOICE_LEN
+    let settings_start: u64 = usr + layout.settings
+    let settings_end: u64 = settings_start + USR_SLOTS * layout.settings_len + layout.tail
+    if settings_end > flash.len() || voices_end > flash.len() {
+        return false
+    }
+    let i = voices_start
+    while i < voices_end {
+        if flash[i] != 0xFFu8 {
+            return false
+        }
+        i = i + 1u64
+    }
+    let bank: Vec<u8> = default_voice_bank()
+    i = 0u64
+    while i < bank.len() {
+        std.bytes.set_byte(mut flash, voices_start + i, bank[i])
+        i = i + 1u64
+    }
+    i = settings_start
+    while i < settings_end {
+        std.bytes.set_byte(mut flash, i, 0u8)
+        i = i + 1u64
+    }
+    true
+}
+
+/// Fill the SMK-37's factory calibration record at flash 0xC1000 when blank:
+/// 16 pad and 37 key velocity curves plus a pedal curve, 5 rising u16 points
+/// each, and the marker `trimdat\0` at +0x224.
+pub fn smk_trim_fill_defaults(mut flash: Vec<u8>) {
+    if flash.len() < SMK_TRIM_AT + SMK_TRIM_LEN {
+        return
+    }
+    let marker: [u8; 8] = [116u8, 114u8, 105u8, 109u8, 100u8, 97u8, 116u8, 0u8]
+    let matches = true
+    let mi = 0u64
+    while mi < 8u64 {
+        if flash[SMK_TRIM_AT + 0x224u64 + mi] != marker[mi] {
+            matches = false
+        }
+        mi = mi + 1u64
+    }
+    if matches {
+        return
+    }
+    let pad: [u16; 5] = [50u16, 550u16, 720u16, 850u16, 950u16]
+    let key: [u16; 5] = [5u16, 640u16, 800u16, 920u16, 980u16]
+    let pedal: [u16; 5] = [20u16, 850u16, 920u16, 980u16, 1010u16]
+    let p = 0u64
+    while p < 16u64 {
+        put_curve(mut flash, SMK_TRIM_AT + 0x08u64 + p * 10u64, pad)
+        p = p + 1u64
+    }
+    let k = 0u64
+    while k < 37u64 {
+        put_curve(mut flash, SMK_TRIM_AT + 0xA8u64 + k * 10u64, key)
+        k = k + 1u64
+    }
+    put_curve(mut flash, SMK_TRIM_AT + 0x21Au64, pedal)
+    mi = 0u64
+    while mi < 8u64 {
+        std.bytes.set_byte(mut flash, SMK_TRIM_AT + 0x224u64 + mi, marker[mi])
+        mi = mi + 1u64
+    }
+}
+
+fn put_curve(mut flash: Vec<u8>, at: u64, vals: [u16]) {
+    let i = 0u64
+    while i < vals.len() {
+        let v: u16 = vals[i]
+        std.bytes.set_byte(mut flash, at + i * 2u64, (v & 0xFFu16).to_u8())
+        std.bytes.set_byte(mut flash, at + i * 2u64 + 1u64, (v >> 8u16).to_u8())
+        i = i + 1u64
+    }
+}

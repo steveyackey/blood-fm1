@@ -518,11 +518,63 @@ test "minimal FM-1 package round-trip and flash build" {
     let flash = build_flash(pkg)?
     assert flash.len() == FLASH_SIZE
     assert flash.view_of()[0u64..built.raw.len()] == built.raw.view_of()
+    // The blank USR area at 0xEA000 gets the default FM-1 bank: voices at
+    // +0x4000 (0xEE000..0xF2000) and zeroed 59-byte settings at +0x10000.
     let fi = built.raw.len()
+    while fi < 0xEA000u64 {
+        assert flash[fi] == 0xFFu8
+        fi = fi + 1u64
+    }
+    let bank = default_voice_bank()
+    assert flash.view_of()[0xEE000u64..0xF2000u64] == bank.view_of()
+    let si = 0xFA000u64
+    while si < 0xFBD80u64 {
+        assert flash[si] == 0u8
+        si = si + 1u64
+    }
+    fi = 0xF2000u64
+    while fi < 0xFA000u64 {
+        assert flash[fi] == 0xFFu8
+        fi = fi + 1u64
+    }
+    fi = 0xFBD80u64
     while fi < FLASH_SIZE {
         assert flash[fi] == 0xFFu8
         fi = fi + 1u64
     }
+}
+
+test "build_flash applies SMK-37 trim and SMK USR layout for SMK identities" {
+    let raw = t_make_flash(FlashSpec {})
+    let entries = Vec.new<TestEntry>()
+    entries.push(t_entry(0u16, "flash.bin", raw))
+    let file = t_wrap("SMK-37 Pro_016", 36u64, entries)
+    let pkg = parse_package(file.view_of())?
+    assert pkg.identity == "SMK-37 Pro_016"
+    let flash = build_flash(pkg)?
+    // Factory trim record laid at 0xC1000 with the marker at +0x224.
+    let marker: [u8; 8] = [116u8, 114u8, 105u8, 109u8, 100u8, 97u8, 116u8, 0u8]
+    let mi = 0u64
+    while mi < 8u64 {
+        assert flash[0xC1000u64 + 0x224u64 + mi] == marker[mi]
+        mi = mi + 1u64
+    }
+    // SMK layout with the fixture's USR head at 0xEA000: voices at +0 and
+    // 163-byte settings + 128-byte tail zeroed from +0x4000 to +0x9200.
+    let bank = default_voice_bank()
+    assert flash.view_of()[0xEA000u64..0xEE000u64] == bank.view_of()
+    let si = 0xEA000u64 + 0x4000u64
+    while si < 0xEA000u64 + 0x9200u64 {
+        assert flash[si] == 0u8
+        si = si + 1u64
+    }
+    assert flash[0xEA000u64 + 0x9200u64] == 0xFFu8
+    assert flash[0xEA000u64 + 0x9FFFu64] == 0xFFu8
+    // An FM-1 package does not get the SMK trim record.
+    let built = t_build(FlashSpec {})
+    let pkg_fm1 = parse_package(built.file.view_of())?
+    let fm1 = build_flash(pkg_fm1)?
+    assert fm1[0xC1000u64 + 0x224u64] == 0xFFu8
 }
 
 test "area at 0x4000 and custom 0x140 app.bin offset" {

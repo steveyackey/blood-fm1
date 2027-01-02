@@ -5,9 +5,10 @@ namespace package
 // The format and edge-case behavior follow fm1-emu crates/fm1-soc/src/fwsc.rs at
 // pinned commit 80943d6 (MIT, Joakim Eriksson). This file keeps the small pure
 // primitives and data types; fwsc.blood holds the container/flash parser.
-// Boot info, USR patch-bank defaults and the SMK-37 trim record are board/chip steps:
-// this package returns the flash image, XIP window, app entry, key and directory heads
-// they consume.
+// The flash builder also applies the stock defaults that fm1-emu's stock_from_package
+// lays over an update image: the SMK-37 trim record and the USR patch-bank defaults
+// (usr.blood). Boot info remains a board/chip step; this package returns the flash
+// image, XIP window, app entry, key and directory heads it consumes.
 
 pub const FLASH_SIZE: u64 = 0x100000
 pub const MAX_PACKAGE: u64 = 8 * 1024 * 1024

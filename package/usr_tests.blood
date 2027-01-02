@@ -1,0 +1,165 @@
+namespace package
+
+// Hermetic tests for USR patch-bank defaults and the SMK-37 trim record.
+// Golden checksums come from fm1-emu's own fwsc.rs defaults (MIT).
+
+fn u_fnv64(data: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325u64
+    let i = 0u64
+    while i < data.len() {
+        h = h ^ data[i].to_u64()
+        h = h.wrapping_mul(0x100000001b3u64)
+        i = i + 1u64
+    }
+    h
+}
+
+fn u_all(data: [u8], want: u8) -> bool {
+    let i = 0u64
+    while i < data.len() {
+        if data[i] != want {
+            return false
+        }
+        i = i + 1u64
+    }
+    true
+}
+
+test "default voice bank matches fm1-emu bank bytes" {
+    let bank = default_voice_bank()
+    assert bank.len() == 16384u64
+    assert u_fnv64(bank.view_of()) == 0x6c632fdba46f9e0bu64
+    let bv = bank.view_of()
+    assert std.text.from_utf8_lossy(bv[118u64..128u64]) == "EMU E.PNO "
+    assert std.text.from_utf8_lossy(bv[128u64 + 118u64..128u64 + 128u64]) == "EMU BASS  "
+    assert std.text.from_utf8_lossy(bv[7u64 * 128u64 + 118u64..7u64 * 128u64 + 128u64]) == "EMU ORGAN "
+    assert std.text.from_utf8_lossy(bv[8u64 * 128u64 + 118u64..8u64 * 128u64 + 128u64]) == "INIT VOICE"
+    assert std.text.from_utf8_lossy(bv[127u64 * 128u64 + 118u64..127u64 * 128u64 + 128u64]) == "INIT VOICE"
+    // Stored OP6 first, all-six-off operator shape, pitch EG and algorithm fields.
+    assert bv[0] == 99u8 && bv[12] == 56u8 && bv[15] == 2u8
+    assert bv[102] == 99u8 && bv[106] == 50u8 && bv[110] == 4u8
+    assert bv[111] == 8u8 && bv[112] == 35u8 && bv[116] == 48u8 && bv[117] == 24u8
+    assert bv[7u64 * 128u64 + 110u64] == 31u8 // ORGAN algorithm 32 -> 31
+    assert bv[8u64 * 128u64 + 110u64] == 0u8 // INIT algorithm 1 -> 0
+}
+
+test "usr_fill_defaults FM-1 layout, written bank and boundaries" {
+    let usr = 0xEA000u64
+    let layout = UsrLayout.fm1()
+    assert layout.voices == 0x4000u64 && layout.settings == 0x10000u64
+    assert layout.settings_len == 59u64 && layout.tail == 0u64
+
+    let flash = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert usr_fill_defaults(mut flash, usr, layout)
+    let bank = default_voice_bank()
+    assert flash.view_of()[usr + 0x4000u64..usr + 0x8000u64] == bank.view_of()
+    assert u_all(flash.view_of()[usr + 0x10000u64..usr + 0x11D80u64], 0u8)
+    assert flash[usr + 0x3FFFu64] == 0xFFu8
+    assert flash[usr + 0x11D80u64] == 0xFFu8
+    assert flash[usr - 1u64] == 0xFFu8
+    assert !usr_fill_defaults(mut flash, usr, layout)
+    // A blank voice area with prewritten settings still fills and zeroes settings.
+    let pre = Vec.filled(FLASH_SIZE, 0xFFu8)
+    std.bytes.set_byte(mut pre, usr + 0x10000u64 + 7u64, 0x42u8)
+    assert usr_fill_defaults(mut pre, usr, layout)
+    assert pre[usr + 0x10000u64 + 7u64] == 0u8
+    assert pre[usr + 0x4000u64] == bank[0u64]
+    // Any non-FF voice byte means a written bank: nothing changes.
+    let written = Vec.filled(FLASH_SIZE, 0xFFu8)
+    std.bytes.set_byte(mut written, usr + 0x4000u64 + 5u64, 0x01u8)
+    assert !usr_fill_defaults(mut written, usr, layout)
+    assert written[usr + 0x4000u64 + 5u64] == 0x01u8
+    assert written[usr + 0x4000u64] == 0xFFu8
+    assert written[usr + 0x10000u64] == 0xFFu8
+
+    // Exact-fit boundary and one byte past it.
+    let exact_usr = FLASH_SIZE - (0x10000u64 + 128u64 * 59u64)
+    let fit = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert usr_fill_defaults(mut fit, exact_usr, layout)
+    assert fit[FLASH_SIZE - 1u64] == 0u8
+    let over = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert !usr_fill_defaults(mut over, exact_usr + 1u64, layout)
+    assert u_all(over.view_of()[exact_usr..FLASH_SIZE], 0xFFu8)
+    let past = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert !usr_fill_defaults(mut past, FLASH_SIZE + 1u64, layout)
+    assert !usr_fill_defaults(mut past, 0xFFFFFFFFu64, layout)
+    // No USR layout position allowed to wrap or write past the chip.
+    let too_low = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert !usr_fill_defaults(mut too_low, 0xFF000u64, layout)
+    assert u_all(too_low.view_of()[0xEA000u64..FLASH_SIZE], 0xFFu8)
+}
+
+test "usr_fill_defaults SMK-37 layout keeps state and tail boundaries" {
+    let usr = 0xF4000u64
+    let layout = UsrLayout.smk37()
+    assert layout.voices == 0u64 && layout.settings == 0x4000u64
+    assert layout.settings_len == 163u64 && layout.tail == 128u64
+    let flash = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert usr_fill_defaults(mut flash, usr, layout)
+    let bank = default_voice_bank()
+    assert flash.view_of()[usr..usr + 0x4000u64] == bank.view_of()
+    assert std.text.from_utf8_lossy(flash.view_of()[usr + 0x1000u64 + 118u64..usr + 0x1000u64 + 128u64]) == "INIT VOICE"
+    // 128 * 163-byte records + 128-byte tail = +0x4000..+0x9200 zeroed.
+    assert u_all(flash.view_of()[usr + 0x4000u64..usr + 0x9200u64], 0u8)
+    assert flash[usr + 0x91FFu64] == 0u8
+    assert flash[usr + 0x9200u64] == 0xFFu8
+    assert flash[usr + 0x9208u64] == 0xFFu8
+    assert flash[usr + 0x9FFFu64] == 0xFFu8
+    assert flash[usr - 1u64] == 0xFFu8
+    assert !usr_fill_defaults(mut flash, usr, layout)
+    // SMK boundary: settings + tail end at +0x9200, not +0x11D80.
+    let exact_usr = FLASH_SIZE - 0x9200u64
+    let fit = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert usr_fill_defaults(mut fit, exact_usr, layout)
+    assert fit[FLASH_SIZE - 1u64] == 0u8
+    let over = Vec.filled(FLASH_SIZE, 0xFFu8)
+    assert !usr_fill_defaults(mut over, exact_usr + 1u64, layout)
+}
+
+test "smk_trim_fill_defaults writes curves once and leaves short flashes alone" {
+    let flash = Vec.filled(FLASH_SIZE, 0xFFu8)
+    smk_trim_fill_defaults(mut flash)
+    assert u_fnv64(flash.view_of()[SMK_TRIM_AT..SMK_TRIM_AT + SMK_TRIM_LEN]) == 0xf319dc3f9d3ee700u64
+    let marker: [u8; 8] = [116u8, 114u8, 105u8, 109u8, 100u8, 97u8, 116u8, 0u8]
+    let mi = 0u64
+    while mi < 8u64 {
+        assert flash[SMK_TRIM_AT + 0x224u64 + mi] == marker[mi]
+        mi = mi + 1u64
+    }
+    // Pad and key curves are little-endian u16, 5 points each.
+    assert flash[SMK_TRIM_AT + 0x08u64] == 50u8 && flash[SMK_TRIM_AT + 0x09u64] == 0u8
+    assert flash[SMK_TRIM_AT + 0x08u64 + 2u64] == 0x26u8 && flash[SMK_TRIM_AT + 0x08u64 + 3u64] == 0x02u8
+    assert flash[SMK_TRIM_AT + 0xA8u64] == 5u8
+    assert flash[SMK_TRIM_AT + 0x21Au64] == 20u8
+    assert flash[SMK_TRIM_AT] == 0xFFu8 && flash[SMK_TRIM_AT + 0x22Cu64] == 0xFFu8
+    assert flash[SMK_TRIM_AT - 1u64] == 0xFFu8
+    // A record with the marker is kept, even if its bytes differ.
+    std.bytes.set_byte(mut flash, SMK_TRIM_AT + 0x08u64, 0x77u8)
+    smk_trim_fill_defaults(mut flash)
+    assert flash[SMK_TRIM_AT + 0x08u64] == 0x77u8
+
+    // A flash shorter than the trim record is left untouched.
+    let small = Vec.filled(SMK_TRIM_AT + SMK_TRIM_LEN - 1u64, 0xFFu8)
+    smk_trim_fill_defaults(mut small)
+    assert u_all(small.view_of()[0x70000u64..small.len()], 0xFFu8)
+    assert small[SMK_TRIM_AT] == 0xFFu8
+    assert small.len() < SMK_TRIM_AT + SMK_TRIM_LEN
+
+    // Exactly the record size fits AT+0x22C, so the defaults are written.
+    let exact = Vec.filled(SMK_TRIM_AT + SMK_TRIM_LEN, 0xFFu8)
+    smk_trim_fill_defaults(mut exact)
+    assert exact[SMK_TRIM_AT + 0x224u64] == 116u8
+}
+
+test "board identity selects USR layout and SMK trim" {
+    assert is_smk37_identity("SMK-37 Pro_016")
+    assert is_smk37_identity("smk-37 Pro")
+    assert is_smk37_identity("MKE-P37")
+    assert is_smk37_identity("Starrykey 37 Play")
+    assert !is_smk37_identity("FM-1_015")
+    assert !is_smk37_identity("FM-1_901")
+    let fm1 = usr_layout_for_identity("FM-1_015")
+    assert fm1.voices == 0x4000u64 && fm1.settings == 0x10000u64
+    let smk = usr_layout_for_identity("SMK-37 Pro_016")
+    assert smk.voices == 0u64 && smk.settings == 0x4000u64 && smk.tail == 128u64
+}

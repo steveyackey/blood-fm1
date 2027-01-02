@@ -464,7 +464,9 @@ fn copy_into_flash(mut flash: Vec<u8>, at: u64, bytes: [u8]) -> bool {
     true
 }
 
-/// Build the 1 MiB erased-flash image: 0xFF-filled, raw image copied at 0, resource laid.
+/// Build the 1 MiB erased-flash image: 0xFF-filled, raw image copied at 0, resource laid,
+/// then the stock defaults fm1-emu's stock_from_package applies (SMK-37 trim record and
+/// USR patch-bank defaults where a package has a USR entry; blank regions only).
 /// Fails when the raw image is larger than the 1 MiB chip (fm1-emu keeps longer images;
 /// the FM-1 chip cannot).
 pub fn build_flash(pkg: Package) -> Vec<u8> fails { Error } {
@@ -503,6 +505,20 @@ pub fn build_flash_with(pkg: Package, options: FlashOptions) -> Vec<u8> fails { 
                     i = i + 1u64
                 }
             }
+        }
+        .None => {}
+    }
+    // Match fm1-emu's stock_from_package: an SMK-37 gets the factory trim record
+    // when blank, and any package with a USR entry gets the default bank in its
+    // board's layout when blank. Updates leave the USR area alone; a real unit's
+    // factory bank survives, and a blank chip gets this emulator's bank.
+    if is_smk37_identity(pkg.identity) {
+        smk_trim_fill_defaults(mut flash)
+    }
+    match usr_offset(pkg) {
+        .Some(usr) => {
+            let layout: UsrLayout = usr_layout_for_identity(pkg.identity)
+            let _filled: bool = usr_fill_defaults(mut flash, usr, layout)
         }
         .None => {}
     }
