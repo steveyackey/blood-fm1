@@ -1,0 +1,355 @@
+namespace sound
+
+priv fn en_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn en_near(a: f32, b: f32, tol: f32) -> bool {
+    en_abs(a - b) <= tol
+}
+
+priv fn en_render_note(repeatable: bool, seed: u64, note: u8, dry: bool) -> [f32; 64] {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44100.0f32, repeatable: repeatable, seed: seed })
+    e.set_dry(dry)
+    let _ = e.note_on(note)
+    let l: [f32; 64] = [0.0f32; 64]
+    let r: [f32; 64] = [0.0f32; 64]
+    let _ = e.render(mut l, mut r)
+    l
+}
+
+priv fn en_render_tone(tone: f32) -> [f32; 64] {
+    let x = Engine.new()
+    x.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    x.set_dry(true)
+    x.set_macro(MACRO_TONE, tone)
+    let _ = x.note_on(60u8)
+    let l: [f32; 64] = [0.0f32; 64]
+    let r: [f32; 64] = [0.0f32; 64]
+    let _ = x.render(mut l, mut r)
+    l
+}
+
+priv fn en_render_attack(attack: f32) -> [f32; 128] {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 7u64 })
+    e.set_dry(true)
+    e.set_macro(MACRO_ATTACK, attack)
+    let _ = e.note_on(60u8)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    let _ = e.render(mut l, mut r)
+    l
+}
+
+test "events are queued sorted and applied at sample time" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 8000.0f32, repeatable: true, seed: 1u64 })
+    e.set_dry(true)
+    assert e.push_event(Event.note_on(40u64, 0u32, 0.0f32, 60u8))
+    assert e.push_event(Event.note_on(10u64, 0u32, 0.0f32, 64u8))
+    assert e.events[0].sample == 10u64
+    assert e.events[1].sample == 40u64
+    let l: [f32; 64] = [0.0f32; 64]
+    let r: [f32; 64] = [0.0f32; 64]
+    let n: u64 = e.render(mut l, mut r)
+    assert n == 64u64
+    for i in 0..10u64 {
+        assert l[i] == 0.0f32 && r[i] == 0.0f32
+    }
+    let energy_early: f32 = 0.0f32
+    let energy_late: f32 = 0.0f32
+    for i in 10..40u64 { energy_early += en_abs(l[i]) }
+    for i in 40..64u64 { energy_late += en_abs(l[i]) }
+    assert energy_early > 0.0f32
+    assert energy_late > energy_early
+    assert e.voice_count() == 2u64
+    assert e.held_count() == 2u64
+    assert e.sample_time == 64u64
+}
+
+test "event queue capacity and macro event" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 8000.0f32, repeatable: false, seed: 3u64 })
+    for i in 0..64u64 {
+        assert e.push_event(Event.macro(i, 0u32, 0.0f32, MACRO_TONE, 0.5f32))
+    }
+    assert !e.push_event(Event.note_on(100u64, 0u32, 0.0f32, 60u8))
+    let l: [f32; 64] = [0.0f32; 64]
+    let r: [f32; 64] = [0.0f32; 64]
+    let _ = e.render(mut l, mut r)
+    assert e.event_len == 0u64
+    assert en_near(e.macro(MACRO_TONE), 0.5f32, 0.0001f32)
+}
+
+test "musical position advances and clock events set tempo" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 8000.0f32, repeatable: false, seed: 5u64 })
+    assert e.bar == 0u32 && e.beat == 0.0f32
+    assert e.push_event(Event.clock(0u64, 2u32, 1.0f32, 60.0f32))
+    let l: [f32; 8000] = [0.0f32; 8000]
+    let r: [f32; 8000] = [0.0f32; 8000]
+    let _ = e.render(mut l, mut r)
+    assert e.bar == 2u32
+    assert en_near(e.beat, 2.0f32, 0.002f32)
+    assert e.sample_time == 8000u64
+    // 60 bpm at 8 kHz: 4 beats = 4 seconds = 32000 samples -> bar advances.
+    let l2: [f32; 24000] = [0.0f32; 24000]
+    let r2: [f32; 24000] = [0.0f32; 24000]
+    let _ = e.render(mut l2, mut r2)
+    assert e.bar == 3u32
+    assert en_near(e.beat, 1.0f32, 0.002f32)
+}
+
+test "repeatable mode resets phases and noise deterministically" {
+    let a: [f32; 64] = en_render_note(true, 0xABCDEFu64, 60u8, false)
+    let b: [f32; 64] = en_render_note(true, 0xABCDEFu64, 60u8, false)
+    let c: [f32; 64] = en_render_note(true, 0x123456u64, 60u8, false)
+    let same: bool = true
+    let diff_seed: bool = false
+    for i in 0..64u64 {
+        if a[i] != b[i] { same = false }
+        if a[i] != c[i] { diff_seed = true }
+    }
+    assert same
+    assert diff_seed
+
+    // Same note retake after silence matches in repeatable mode (dry path).
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44100.0f32, repeatable: true, seed: 0xBEEFu64 })
+    e.set_dry(true)
+    e.set_macro(MACRO_RELEASE, 0.0f32)
+    let _ = e.note_on(60u8)
+    let a1: [f32; 256] = [0.0f32; 256]
+    let a2: [f32; 256] = [0.0f32; 256]
+    let _ = e.render(mut a1, mut a2)
+    let _ = e.note_off(60u8)
+    let sl: [f32; 1024] = [0.0f32; 1024]
+    let sr: [f32; 1024] = [0.0f32; 1024]
+    for _ in 0..12u64 {
+        let _ = e.render(mut sl, mut sr)
+    }
+    assert e.voice_count() == 0u64
+    let _ = e.note_on(60u8)
+    let b1: [f32; 256] = [0.0f32; 256]
+    let b2: [f32; 256] = [0.0f32; 256]
+    let _ = e.render(mut b1, mut b2)
+    let equal: bool = true
+    for i in 0..256u64 {
+        if a1[i] != b1[i] { equal = false }
+    }
+    assert equal
+
+    // Without repeatable mode the same retake drifts (different free phases).
+    let d = Engine.new()
+    d.init(Config { sample_rate: 44100.0f32, repeatable: false, seed: 0xBEEFu64 })
+    d.set_dry(true)
+    d.set_macro(MACRO_RELEASE, 0.0f32)
+    let _ = d.note_on(60u8)
+    let c1: [f32; 256] = [0.0f32; 256]
+    let c2: [f32; 256] = [0.0f32; 256]
+    let _ = d.render(mut c1, mut c2)
+    let _ = d.note_off(60u8)
+    for _ in 0..12u64 {
+        let _ = d.render(mut sl, mut sr)
+    }
+    let _ = d.note_on(60u8)
+    let e1: [f32; 256] = [0.0f32; 256]
+    let e2: [f32; 256] = [0.0f32; 256]
+    let _ = d.render(mut e1, mut e2)
+    let differs: bool = false
+    for i in 0..256u64 {
+        if c1[i] != e1[i] { differs = true }
+    }
+    assert differs
+}
+
+test "engine voice stealing through note_on" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 9u64 })
+    e.set_dry(true)
+    for i in 0..12u64 {
+        let _ = e.note_on((48u8 + i.to_u8()))
+        assert !e.last_stolen
+    }
+    assert e.voice_count() == 12u64
+    let slot: u64 = e.note_on(72u8)
+    assert slot == 0u64
+    assert e.last_stolen
+    assert e.pool.stolen == 1u64
+    assert e.pool.slots[0].note == 72u8
+    assert e.note_off(48u8) == 0u64
+    assert e.note_off(72u8) == 1u64
+}
+
+test "macros clamp and change the sound" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 11u64 })
+    e.set_macro(MACRO_TONE, 9.0f32)
+    assert e.macro(MACRO_TONE) == 1.0f32
+    e.set_macro(MACRO_TONE, -2.0f32)
+    assert e.macro(MACRO_TONE) == 0.0f32
+    e.set_macro(MACRO_BED, 0.7f32)
+    assert en_near(e.macro(MACRO_BED), 0.7f32, 0.0001f32)
+    e.set_macro(99u8, 0.5f32)
+    assert e.macro(99u8) == 0.0f32
+
+    let dark: [f32; 64] = en_render_tone(0.0f32)
+    let bright: [f32; 64] = en_render_tone(1.0f32)
+    let tone_diff: f32 = 0.0f32
+    for i in 0..64u64 { tone_diff += en_abs(dark[i] - bright[i]) }
+    assert tone_diff > 0.01f32
+
+    let soft: [f32; 128] = en_render_attack(0.0f32)
+    let slow: [f32; 128] = en_render_attack(1.0f32)
+    let e_soft: f32 = 0.0f32
+    let e_slow: f32 = 0.0f32
+    for i in 0..128u64 {
+        e_soft += soft[i] * soft[i]
+        e_slow += slow[i] * slow[i]
+    }
+    assert e_soft > e_slow
+    assert e_soft > 0.0f32
+
+    let r0 = Engine.new()
+    r0.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    r0.set_dry(true)
+    r0.set_macro(MACRO_RELEASE, 0.0f32)
+    let _ = r0.note_on(60u8)
+    let tmp_l: [f32; 1024] = [0.0f32; 1024]
+    let tmp_r: [f32; 1024] = [0.0f32; 1024]
+    let _ = r0.render(mut tmp_l, mut tmp_r)
+    let _ = r0.note_off(60u8)
+    let _ = r0.render(mut tmp_l, mut tmp_r)
+    let r0_energy: f32 = 0.0f32
+    for i in 0..1024u64 { r0_energy += tmp_l[i] * tmp_l[i] }
+
+    let r1 = Engine.new()
+    r1.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    r1.set_dry(true)
+    r1.set_macro(MACRO_RELEASE, 1.0f32)
+    let _ = r1.note_on(60u8)
+    let t2_l: [f32; 1024] = [0.0f32; 1024]
+    let t2_r: [f32; 1024] = [0.0f32; 1024]
+    let _ = r1.render(mut t2_l, mut t2_r)
+    let _ = r1.note_off(60u8)
+    let _ = r1.render(mut t2_l, mut t2_r)
+    let r1_energy: f32 = 0.0f32
+    for i in 0..1024u64 { r1_energy += t2_l[i] * t2_l[i] }
+    assert r1_energy > r0_energy
+
+    // Effects macros change the wet render.
+    let w0 = Engine.new()
+    w0.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    w0.set_macro(MACRO_MOVEMENT, 0.0f32)
+    w0.set_macro(MACRO_TAPE, 0.0f32)
+    w0.set_macro(MACRO_SPACE, 0.0f32)
+    let _ = w0.note_on(60u8)
+    let wl0: [f32; 512] = [0.0f32; 512]
+    let wr0: [f32; 512] = [0.0f32; 512]
+    let _ = w0.render(mut wl0, mut wr0)
+    let w1 = Engine.new()
+    w1.init(Config { sample_rate: 22050.0f32, repeatable: true, seed: 5u64 })
+    w1.set_macro(MACRO_MOVEMENT, 1.0f32)
+    w1.set_macro(MACRO_TAPE, 1.0f32)
+    w1.set_macro(MACRO_SPACE, 1.0f32)
+    let _ = w1.note_on(60u8)
+    let wl1: [f32; 512] = [0.0f32; 512]
+    let wr1: [f32; 512] = [0.0f32; 512]
+    let _ = w1.render(mut wl1, mut wr1)
+    let wet_diff: f32 = 0.0f32
+    let stereo_diff: f32 = 0.0f32
+    for i in 0..512u64 {
+        assert std.f32.is_finite(wl1[i]) && std.f32.is_finite(wr1[i])
+        wet_diff += en_abs(wl0[i] - wl1[i])
+        stereo_diff += en_abs(wl1[i] - wr1[i])
+    }
+    assert wet_diff > 0.01f32
+    assert stereo_diff > 0.001f32
+}
+
+test "stress stays finite and soft limited" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44100.0f32, repeatable: true, seed: 123u64 })
+    e.set_macro(MACRO_TONE, 1.0f32)
+    e.set_macro(MACRO_MOVEMENT, 1.0f32)
+    e.set_macro(MACRO_ATTACK, 0.0f32)
+    e.set_macro(MACRO_TAPE, 1.0f32)
+    e.set_macro(MACRO_SPACE, 1.0f32)
+    for i in 0..12u64 {
+        let _ = e.note_on(48u8 + i.to_u8())
+    }
+    let l: [f32; 256] = [0.0f32; 256]
+    let r: [f32; 256] = [0.0f32; 256]
+    let peak: f32 = 0.0f32
+    let energy: f32 = 0.0f32
+    for _ in 0..12u64 {
+        let _ = e.render(mut l, mut r)
+        for i in 0..256u64 {
+            assert std.f32.is_finite(l[i])
+            assert std.f32.is_finite(r[i])
+            let al: f32 = en_abs(l[i])
+            let ar: f32 = en_abs(r[i])
+            assert al <= 1.0f32 && ar <= 1.0f32
+            if al > peak { peak = al }
+            if ar > peak { peak = ar }
+            energy += l[i] * l[i] + r[i] * r[i]
+        }
+    }
+    assert peak > 0.05f32
+    assert peak <= 1.0f32
+    assert energy > 0.1f32
+}
+
+@timeout(ms: 120000)
+test "four chord progression renders stereo and non-silent" {
+    let rate: f32 = 22050.0f32
+    let e = Engine.new()
+    e.init(Config { sample_rate: rate, repeatable: true, seed: 2027u64 })
+    // Dm9, Bbmaj7, Gm7, C6/9 voicings.
+    let notes: [u8; 20] = [
+        50u8, 57u8, 62u8, 65u8, 69u8,
+        46u8, 53u8, 58u8, 62u8, 69u8,
+        43u8, 50u8, 55u8, 58u8, 62u8,
+        48u8, 55u8, 60u8, 64u8, 67u8,
+    ]
+    let chord_len: u64 = 7717u64 // 0.35 s
+    let hold_len: u64 = 6612u64 // 0.30 s
+    for c in 0..4u64 {
+        let bar: u32 = (c * 2u64).to_u32()
+        for j in 0..5u64 {
+            let note: u8 = notes[c * 5u64 + j]
+            let on_at: u64 = c * chord_len
+            let off_at: u64 = c * chord_len + hold_len
+            let _ = e.push_event(Event.note_on(on_at, bar, 0.0f32, note))
+            let _ = e.push_event(Event.note_off(off_at, bar, 2.0f32, note))
+        }
+    }
+    let l: [f32; 256] = [0.0f32; 256]
+    let r: [f32; 256] = [0.0f32; 256]
+    let total: u64 = 4u64 * chord_len + 4096u64
+    let rendered: u64 = 0u64
+    let energy: f32 = 0.0f32
+    let diff: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    while rendered < total {
+        let n: u64 = e.render(mut l, mut r)
+        assert n == 256u64
+        rendered += n
+        for i in 0..n {
+            assert std.f32.is_finite(l[i]) && std.f32.is_finite(r[i])
+            let al: f32 = en_abs(l[i])
+            let ar: f32 = en_abs(r[i])
+            assert al <= 1.0f32 && ar <= 1.0f32
+            if al > peak { peak = al }
+            if ar > peak { peak = ar }
+            energy += l[i] * l[i] + r[i] * r[i]
+            diff += en_abs(l[i] - r[i])
+        }
+    }
+    let rms: f32 = std.f32.sqrt(energy / (2.0f32 * rendered.to_f32()))
+    assert peak > 0.05f32
+    assert rms > 0.005f32
+    assert diff > 0.1f32
+}

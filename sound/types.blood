@@ -1,0 +1,88 @@
+// Timestamped events, shared constants and engine configuration.
+//
+// Everything in `sound` is single-precision f32, deterministic, and allocates
+// nothing after `Engine.init`.
+
+namespace sound
+
+/// Device audio rate: 24 MHz / 544 = 44,117.647 Hz.
+pub const SAMPLE_RATE: f32 = 44117.6f32
+
+/// Stereo sample rate used by the host WAV renderer (exact WAV header value).
+pub const WAV_SAMPLE_RATE: f32 = 44100.0f32
+
+/// Fixed keyboard velocity (keys have no velocity sensor).
+pub const FIXED_VELOCITY: f32 = 0.85f32
+
+pub const MAX_VOICES: u64 = 12u64
+pub const EVENT_CAP: u64 = 64u64
+pub const MACRO_COUNT: u64 = 7u64
+
+pub const MACRO_TONE: u8 = 0u8
+pub const MACRO_MOVEMENT: u8 = 1u8
+pub const MACRO_ATTACK: u8 = 2u8
+pub const MACRO_RELEASE: u8 = 3u8
+pub const MACRO_TAPE: u8 = 4u8
+pub const MACRO_SPACE: u8 = 5u8
+pub const MACRO_BED: u8 = 6u8
+
+/// A timestamped control event. `sample` is the sample clock, while `bar`
+/// (0-based, 4/4) and `beat` (0..4) carry the musical position beside it.
+@derive(Copy, Show)
+pub struct Event {
+    pub sample: u64
+    pub bar: u32
+    pub beat: f32
+    pub kind: EventKind
+}
+
+@derive(Copy, Show)
+pub enum EventKind {
+    NoteOn { note: u8 }
+    NoteOff { note: u8 }
+    Macro { index: u8, value: f32 }
+    Clock { bpm: f32 }
+}
+
+pub fn Event.silent() -> Event {
+    Event { sample: 0u64, bar: 0u32, beat: 0.0f32, kind: .NoteOff { note: 0u8 } }
+}
+
+pub fn Event.note_on(sample: u64, bar: u32, beat: f32, note: u8) -> Event {
+    Event { sample: sample, bar: bar, beat: beat, kind: .NoteOn { note: note } }
+}
+
+pub fn Event.note_off(sample: u64, bar: u32, beat: f32, note: u8) -> Event {
+    Event { sample: sample, bar: bar, beat: beat, kind: .NoteOff { note: note } }
+}
+
+pub fn Event.macro(sample: u64, bar: u32, beat: f32, index: u8, value: f32) -> Event {
+    Event { sample: sample, bar: bar, beat: beat, kind: .Macro { index: index, value: value } }
+}
+
+pub fn Event.clock(sample: u64, bar: u32, beat: f32, bpm: f32) -> Event {
+    Event { sample: sample, bar: bar, beat: beat, kind: .Clock { bpm: bpm } }
+}
+
+/// Engine start-up configuration.
+@derive(Copy, Show)
+pub struct Config {
+    pub sample_rate: f32 = SAMPLE_RATE
+    pub repeatable: bool = false
+    pub seed: u64 = 0x9E3779B97F4A7C15u64
+}
+
+pub fn Config.default() -> Config {
+    Config { sample_rate: SAMPLE_RATE, repeatable: false, seed: 0x9E3779B97F4A7C15u64 }
+}
+
+/// Default macro values: Tone, Movement, Attack, Release, Tape, Space, Bed.
+pub const DEFAULT_MACROS: [f32; 7] = [
+    0.60f32,
+    0.60f32,
+    0.45f32,
+    0.60f32,
+    0.45f32,
+    0.48f32,
+    0.0f32,
+]

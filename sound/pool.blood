@@ -1,0 +1,127 @@
+// Host-owned deterministic voice pool.
+//
+// A slot is allocated from a free slot (lowest index) or, when all 12 slots
+// are occupied, by stealing the oldest voice (smallest serial, ties by index).
+// The pool carries no sound state so other engines can share it later.
+
+namespace sound
+
+@derive(Copy, Eq, Show)
+pub enum VoiceState {
+    Free
+    Held
+    Release
+}
+
+@derive(Copy, Eq, Show)
+pub struct VoiceSlot {
+    pub state: VoiceState
+    pub note: u8
+    pub serial: u64
+    pub started_at: u64
+}
+
+pub fn VoiceSlot.zero() -> VoiceSlot {
+    VoiceSlot { state: .Free, note: 0u8, serial: 0u64, started_at: 0u64 }
+}
+
+pub struct VoicePool {
+    pub slots: [VoiceSlot; 12]
+    pub next_serial: u64
+    pub stolen: u64
+}
+
+pub fn VoicePool.new() -> VoicePool {
+    let z: VoiceSlot = VoiceSlot.zero()
+    VoicePool {
+        slots: [z; 12]
+        next_serial: 1u64
+        stolen: 0u64
+    }
+}
+
+pub fn VoicePool.reset(mut p: VoicePool) {
+    let z: VoiceSlot = VoiceSlot.zero()
+    for i in 0..MAX_VOICES {
+        p.slots[i] = z
+    }
+    p.next_serial = 1u64
+    p.stolen = 0u64
+}
+
+/// Allocate a slot for `note`. Returns `(slot, stolen)`.
+pub fn VoicePool.allocate(mut p: VoicePool, note: u8, now: u64) -> (u64, bool) {
+    let chosen: u64 = 12u64
+    for i in 0..MAX_VOICES {
+        if p.slots[i].state is .Free {
+            chosen = i
+            break
+        }
+    }
+    let stolen: bool = chosen >= MAX_VOICES
+    if stolen {
+        let oldest_serial: u64 = 0xFFFFFFFFFFFFFFFFu64
+        for i in 0..MAX_VOICES {
+            let s: u64 = p.slots[i].serial
+            if s < oldest_serial {
+                oldest_serial = s
+                chosen = i
+            }
+        }
+        p.stolen += 1u64
+    }
+    let serial: u64 = p.next_serial
+    p.next_serial = p.next_serial + 1u64
+    p.slots[chosen] = VoiceSlot {
+        state: .Held
+        note: note
+        serial: serial
+        started_at: now
+    }
+    (chosen, stolen)
+}
+
+/// Release all held slots for `note`. Returns the number released.
+pub fn VoicePool.note_off(mut p: VoicePool, note: u8) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..MAX_VOICES {
+        if p.slots[i].state is .Held && p.slots[i].note == note {
+            p.slots[i].state = .Release
+            count += 1u64
+        }
+    }
+    count
+}
+
+/// Mark a finished voice free again.
+pub fn VoicePool.finish(mut p: VoicePool, slot: u64) {
+    if slot < MAX_VOICES {
+        p.slots[slot].state = .Free
+        p.slots[slot].note = 0u8
+        p.slots[slot].serial = 0u64
+        p.slots[slot].started_at = 0u64
+    }
+}
+
+pub fn VoicePool.held_count(p: VoicePool) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..MAX_VOICES {
+        if p.slots[i].state is .Held { count += 1u64 }
+    }
+    count
+}
+
+pub fn VoicePool.active_count(p: VoicePool) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..MAX_VOICES {
+        if !(p.slots[i].state is .Free) { count += 1u64 }
+    }
+    count
+}
+
+pub fn VoicePool.slot_of_note(p: VoicePool, note: u8) -> u64 {
+    for i in 0..MAX_VOICES {
+        if p.slots[i].state is .Held && p.slots[i].note == note { return i }
+    }
+    0xFFFFFFFFFFFFFFFFu64
+}

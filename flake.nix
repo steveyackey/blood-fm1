@@ -152,6 +152,14 @@
             # window itself lints clean (run `blood lint window`).
             doLint = false;
           } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
+          sound-render = blood-nix.lib.${system}.mkBloodPackage ({
+            pname = "fm1-sound-render";
+            version = "0.1.0";
+            src = ./.;
+            programs = [ { name = "sound-render"; entry = "sound_render.main"; } ];
+            llvmPackages = pkgs.llvmPackages_22;
+            pkgCacheHash = pkgCacheHash;
+          } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
           firmware-blink = pkgs.stdenvNoCC.mkDerivation {
             pname = "fm1-firmware-blink";
             version = "0.1.0";
@@ -184,7 +192,7 @@
         {
           default = fm1;
           inherit gen;
-          inherit window firmware-blink;
+          inherit window sound-render firmware-blink;
           pi32v2-llvm = pi32v2Llvm system;
         }
       );

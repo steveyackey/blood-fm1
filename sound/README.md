@@ -1,0 +1,188 @@
+# `sound`: pure Blood synthesis and effects
+
+Step 1 of the custom firmware plan ([`docs/firmware/README.md`](../docs/firmware/README.md)).
+`caps: []`, single-precision `f32` only (no `f64`), deterministic, no
+allocation after `Engine.init`, and no hardware access. The same package runs
+on the host and is intended to run on the FM-1 once `fw/` exists.
+
+## Layout
+
+| File | Holds |
+| --- | --- |
+| `types.blood` | `Event`, `EventKind`, `Config`, seven macro indices, `DEFAULT_MACROS` |
+| `dsp.blood` | `clamp`, finite sanitizing, `soft_sat` / `soft_limit`, cheap LFO sine, polyBLEP saw/pulse, note-to-Hz, seeded RNG and phase derivation |
+| `pool.blood` | host-owned `VoicePool` (12 slots), deterministic allocation and oldest-voice stealing |
+| `pad.blood` | `PadVoice`: three detuned band-limited saws, resonant TPT low-pass, slow ADSR envelope |
+| `effects.blood` | `Chorus` (three-phase stereo), `Tape` (drive, wow, flutter, low-pass, hiss), `Reverb` (four delay lines, 64 KiB) |
+| `engine.blood` | `Engine` interface, timestamped event queue, musical position, dry bypass, output limiter |
+
+## API
+
+```blood
+let e = sound.Engine.new()
+e.init(sound.Config { sample_rate: 44117.6f32, repeatable: false, seed: 0x9E3779B97F4A7C15u64 })
+let _ = e.push_event(sound.Event.note_on(sample, bar, beat, 60u8))
+let _ = e.push_event(sound.Event.macro(sample, bar, beat, sound.MACRO_TAPE, 0.6f32))
+let _ = e.push_event(sound.Event.note_off(sample, bar, beat, 60u8))
+let _ = e.set_macro(sound.MACRO_SPACE, 0.5f32)
+let frames = e.render(mut left_block, mut right_block) // stereo f32 slices, equal lengths
+```
+
+- **Events**: `Event { sample: u64, bar: u32, beat: f32, kind }`. `EventKind`
+  is `NoteOn { note }`, `NoteOff { note }`, `Macro { index, value }` or
+  `Clock { bpm }`. Events are queued into a fixed 64-entry queue sorted stably
+  by sample timestamp and applied sample-accurately inside `render`.
+  `bar`/`beat` set the musical position when an event is applied; between
+  events the position advances from `bpm` (default 120, 4/4), and `Clock`
+  changes tempo. `push_event` returns false if the queue is full.
+- **Voice pool**: `Engine.pool` is a standalone `VoicePool` with 12
+  `VoiceSlot`s (`Free`, `Held`, `Release`). Allocation picks the lowest free
+  slot; when all are occupied it steals the oldest voice (smallest serial,
+  ties by index), increments `pool.stolen`, and returns `(slot, stolen)`.
+  `note_off(note)` switches every held slot with that note to `Release` and
+  voices are marked `Free` when their envelope finishes. The pool carries no
+  sound state so later engines can share it.
+- **Engine methods**: `new`, `init`, `note_on(note) -> slot`, `note_off(note)`
+  (number released), `set_macro(index, value)`, `macro(index)`, `set_dry(bool)`,
+  `push_event`, `render(left, right) -> frames`, `voice_count`, `held_count`.
+  Direct `note_on`/`note_off`/`set_macro` act at the current sample time.
+- **Fixed velocity**: keys have no velocity sensor; `NoteOn` carries no
+  velocity and voices use `FIXED_VELOCITY = 0.85`.
+- **Macros** (0..7): `Tone` (pad filter cutoff), `Movement` (chorus depth,
+  rate and mix), `Attack`, `Release`, `Tape` (drive/wow/flutter/low-pass/hiss),
+  `Space` (reverb mix and decay), `Bed` (stored for the later bed engine; unused
+  in step 1). Values clamp to `0..1`.
+- **Repeatable mode**: off by default. With `repeatable: false`, oscillator
+  phases and hiss come from a free-running deterministic RNG stream, so retakes
+  drift. With `repeatable: true`, every `note_on` derives the three oscillator
+  phases from `seed` and the note, and resets chorus/wow/flutter phases and
+  hiss noise from `seed`, so the same note retake and the same event timeline
+  render bit-for-bit identically.
+- **Dry bypass**: `set_dry(true)` routes the pad straight to the output,
+  skipping chorus, tape and reverb (mono L == R, no hiss or reverb tail) for
+  clean sampling into the MPC.
+- **Output**: finite sanitizing, soft rational saturation, final soft limiter
+  to `[-1, 1]`. No output can be NaN or exceed full scale.
+
+## Sound design
+
+- **`pad`**: per voice three saws at -8 / 0 / +8 cents with polyBLEP
+  band-limiting, mixed through a resonant TPT state-variable low-pass
+  (`Q ≈ 1.6`, cutoff from the Tone macro with gentle high-note tracking), and
+  a linear slow attack / 0.9 s decay to 0.82 sustain / release envelope.
+  Attack maps to 0.04–1.84 s, release to 0.08–4.58 s. Each voice costs 64 bytes
+  and up to 12 run in parallel.
+- **`Chorus`**: stereo three-tap (0/120/240°) dual-LFO (slow + fast) modulated
+  delay with fractional linear interpolation. Fixed 2 × 1024 `f32` delay lines
+  (8 KiB). `Movement` controls mix, both depths and LFO rates.
+- **`Tape`**: soft drive/saturation, correlated stereo wow (0.55 Hz) plus two
+  flutter LFOs (6.1 / 10.7 Hz) on a modulated fractional delay, two cascaded
+  one-pole low-pass filters per channel, and deterministic stereo hiss. Fixed
+  2 × 1024 `f32` delay lines (8 KiB). `Tape` controls drive, modulation depth,
+  cutoff (roughly 13.5 kHz down to 2.9 kHz) and hiss.
+- **`Reverb`**: four fixed 4096-sample delay lines (64 KiB total) in a 4×4
+  Hadamard feedback delay network with per-line one-pole damping, stereo input
+  injection and stereo output. Line lengths 1931/2417/3163/4027 samples
+  (43.8/54.8/71.7/91.3 ms at 44.1 kHz). `Space` controls wet mix and decay
+  (RT60 roughly 2–4 s), output is summed with tape dry.
+
+## Host renderer
+
+`sound_render/` is a small host-only program (`caps: [.Fs, .Stdio, .Env]`,
+depends on `sound`) that renders the four-chord demo (Dm9 – Bbmaj7 – Gm7 –
+C6/9, 4 s per chord plus a 1.2 s tail and 0.45 s fade) as 16-bit stereo PCM
+WAV, wet and dry, and prints metrics.
+
+```sh
+# from the repository root, inside nix develop
+blood run sound_render.main -- --out build/sound --rate 44100
+blood run sound_render.main -- --out build/sound --rate 44117.6
+```
+
+WAV headers use a 32-bit integer sample rate. `--rate 44100` writes exact
+44,100 Hz headers. `--rate 44117.6` runs the engine at the FM-1's 44,117.6 Hz
+(24 MHz / 544) and writes header rate 44,118 (nearest integer; playback
+difference is 0.001%). Outputs under `build/sound/` (gitignored):
+
+- `build/sound/pad_four_chords_44100.wav` (wet) and
+  `build/sound/pad_four_chords_44100_dry.wav` (dry)
+- `build/sound/pad_four_chords_44118.wav` (wet at 44,117.6 Hz engine rate)
+  and `build/sound/pad_four_chords_44118_dry.wav`
+
+Metrics from the current render (engine metrics before WAV quantization):
+
+| File | Frames | Duration | Peak | RMS | Stereo width (diff/rms) | Non-silent |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pad_four_chords_44100.wav` | 758,520 | 17.2 s | 0.5204 (-5.67 dBFS) | 0.1168 (-18.65 dBFS) | 0.333 | 99.99% |
+| `pad_four_chords_44100_dry.wav` | 758,520 | 17.2 s | 0.5904 (-4.58 dBFS) | 0.1261 (-17.98 dBFS) | 0.0 (mono) | 99.98% |
+| `pad_four_chords_44118.wav` | 758,821 | 17.2 s | 0.5223 (-5.64 dBFS) | 0.1170 (-18.64 dBFS) | 0.332 | 99.99% |
+| `pad_four_chords_44118_dry.wav` | 758,821 | 17.2 s | 0.5920 (-4.55 dBFS) | 0.1262 (-17.98 dBFS) | 0.0 (mono) | 99.98% |
+
+## Budgets and estimates
+
+These are estimates from the source, **not measurements on the FM-1**. No
+cycle counts were measured in the emulator for step 1; step 2/4 must measure
+the linked firmware.
+
+| Resource | Estimate | Budget / note |
+| --- | --- | --- |
+| Reverb delay lines | 4 × 4096 × 4 B = **65,536 B (64 KiB)** | ~64 KB target, fixed arrays |
+| Chorus delay lines | 2 × 1024 × 4 B = 8,192 B (8 KiB) | fixed arrays |
+| Tape delay lines | 2 × 1024 × 4 B = 8,192 B (8 KiB) | fixed arrays |
+| `Engine` state | **about 96 KiB** (80 KiB delay lines + voices 768 B + pool ~0.4 KiB + 64 events ~2 KiB + scalar/effect state ~1.5 KiB) | 400 KB RAM limit including stacks and delay lines; leaves >300 KB. Place `Engine` in static/BSS on device (95 KiB stack local is for host only) |
+| Heap allocation after `init` | **0 bytes** | Budget: none after startup |
+| Double-precision helpers | **0** (`sound/` has no `f64`; only `f32` arithmetic, `std.f32.exp2`/`exp` for note/kb changes, and host-only metrics use `f32` too) | Budget: none in linked program; verify on device that `exp2`/`exp` link single-precision helpers only |
+| Worst 12-voice block, estimated | **~85–110k instructions per 64 frames** (~18–24% of a 64-frame block at 320 MHz) | 35% budget = ~162k instructions at 320 MHz (~464k cycles/64 frames), so roughly 1.5–1.9× headroom; near the ~77.5k trial target |
+
+Breakdown of the estimate per 64 frames (12 active voices): pad voices
+~65–78k (three polyBLEP saws + TPT filter + envelope per sample), chorus
+~5–8k, tape ~8–11k, reverb ~6–9k, event/output ~1–2k. The pad and shared
+effects are in the same order as the trial measurements in
+`docs/firmware/README.md` (5,259 instr per voice + 6,126 tape + 8,243 reverb
+= ~77.5k), with the extra three-phase chorus and stereo bookkeeping costing
+more. Costs can be reduced later by branchless polyBLEP, SIMD for the four
+reverb lines, or fewer active voices; real hardware is slower than the
+emulator's one-cycle-per-instruction count, so measure in step 4 before
+deciding.
+
+## Tests
+
+`blood test sound` / `blood test sound_render` cover:
+
+- `dsp_tests.blood`: clamp/finite/soft limiter, LFO, polyBLEP, note Hz, RNG,
+  seed phase determinism.
+- `pool_tests.blood`: allocation, free-slot reuse, deterministic oldest
+  stealing, note-off release, reset.
+- `effects_tests.blood`: chorus stereo spread/finite, tape silence/hiss/
+  low-pass/drive bounds, reverb decaying stereo tail, full dry bypass with no
+  tail.
+- `engine_tests.blood`: sorted timestamped events and exact sample timing,
+  queue capacity, macro/clock events, musical position and bar wrap,
+  repeatable retake equality vs free-running drift, voice stealing through
+  `note_on`, macros (clamp, tone, attack, release, effects), finite/no-NaN/
+  clipping stress with 12 voices at extreme settings, four-chord progression
+  render.
+- `wav_tests.blood`: WAV header/PCM16 encoding and metrics.
+
+## Licenses
+
+All code here is original, written for this repo. `blood-sound` (MIT) was read
+only as a design reference for parameter ranges and effect topology
+(three-phase ensemble, tape wow/flutter, FDN reverb); no blood-sound code was
+copied, so no additional notice is needed. polyBLEP, TPT state-variable
+filters and Hadamard FDN are standard techniques. The repo's own MIT license
+applies.
+
+## Remaining work for step 2 (`fw/`)
+
+- Place `Engine` in static/BSS and drive `render` from the 128-frame DMA
+  halves at 44,117.6 Hz; map MIDI/panel events to timestamped `Event`s.
+- Verify on the pi32v2 target that only single-precision float helpers are
+  linked (especially `exp2`/`exp` used on note-on/macro changes) and that no
+  heap is used.
+- Measure the worst 64-frame block in the emulator and on hardware; revisit
+  the estimate above and optimize the pad/chorus/tape/reverb hot loops if the
+  budget margin is smaller than expected.
+- Add the `lofi/` main loop, hold/chord/drone, `bed` engine, and eventually
+  real MIDI clock following; `sound` exposes fixed macro routing, a controlled
+  event queue and deterministic seed mode ready for those.

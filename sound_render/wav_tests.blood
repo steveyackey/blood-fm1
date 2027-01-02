@@ -1,0 +1,50 @@
+namespace sound_render
+
+test "wav pcm16 encoding and header" {
+    assert pcm16(0.0f32) == 0u16
+    assert pcm16(1.0f32) == 32767u16
+    assert pcm16(-1.0f32) == 32769u16
+    assert pcm16(8.0f32) == 32767u16
+    assert pcm16(-8.0f32) == 32769u16
+    let l: [f32; 2] = [0.5f32, -0.5f32]
+    let r: [f32; 2] = [0.0f32, 0.25f32]
+    let buf = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + 2u64 * 4u64)
+    append_wav_header(mut buf, 44100u32, 2u64)
+    for i in 0..2u64 {
+        push_stereo_frame(mut buf, l[i], r[i])
+    }
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+    assert bytes.len() == 44u64 + 2u64 * 4u64
+    assert bytes[0] == 0x52u8 && bytes[1] == 0x49u8 && bytes[2] == 0x46u8 && bytes[3] == 0x46u8
+    assert bytes[8] == 0x57u8 && bytes[9] == 0x41u8 && bytes[10] == 0x56u8 && bytes[11] == 0x45u8
+    // fmt chunk: PCM, 2 channels, sample rate 44100 little endian.
+    assert bytes[20] == 1u8 && bytes[21] == 0u8
+    assert bytes[22] == 2u8 && bytes[23] == 0u8
+    assert bytes[24] == 0x44u8 && bytes[25] == 0xACu8 // 44100 = 0xAC44
+    assert bytes[28] == 0x10u8 && bytes[29] == 0xB1u8 && bytes[30] == 0x02u8 && bytes[31] == 0u8 // 176400 byte rate
+    assert bytes[34] == 16u8
+    // data chunk length = 8 bytes.
+    assert bytes[40] == 8u8 && bytes[41] == 0u8 && bytes[42] == 0u8 && bytes[43] == 0u8
+    // first sample 0.5 -> 16383.5 -> rounds to 16384 = 0x4000.
+    assert bytes[44] == 0x00u8 && bytes[45] == 0x40u8
+}
+
+test "metrics peak rms stereo and silence" {
+    let a = MetricsAccum.new()
+    a.add(0.5f32, -0.5f32)
+    a.add(0.25f32, 0.25f32)
+    let m: Metrics = a.finish(1000.0f32)
+    assert m.frames == 2u64
+    assert m.peak == 0.5f32
+    assert m.non_silent_frames == 2u64
+    assert m.stereo_diff_rms > 0.0f32
+    assert m.duration_s == 0.002f32
+    assert db_fs(0.0f32) == -120.0f32
+    assert db_fs(1.0f32) > -0.001f32
+    let z = MetricsAccum.new()
+    z.add(0.0f32, 0.0f32)
+    let mz: Metrics = z.finish(44100.0f32)
+    assert mz.non_silent_frames == 0u64
+    assert mz.peak == 0.0f32
+    assert mz.stereo_width == 0.0f32
+}

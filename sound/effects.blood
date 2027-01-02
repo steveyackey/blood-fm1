@@ -1,0 +1,387 @@
+// Shared effects: three-phase chorus, tape machine, four-line reverb.
+//
+// All delay memory is fixed and lives inside the effect structs:
+//   chorus: 2 * 1024 f32 = 8 KiB
+//   tape:   2 * 1024 f32 = 8 KiB
+//   reverb: 4 * 4096 f32 = 64 KiB
+// No allocation, no f64.
+
+namespace sound
+
+const RING_LEN: u64 = 1024u64
+const RING_MASK: u64 = 1023u64
+const REV_LEN: u64 = 4096u64
+const REV_MASK: u64 = 4095u64
+const TAU_F32: f32 = 6.2831853f32
+
+const REV_LINE0: u64 = 1931u64
+const REV_LINE1: u64 = 2417u64
+const REV_LINE2: u64 = 3163u64
+const REV_LINE3: u64 = 4027u64
+
+@inline
+fn read_ring(buf: [f32], write: u64, delay: f32, mask: u64) -> f32 {
+    let size: u64 = mask + 1u64
+    let max_d: f32 = (mask - 1u64).to_f32()
+    let d: f32 = clamp_f32(delay, 1.0f32, max_d)
+    let di: u64 = d.to_u64()
+    let di_f: f32 = di.to_f32()
+    let frac: f32 = d - di_f
+    let i0: u64 = (write + size - di) & mask
+    let i1: u64 = (i0 + size - 1u64) & mask
+    let a: f32 = buf[i0]
+    let b: f32 = buf[i1]
+    a + (b - a) * frac
+}
+
+@inline
+fn advance01(p: f32, inc: f32) -> f32 {
+    let n: f32 = p + inc
+    if n >= 1.0f32 { n - 1.0f32 } else { n }
+}
+
+// ------------------------------------------------------------------ chorus
+
+pub struct Chorus {
+    pub buf_l: [f32; 1024]
+    pub buf_r: [f32; 1024]
+    pub write: u64
+    pub phase_slow: f32
+    pub phase_fast: f32
+    pub slow_inc: f32
+    pub fast_inc: f32
+    pub base: f32
+    pub depth_slow: f32
+    pub depth_fast: f32
+    pub mix: f32
+    pub rate: f32
+}
+
+pub fn Chorus.new() -> Chorus {
+    Chorus {
+        buf_l: [0.0f32; 1024]
+        buf_r: [0.0f32; 1024]
+        write: 0u64
+        phase_slow: 0.0f32
+        phase_fast: 0.17f32
+        slow_inc: 0.53f32 / SAMPLE_RATE
+        fast_inc: 5.4f32 / SAMPLE_RATE
+        base: SAMPLE_RATE * 0.0135f32
+        depth_slow: SAMPLE_RATE * 0.0034f32
+        depth_fast: SAMPLE_RATE * 0.0004f32
+        mix: 0.408f32
+        rate: SAMPLE_RATE
+    }
+}
+
+pub fn Chorus.configure(mut c: Chorus, movement: f32, rate: f32) {
+    let m: f32 = clamp01(movement)
+    c.rate = rate
+    c.mix = 0.12f32 + 0.48f32 * m
+    c.base = rate * 0.0135f32
+    c.depth_slow = rate * (0.0012f32 + 0.0036f32 * m)
+    c.depth_fast = rate * (0.00015f32 + 0.00045f32 * m)
+    c.slow_inc = (0.38f32 + 0.25f32 * m) / rate
+    c.fast_inc = (4.6f32 + 1.4f32 * m) / rate
+}
+
+pub fn Chorus.reset(mut c: Chorus) {
+    for i in 0..RING_LEN {
+        c.buf_l[i] = 0.0f32
+        c.buf_r[i] = 0.0f32
+    }
+    c.write = 0u64
+    c.phase_slow = 0.0f32
+    c.phase_fast = 0.17f32
+}
+
+pub fn Chorus.reset_phases(mut c: Chorus, seed: u64) {
+    c.phase_slow = phase_from_seed(seed, 1u8, 0u8)
+    c.phase_fast = phase_from_seed(seed, 2u8, 0u8)
+}
+
+pub fn Chorus.process(mut c: Chorus, in_l: f32, in_r: f32) -> (f32, f32) {
+    let w: u64 = c.write
+    c.buf_l[w] = finite_f32(in_l)
+    c.buf_r[w] = finite_f32(in_r)
+
+    let out_l: f32 = 0.0f32
+    let out_r: f32 = 0.0f32
+    // Three taps at 0, 120 and 240 degrees, spread across the stereo field.
+    for tap in 0..3u64 {
+        let off: f32 = tap.to_f32() * (1.0f32 / 3.0f32)
+        let slow: f32 = lfo_sin(c.phase_slow + off) * c.depth_slow
+        let fast: f32 = lfo_sin(c.phase_fast + off) * c.depth_fast
+        let d: f32 = c.base + slow + fast
+        let tl: f32 = read_ring(c.buf_l, w, d, RING_MASK)
+        let tr: f32 = read_ring(c.buf_r, w, d, RING_MASK)
+        if tap == 0u64 {
+            out_l += 0.50f32 * tl
+            out_r += 0.20f32 * tr
+        } else if tap == 1u64 {
+            out_l += 0.20f32 * tl
+            out_r += 0.50f32 * tr
+        } else {
+            out_l += 0.30f32 * tl
+            out_r += 0.30f32 * tr
+        }
+    }
+    let dry_mix: f32 = 1.0f32 - c.mix
+    let yl: f32 = finite_f32(in_l * dry_mix + out_l * c.mix)
+    let yr: f32 = finite_f32(in_r * dry_mix + out_r * c.mix)
+
+    c.phase_slow = advance01(c.phase_slow, c.slow_inc)
+    c.phase_fast = advance01(c.phase_fast, c.fast_inc)
+    c.write = (w + 1u64) & RING_MASK
+    (yl, yr)
+}
+
+// -------------------------------------------------------------------- tape
+
+pub struct Tape {
+    pub buf_l: [f32; 1024]
+    pub buf_r: [f32; 1024]
+    pub write: u64
+    pub wow_phase: f32
+    pub flut_phase1: f32
+    pub flut_phase2: f32
+    pub wow_inc: f32
+    pub flut_inc1: f32
+    pub flut_inc2: f32
+    pub base: f32
+    pub wow_depth: f32
+    pub flut_depth: f32
+    pub drive: f32
+    pub drive_comp: f32
+    pub lp_alpha: f32
+    pub lp1_l: f32
+    pub lp1_r: f32
+    pub lp2_l: f32
+    pub lp2_r: f32
+    pub hiss: f32
+    pub rng_l: Rng
+    pub rng_r: Rng
+    pub amount: f32
+    pub rate: f32
+}
+
+pub fn Tape.new() -> Tape {
+    Tape {
+        buf_l: [0.0f32; 1024]
+        buf_r: [0.0f32; 1024]
+        write: 0u64
+        wow_phase: 0.0f32
+        flut_phase1: 0.31f32
+        flut_phase2: 0.67f32
+        wow_inc: 0.55f32 / SAMPLE_RATE
+        flut_inc1: 6.1f32 / SAMPLE_RATE
+        flut_inc2: 10.7f32 / SAMPLE_RATE
+        base: SAMPLE_RATE * 0.006f32
+        wow_depth: 44.0f32 * 0.45f32
+        flut_depth: 2.9f32 * 0.45f32
+        drive: 1.0f32 + 1.6f32 * 0.45f32
+        drive_comp: 1.0f32 / (0.85f32 + 0.15f32 * (1.0f32 + 1.6f32 * 0.45f32))
+        lp_alpha: 0.5f32
+        lp1_l: 0.0f32
+        lp1_r: 0.0f32
+        lp2_l: 0.0f32
+        lp2_r: 0.0f32
+        hiss: 0.0054f32
+        rng_l: Rng.new(0x123456789ABCDEF1u64)
+        rng_r: Rng.new(0x0F1E2D3C4B5A6978u64)
+        amount: 0.45f32
+        rate: SAMPLE_RATE
+    }
+}
+
+pub fn Tape.configure(mut t: Tape, amount: f32, rate: f32) {
+    let a: f32 = clamp01(amount)
+    t.amount = a
+    t.rate = rate
+    t.drive = 1.0f32 + 1.6f32 * a
+    t.drive_comp = 1.0f32 / (0.85f32 + 0.15f32 * t.drive)
+    t.base = rate * 0.006f32
+    t.wow_depth = rate * 0.001f32 * a
+    t.flut_depth = rate * 0.000066f32 * a
+    t.wow_inc = 0.55f32 / rate
+    t.flut_inc1 = 6.1f32 / rate
+    t.flut_inc2 = 10.7f32 / rate
+    let fc_raw: f32 = 13500.0f32 * std.f32.exp2(-2.2f32 * a)
+    let fc: f32 = clamp_f32(fc_raw, 1200.0f32, std.f32.min(18000.0f32, rate * 0.42f32))
+    t.lp_alpha = 1.0f32 - std.f32.exp(-TAU_F32 * fc / rate)
+    t.hiss = 0.013f32 * a
+}
+
+pub fn Tape.reset(mut t: Tape, seed: u64) {
+    for i in 0..RING_LEN {
+        t.buf_l[i] = 0.0f32
+        t.buf_r[i] = 0.0f32
+    }
+    t.write = 0u64
+    t.lp1_l = 0.0f32
+    t.lp1_r = 0.0f32
+    t.lp2_l = 0.0f32
+    t.lp2_r = 0.0f32
+    t.wow_phase = 0.0f32
+    t.flut_phase1 = 0.31f32
+    t.flut_phase2 = 0.67f32
+    t.rng_l = Rng.new(mix64(seed ^ 0x123456789ABCDEF1u64))
+    t.rng_r = Rng.new(mix64(seed ^ 0x0F1E2D3C4B5A6978u64))
+}
+
+/// Reset modulation phases and noise from the seed (repeatable mode).
+pub fn Tape.reset_mod(mut t: Tape, seed: u64) {
+    t.wow_phase = phase_from_seed(seed, 11u8, 0u8)
+    t.flut_phase1 = phase_from_seed(seed, 12u8, 0u8)
+    t.flut_phase2 = phase_from_seed(seed, 13u8, 0u8)
+    t.rng_l = Rng.new(mix64(seed ^ 0x123456789ABCDEF1u64))
+    t.rng_r = Rng.new(mix64(seed ^ 0x0F1E2D3C4B5A6978u64))
+}
+
+pub fn Tape.process(mut t: Tape, in_l: f32, in_r: f32) -> (f32, f32) {
+    let w: u64 = t.write
+
+    // Drive / saturation.
+    let dl: f32 = soft_sat_fast(in_l * t.drive) * t.drive_comp
+    let dr: f32 = soft_sat_fast(in_r * t.drive) * t.drive_comp
+    t.buf_l[w] = finite_f32(dl)
+    t.buf_r[w] = finite_f32(dr)
+
+    // Wow + flutter transport modulation.
+    let wow: f32 = lfo_sin(t.wow_phase) * t.wow_depth
+    let fl: f32 = (lfo_sin(t.flut_phase1) * 0.7f32 + lfo_sin(t.flut_phase2) * 0.3f32) * t.flut_depth
+    let d: f32 = t.base + wow + fl
+    let yl: f32 = read_ring(t.buf_l, w, d, RING_MASK)
+    let yr: f32 = read_ring(t.buf_r, w, d, RING_MASK)
+
+    // Two-pole rolloff (two cascaded one-poles).
+    let a: f32 = t.lp_alpha
+    let l1: f32 = t.lp1_l + a * (yl - t.lp1_l)
+    let l2: f32 = t.lp2_l + a * (l1 - t.lp2_l)
+    let r1: f32 = t.lp1_r + a * (yr - t.lp1_r)
+    let r2: f32 = t.lp2_r + a * (r1 - t.lp2_r)
+    t.lp1_l = l1
+    t.lp1_r = r1
+    t.lp2_l = l2
+    t.lp2_r = r2
+
+    // Hiss floor.
+    let nl: f32 = t.rng_l.bipolar() * t.hiss
+    let nr: f32 = t.rng_r.bipolar() * t.hiss
+    let out_l: f32 = finite_f32(l2 + nl)
+    let out_r: f32 = finite_f32(r2 + nr)
+
+    t.wow_phase = advance01(t.wow_phase, t.wow_inc)
+    t.flut_phase1 = advance01(t.flut_phase1, t.flut_inc1)
+    t.flut_phase2 = advance01(t.flut_phase2, t.flut_inc2)
+    t.write = (w + 1u64) & RING_MASK
+    (out_l, out_r)
+}
+
+// ------------------------------------------------------------------ reverb
+
+/// Four-line feedback delay network reverb. Four fixed 4096-sample lines
+/// (64 KiB total) with Hadamard feedback, per-line damping and stereo feed.
+pub struct Reverb {
+    pub b0: [f32; 4096]
+    pub b1: [f32; 4096]
+    pub b2: [f32; 4096]
+    pub b3: [f32; 4096]
+    pub pos: u64
+    pub lp0: f32
+    pub lp1: f32
+    pub lp2: f32
+    pub lp3: f32
+    pub damp: f32
+    pub decay: f32
+    pub mix: f32
+    pub input_gain: f32
+    pub output_gain: f32
+    pub rate: f32
+}
+
+pub fn Reverb.new() -> Reverb {
+    Reverb {
+        b0: [0.0f32; 4096]
+        b1: [0.0f32; 4096]
+        b2: [0.0f32; 4096]
+        b3: [0.0f32; 4096]
+        pos: 0u64
+        lp0: 0.0f32
+        lp1: 0.0f32
+        lp2: 0.0f32
+        lp3: 0.0f32
+        damp: 0.45f32
+        decay: 0.858f32
+        mix: 0.30f32
+        input_gain: 0.32f32
+        output_gain: 0.55f32
+        rate: SAMPLE_RATE
+    }
+}
+
+pub fn Reverb.reset(mut r: Reverb) {
+    for i in 0..REV_LEN {
+        r.b0[i] = 0.0f32
+        r.b1[i] = 0.0f32
+        r.b2[i] = 0.0f32
+        r.b3[i] = 0.0f32
+    }
+    r.pos = 0u64
+    r.lp0 = 0.0f32
+    r.lp1 = 0.0f32
+    r.lp2 = 0.0f32
+    r.lp3 = 0.0f32
+}
+
+pub fn Reverb.configure(mut r: Reverb, space: f32, rate: f32) {
+    let s: f32 = clamp01(space)
+    r.rate = rate
+    r.mix = s * 0.62f32
+    r.decay = 0.82f32 + 0.08f32 * s
+}
+
+pub fn Reverb.process(mut r: Reverb, in_l: f32, in_r: f32) -> (f32, f32) {
+    let i: u64 = r.pos
+    let r0: u64 = (i + REV_LEN - REV_LINE0) & REV_MASK
+    let r1: u64 = (i + REV_LEN - REV_LINE1) & REV_MASK
+    let r2: u64 = (i + REV_LEN - REV_LINE2) & REV_MASK
+    let r3: u64 = (i + REV_LEN - REV_LINE3) & REV_MASK
+
+    let y0: f32 = finite_f32(r.b0[r0])
+    let y1: f32 = finite_f32(r.b1[r1])
+    let y2: f32 = finite_f32(r.b2[r2])
+    let y3: f32 = finite_f32(r.b3[r3])
+
+    // Damping in the feedback path (one-pole low-pass per line).
+    let d: f32 = r.damp
+    let z0: f32 = r.lp0 + d * (y0 - r.lp0)
+    let z1: f32 = r.lp1 + d * (y1 - r.lp1)
+    let z2: f32 = r.lp2 + d * (y2 - r.lp2)
+    let z3: f32 = r.lp3 + d * (y3 - r.lp3)
+    r.lp0 = z0
+    r.lp1 = z1
+    r.lp2 = z2
+    r.lp3 = z3
+
+    // 4x4 Hadamard mix, scaled by 1/2 (orthonormal) and loop decay.
+    let g: f32 = r.decay * 0.5f32
+    let h0: f32 = (z0 + z1 + z2 + z3) * g
+    let h1: f32 = (z0 - z1 + z2 - z3) * g
+    let h2: f32 = (z0 + z1 - z2 - z3) * g
+    let h3: f32 = (z0 - z1 - z2 + z3) * g
+
+    let ig: f32 = r.input_gain
+    let xl: f32 = finite_f32(in_l)
+    let xr: f32 = finite_f32(in_r)
+    r.b0[i] = xl * ig + h0
+    r.b1[i] = xr * ig + h1
+    r.b2[i] = (xl - xr) * (0.5f32 * ig) + h2
+    r.b3[i] = (xl + xr) * (0.5f32 * ig) + h3
+    r.pos = (i + 1u64) & REV_MASK
+
+    let og: f32 = r.output_gain
+    let wl: f32 = (z0 - z1 + z2 - z3) * og
+    let wr: f32 = (z0 + z1 - z2 - z3) * og
+    (finite_f32(wl), finite_f32(wr))
+}

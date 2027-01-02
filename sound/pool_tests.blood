@@ -1,0 +1,64 @@
+namespace sound
+
+test "voice pool allocates deterministically" {
+    let p = VoicePool.new()
+    for i in 0..12u64 {
+        let r: (u64, bool) = p.allocate((60u8 + i.to_u8()), 100u64 + i)
+        assert r.0 == i
+        assert !r.1
+    }
+    assert p.held_count() == 12u64
+    assert p.active_count() == 12u64
+    assert p.stolen == 0u64
+    assert p.slot_of_note(60u8) == 0u64
+    assert p.slot_of_note(71u8) == 11u64
+}
+
+test "voice pool stealing takes oldest and reuses free slots" {
+    let p = VoicePool.new()
+    for i in 0..12u64 {
+        let _ = p.allocate((48u8 + i.to_u8()), 1000u64 + i)
+    }
+    // A 13th note steals the oldest slot (slot 0, note 48).
+    let r: (u64, bool) = p.allocate(72u8, 2000u64)
+    assert r.0 == 0u64
+    assert r.1
+    assert p.stolen == 1u64
+    assert p.slots[0].note == 72u8
+    assert p.slots[0].state is .Held
+    assert p.slot_of_note(48u8) == 0xFFFFFFFFFFFFFFFFu64
+    assert p.slot_of_note(72u8) == 0u64
+    // Finishing slot 5 frees it; next allocation prefers the lowest free slot.
+    p.finish(5u64)
+    assert p.active_count() == 11u64
+    let r2: (u64, bool) = p.allocate(80u8, 2001u64)
+    assert r2.0 == 5u64
+    assert !r2.1
+    assert p.stolen == 1u64
+    // Finish slot 2 too; lowest free is now 2.
+    p.finish(2u64)
+    let r3: (u64, bool) = p.allocate(81u8, 2002u64)
+    assert r3.0 == 2u64
+    assert !r3.1
+}
+
+test "voice pool note off marks held slots release" {
+    let p = VoicePool.new()
+    let _ = p.allocate(60u8, 1u64)
+    let _ = p.allocate(60u8, 2u64)
+    let _ = p.allocate(64u8, 3u64)
+    let n: u64 = p.note_off(60u8)
+    assert n == 2u64
+    assert p.slots[0].state is .Release
+    assert p.slots[1].state is .Release
+    assert p.slots[2].state is .Held
+    assert p.held_count() == 1u64
+    assert p.active_count() == 3u64
+    assert p.note_off(60u8) == 0u64
+    p.finish(0u64)
+    assert p.active_count() == 2u64
+    p.reset()
+    assert p.active_count() == 0u64
+    assert p.next_serial == 1u64
+    assert p.stolen == 0u64
+}

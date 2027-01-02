@@ -1,0 +1,144 @@
+// Small single-precision DSP helpers shared by the engine and effects.
+
+namespace sound
+
+@inline
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+@inline
+pub fn clamp01(x: f32) -> f32 {
+    clamp_f32(x, 0.0f32, 1.0f32)
+}
+
+@inline
+pub fn finite_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+@inline
+pub fn wrap01(p: f32) -> f32 {
+    if p >= 0.0f32 && p < 1.0f32 {
+        p
+    } else if p >= 1.0f32 && p < 2.0f32 {
+        p - 1.0f32
+    } else {
+        let v: f32 = p - std.f32.floor(p)
+        if v < 0.0f32 { v + 1.0f32 } else { v }
+    }
+}
+
+/// Rational tanh approximation (Pade), exact at 0, clamp to +-3 maps to +-1.
+@inline
+pub fn soft_sat(x: f32) -> f32 {
+    let c: f32 = clamp_f32(x, -3.0f32, 3.0f32)
+    let x2: f32 = c * c
+    c * (27.0f32 + x2) / (27.0f32 + 9.0f32 * x2)
+}
+
+/// Final output safety limiter: finite, soft-clipped, and bounded to [-1, 1].
+@inline
+pub fn soft_limit(x: f32) -> f32 {
+    clamp_f32(soft_sat(finite_f32(x)), -1.0f32, 1.0f32)
+}
+
+@inline
+pub fn soft_sat_fast(x: f32) -> f32 {
+    let c: f32 = clamp_f32(finite_f32(x), -8.0f32, 8.0f32)
+    let a: f32 = if c < 0.0f32 { -c } else { c }
+    c / (1.0f32 + 0.25f32 * a)
+}
+
+/// Cheap sine-like LFO for phase in [0,1): polynomial approximation of sin(2*pi*p).
+@inline
+pub fn lfo_sin(p: f32) -> f32 {
+    let u: f32 = wrap01(p)
+    let t: f32 = 2.0f32 * u - 1.0f32
+    let a: f32 = if t < 0.0f32 { -t } else { t }
+    -(4.0f32 * t * (1.0f32 - a))
+}
+
+/// PolyBLEP residual for band-limiting a discontinuous oscillator.
+@inline
+pub fn polyblep(t: f32, dt: f32) -> f32 {
+    if dt <= 0.0f32 {
+        0.0f32
+    } else if t < dt {
+        let x: f32 = t / dt
+        x + x - x * x - 1.0f32
+    } else if t > 1.0f32 - dt {
+        let x: f32 = (t - 1.0f32) / dt
+        x * x + x + x + 1.0f32
+    } else {
+        0.0f32
+    }
+}
+
+/// Band-limited sawtooth in roughly [-1, 1].
+@inline
+pub fn saw_blep(phase: f32, dt: f32) -> f32 {
+    (2.0f32 * phase - 1.0f32) - polyblep(phase, dt)
+}
+
+/// Band-limited pulse (square when width = 0.5) in roughly [-1, 1].
+@inline
+pub fn pulse_blep(phase: f32, dt: f32, width: f32) -> f32 {
+    let w: f32 = clamp_f32(width, 0.05f32, 0.95f32)
+    let raw: f32 = if phase < w { 1.0f32 } else { -1.0f32 }
+    let p2: f32 = wrap01(phase + 1.0f32 - w)
+    raw + polyblep(phase, dt) - polyblep(p2, dt) - (2.0f32 * w - 1.0f32)
+}
+
+/// Equal-tempered MIDI note frequency, A4 = 440 Hz.
+pub fn note_to_hz(note: u8) -> f32 {
+    let semis: f32 = (note.to_f32() - 69.0f32) * (1.0f32 / 12.0f32)
+    440.0f32 * std.f32.exp2(semis)
+}
+
+/// Deterministic xorshift64 PRNG with a splitmix-style seeding step.
+@derive(Copy)
+pub struct Rng {
+    pub state: u64
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let s: u64 = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+    Rng { state: s }
+}
+
+pub fn Rng.next(mut r: Rng) -> u64 {
+    let x: u64 = r.state
+    let y: u64 = x ^ (x << 13u64)
+    let z: u64 = y ^ (y >> 7u64)
+    let w: u64 = z ^ (z << 17u64)
+    r.state = w
+    w
+}
+
+/// Uniform f32 in [0, 1).
+pub fn Rng.unit(mut r: Rng) -> f32 {
+    let x: u64 = r.next()
+    let top: u32 = (x >> 40u64).to_u32()
+    top.to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Uniform f32 in [-1, 1).
+pub fn Rng.bipolar(mut r: Rng) -> f32 {
+    r.unit() * 2.0f32 - 1.0f32
+}
+
+@overflow(wrap)
+pub fn mix64(z_in: u64) -> u64 {
+    let z0: u64 = z_in + 0x9E3779B97F4A7C15u64
+    let z1: u64 = (z0 ^ (z0 >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z2: u64 = (z1 ^ (z1 >> 27u64)) * 0x94D049BB133111EBu64
+    z2 ^ (z2 >> 31u64)
+}
+
+/// Deterministic phase in [0,1) derived from a seed, note and oscillator index.
+pub fn phase_from_seed(seed: u64, note: u8, osc: u8) -> f32 {
+    let h: u64 = mix64(seed ^ (note.to_u64() << 8u64) ^ (osc.to_u64() << 32u64) ^ 0x5A17C0DEu64)
+    let top: u32 = (h >> 40u64).to_u32()
+    top.to_f32() * (1.0f32 / 16777216.0f32)
+}

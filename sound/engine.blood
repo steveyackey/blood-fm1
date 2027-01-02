@@ -1,0 +1,285 @@
+// Engine interface: init, note_on, note_off, set_macro, render, plus a
+// timestamped event queue and a dry bypass.
+//
+// `Engine` contains every scratch buffer (about 82 KiB, mostly the four
+// reverb lines) and never allocates. On the device place it in BSS/static
+// storage; on the host a stack value or local is fine.
+
+namespace sound
+
+const MASTER_GAIN: f32 = 1.0f32
+const DEFAULT_BPM: f32 = 120.0f32
+const MIN_RATE: f32 = 8000.0f32
+const MAX_RATE: f32 = 48000.0f32
+const ENV_OFF_CODE: u8 = 0u8
+
+pub struct Engine {
+    pub rate: f32
+    pub repeatable: bool
+    pub seed: u64
+    pub pool: VoicePool
+    pub voices: [PadVoice; 12]
+    pub chorus: Chorus
+    pub tape: Tape
+    pub reverb: Reverb
+    pub macros: [f32; 7]
+    pub dry: bool
+    pub sample_time: u64
+    pub bar: u32
+    pub beat: f32
+    pub bpm: f32
+    pub events: [Event; 64]
+    pub event_len: u64
+    pub rng: Rng
+    pub last_stolen: bool
+    pub frames_rendered: u64
+}
+
+pub fn Engine.new() -> Engine {
+    let v: PadVoice = PadVoice.zero()
+    let ev: Event = Event.silent()
+    Engine {
+        rate: SAMPLE_RATE
+        repeatable: false
+        seed: 0x9E3779B97F4A7C15u64
+        pool: VoicePool.new()
+        voices: [v; 12]
+        chorus: Chorus.new()
+        tape: Tape.new()
+        reverb: Reverb.new()
+        macros: DEFAULT_MACROS
+        dry: false
+        sample_time: 0u64
+        bar: 0u32
+        beat: 0.0f32
+        bpm: DEFAULT_BPM
+        events: [ev; 64]
+        event_len: 0u64
+        rng: Rng.new(0x9E3779B97F4A7C15u64)
+        last_stolen: false
+        frames_rendered: 0u64
+    }
+}
+
+/// Reset the engine and all state. Safe to call any number of times; does not
+/// allocate. `sample_rate` is clamped to 8-48 kHz (buffers target ~44.1 kHz).
+pub fn Engine.init(mut e: Engine, cfg: Config) {
+    let rate: f32 = clamp_f32(finite_f32(cfg.sample_rate), MIN_RATE, MAX_RATE)
+    e.rate = rate
+    e.repeatable = cfg.repeatable
+    e.seed = if cfg.seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { cfg.seed }
+    e.pool.reset()
+    let v: PadVoice = PadVoice.zero()
+    for i in 0..MAX_VOICES {
+        e.voices[i] = v
+    }
+    e.chorus.reset()
+    e.chorus.configure(DEFAULT_MACROS[MACRO_MOVEMENT.to_u64()], rate)
+    e.tape.reset(e.seed)
+    e.tape.configure(DEFAULT_MACROS[MACRO_TAPE.to_u64()], rate)
+    e.reverb.reset()
+    e.reverb.configure(DEFAULT_MACROS[MACRO_SPACE.to_u64()], rate)
+    e.macros = DEFAULT_MACROS
+    e.dry = false
+    e.sample_time = 0u64
+    e.bar = 0u32
+    e.beat = 0.0f32
+    e.bpm = DEFAULT_BPM
+    let ev: Event = Event.silent()
+    for i in 0..EVENT_CAP {
+        e.events[i] = ev
+    }
+    e.event_len = 0u64
+    e.rng = Rng.new(mix64(e.seed ^ 0xA5A5A5A55A5A5A5Au64))
+    e.last_stolen = false
+    e.frames_rendered = 0u64
+    if e.repeatable {
+        e.chorus.reset_phases(e.seed)
+        e.tape.reset_mod(e.seed)
+    }
+}
+
+pub fn Engine.set_macro(mut e: Engine, index: u8, value: f32) {
+    let v: f32 = clamp01(finite_f32(value))
+    if index == MACRO_TONE {
+        e.macros[MACRO_TONE.to_u64()] = v
+        for i in 0..MAX_VOICES {
+            e.voices[i].set_tone(v, e.rate)
+        }
+    } else if index == MACRO_MOVEMENT {
+        e.macros[MACRO_MOVEMENT.to_u64()] = v
+        e.chorus.configure(v, e.rate)
+    } else if index == MACRO_ATTACK {
+        e.macros[MACRO_ATTACK.to_u64()] = v
+    } else if index == MACRO_RELEASE {
+        e.macros[MACRO_RELEASE.to_u64()] = v
+    } else if index == MACRO_TAPE {
+        e.macros[MACRO_TAPE.to_u64()] = v
+        e.tape.configure(v, e.rate)
+    } else if index == MACRO_SPACE {
+        e.macros[MACRO_SPACE.to_u64()] = v
+        e.reverb.configure(v, e.rate)
+    } else if index == MACRO_BED {
+        e.macros[MACRO_BED.to_u64()] = v
+    }
+}
+
+pub fn Engine.macro(e: Engine, index: u8) -> f32 {
+    if index.to_u64() >= MACRO_COUNT { 0.0f32 } else { e.macros[index.to_u64()] }
+}
+
+pub fn Engine.set_dry(mut e: Engine, dry: bool) {
+    e.dry = dry
+}
+
+/// Queue an event, keeping the queue sorted stably by sample timestamp.
+/// Returns false when the fixed queue is full (64 pending events).
+pub fn Engine.push_event(mut e: Engine, ev: Event) -> bool {
+    if e.event_len >= EVENT_CAP {
+        return false
+    }
+    let at: u64 = 0u64
+    let n: u64 = e.event_len
+    while at < n && e.events[at].sample <= ev.sample {
+        at += 1u64
+    }
+    let j: u64 = n
+    while j > at {
+        e.events[j] = e.events[j - 1u64]
+        j -= 1u64
+    }
+    e.events[at] = ev
+    e.event_len = n + 1u64
+    true
+}
+
+/// Start a note at the current sample time. Fixed velocity is used; returns
+/// the voice-pool slot.
+pub fn Engine.note_on(mut e: Engine, note: u8) -> u64 {
+    let now: u64 = e.sample_time
+    let res: (u64, bool) = e.pool.allocate(note, now)
+    let slot: u64 = res.0
+    let stolen: bool = res.1
+    e.last_stolen = stolen
+
+    let p0: f32 = 0.0f32
+    let p1: f32 = 0.0f32
+    let p2: f32 = 0.0f32
+    if e.repeatable {
+        p0 = phase_from_seed(e.seed, note, 0u8)
+        p1 = phase_from_seed(e.seed, note, 1u8)
+        p2 = phase_from_seed(e.seed, note, 2u8)
+        e.chorus.reset_phases(e.seed)
+        e.tape.reset_mod(e.seed)
+    } else {
+        p0 = e.rng.unit()
+        p1 = e.rng.unit()
+        p2 = e.rng.unit()
+    }
+    let tone: f32 = e.macros[MACRO_TONE.to_u64()]
+    let attack: f32 = e.macros[MACRO_ATTACK.to_u64()]
+    e.voices[slot].start(note, e.rate, tone, attack, p0, p1, p2)
+    slot
+}
+
+/// Release all held voices for `note`. Returns how many were released.
+pub fn Engine.note_off(mut e: Engine, note: u8) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..MAX_VOICES {
+        if e.pool.slots[i].state is .Held && e.pool.slots[i].note == note {
+            if e.voices[i].stage != ENV_OFF_CODE {
+                let rel: f32 = e.macros[MACRO_RELEASE.to_u64()]
+                e.voices[i].release(rel, e.rate)
+            }
+            count += 1u64
+        }
+    }
+    e.pool.note_off(note)
+}
+
+fn apply_event(mut e: Engine, ev: Event) {
+    e.bar = ev.bar
+    e.beat = ev.beat
+    match ev.kind {
+        .NoteOn { note } => {
+            let _ = e.note_on(note)
+        }
+        .NoteOff { note } => {
+            let _ = e.note_off(note)
+        }
+        .Macro { index, value } => {
+            e.set_macro(index, value)
+        }
+        .Clock { bpm } => {
+            let b: f32 = finite_f32(bpm)
+            e.bpm = clamp_f32(b, 20.0f32, 300.0f32)
+        }
+    }
+}
+
+fn render_pad(mut e: Engine) -> f32 {
+    let sum: f32 = 0.0f32
+    for i in 0..MAX_VOICES {
+        if !(e.pool.slots[i].state is .Free) {
+            let s: f32 = e.voices[i].next()
+            sum += s
+            if e.voices[i].stage == ENV_OFF_CODE {
+                e.pool.finish(i)
+            }
+        }
+    }
+    sum
+}
+
+/// Render stereo frames into `left` and `right` (equal length slices; the
+/// shorter length is used if they differ). Timestamped events due at or before
+/// the current sample are applied sample-accurately. Returns frames rendered.
+pub fn Engine.render(mut e: Engine, mut left: [f32], mut right: [f32]) -> u64 {
+    let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0..n {
+        while e.event_len > 0u64 && e.events[0].sample <= e.sample_time {
+            let ev: Event = e.events[0]
+            let m: u64 = e.event_len - 1u64
+            for j in 0..m {
+                e.events[j] = e.events[j + 1u64]
+            }
+            e.event_len = m
+            apply_event(mut e, ev)
+        }
+        let beat_inc: f32 = e.bpm / (60.0f32 * e.rate)
+
+        let pad: f32 = render_pad(mut e)
+        let out_l: f32 = 0.0f32
+        let out_r: f32 = 0.0f32
+        if e.dry {
+            out_l = pad * MASTER_GAIN
+            out_r = out_l
+        } else {
+            let ch: (f32, f32) = e.chorus.process(pad, pad)
+            let tp: (f32, f32) = e.tape.process(ch.0, ch.1)
+            let rv: (f32, f32) = e.reverb.process(tp.0, tp.1)
+            let mix: f32 = e.reverb.mix
+            out_l = (tp.0 + rv.0 * mix) * MASTER_GAIN
+            out_r = (tp.1 + rv.1 * mix) * MASTER_GAIN
+        }
+        left[i] = soft_limit(out_l)
+        right[i] = soft_limit(out_r)
+
+        e.frames_rendered += 1u64
+        e.sample_time += 1u64
+        e.beat += beat_inc
+        if e.beat >= 4.0f32 {
+            e.beat -= 4.0f32
+            e.bar += 1u32
+        }
+    }
+    n
+}
+
+pub fn Engine.voice_count(e: Engine) -> u64 {
+    e.pool.active_count()
+}
+
+pub fn Engine.held_count(e: Engine) -> u64 {
+    e.pool.held_count()
+}

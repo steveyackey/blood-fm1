@@ -1,0 +1,74 @@
+namespace sound
+
+priv fn dsp_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn dsp_near(a: f32, b: f32, tol: f32) -> bool {
+    dsp_abs(a - b) <= tol
+}
+
+test "dsp clamp and finite" {
+    assert dsp_near(clamp01(0.25f32), 0.25f32, 0.0001f32)
+    assert clamp01(-2.0f32) == 0.0f32
+    assert clamp01(3.0f32) == 1.0f32
+    assert finite_f32(1.5f32) == 1.5f32
+    assert finite_f32(std.f32.NAN) == 0.0f32
+    assert finite_f32(std.f32.INFINITY) == 0.0f32
+    assert dsp_near(soft_sat(0.0f32), 0.0f32, 0.00001f32)
+    assert dsp_near(soft_sat(3.0f32), 1.0f32, 0.0001f32)
+    assert dsp_near(soft_sat(-3.0f32), -1.0f32, 0.0001f32)
+    assert soft_sat(20.0f32) <= 1.0f32 && soft_sat(20.0f32) >= -1.0f32
+    assert soft_limit(100.0f32) <= 1.0f32 && soft_limit(100.0f32) >= 0.0f32
+    assert soft_limit(-100.0f32) >= -1.0f32
+    assert soft_limit(std.f32.NAN) == 0.0f32
+    assert soft_limit(0.3f32) > 0.0f32
+}
+
+test "dsp lfo and blep helpers" {
+    assert dsp_near(lfo_sin(0.0f32), 0.0f32, 0.0001f32)
+    assert dsp_near(lfo_sin(0.25f32), 1.0f32, 0.0001f32)
+    assert dsp_near(lfo_sin(0.5f32), 0.0f32, 0.0001f32)
+    assert dsp_near(lfo_sin(0.75f32), -1.0f32, 0.0001f32)
+    for i in 0..64 {
+        let p: f32 = i.to_f32() / 64.0f32
+        let v: f32 = lfo_sin(p)
+        assert v >= -1.25f32 && v <= 1.25f32
+    }
+    // PolyBLEP stays bounded and the saw remains finite near wraparound.
+    for i in 0..200 {
+        let ph: f32 = i.to_f32() / 200.0f32
+        let dt: f32 = 0.021f32
+        let s: f32 = saw_blep(ph, dt)
+        assert std.f32.is_finite(s)
+        assert s >= -1.3f32 && s <= 1.3f32
+    }
+    let q: f32 = pulse_blep(0.25f32, 0.02f32, 0.5f32)
+    assert std.f32.is_finite(q)
+    assert dsp_near(note_to_hz(69u8), 440.0f32, 0.001f32)
+    assert dsp_near(note_to_hz(81u8), 880.0f32, 0.002f32)
+    assert dsp_near(note_to_hz(57u8), 220.0f32, 0.001f32)
+}
+
+test "dsp rng and seed phases" {
+    let a = Rng.new(12345u64)
+    let b = Rng.new(12345u64)
+    let x1: u64 = a.next()
+    let x2: u64 = b.next()
+    assert x1 == x2
+    assert x1 != 0u64
+    let y1: f32 = a.unit()
+    let y2: f32 = a.unit()
+    assert y1 >= 0.0f32 && y1 < 1.0f32
+    assert y2 >= 0.0f32 && y2 < 1.0f32
+    let z1: f32 = a.bipolar()
+    assert z1 >= -1.0f32 && z1 < 1.0f32
+    let c = Rng.new(54321u64)
+    assert c.next() != x1
+    let p0: f32 = phase_from_seed(0xCAFEu64, 60u8, 0u8)
+    let p1: f32 = phase_from_seed(0xCAFEu64, 60u8, 0u8)
+    assert p0 == p1
+    assert p0 >= 0.0f32 && p0 < 1.0f32
+    let p2: f32 = phase_from_seed(0xCAFEu64, 60u8, 1u8)
+    assert p2 != p0
+}

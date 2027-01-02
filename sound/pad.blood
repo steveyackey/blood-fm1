@@ -1,0 +1,189 @@
+// First sound engine: `pad`.
+//
+// Three detuned polyBLEP sawtooths per voice through a resonant TPT state
+// variable low-pass, a slow attack / decay / sustain / release envelope, and
+// fixed velocity. Voice allocation and stealing live in `sound.VoicePool`.
+
+namespace sound
+
+const PAD_DETUNE_LO: f32 = 0.99539f32
+const PAD_DETUNE_HI: f32 = 1.00463f32
+const PAD_INV_WEIGHTS: f32 = 1.0f32 / 2.75f32
+const PAD_SUSTAIN: f32 = 0.82f32
+const PAD_DECAY_S: f32 = 0.9f32
+const PAD_RES_K: f32 = 0.62f32
+const PAD_VOICE_GAIN: f32 = 0.24f32
+const PAD_PI: f32 = 3.14159265f32
+
+// Envelope stages.
+const ENV_OFF: u8 = 0u8
+const ENV_ATTACK: u8 = 1u8
+const ENV_DECAY: u8 = 2u8
+const ENV_SUSTAIN: u8 = 3u8
+const ENV_RELEASE: u8 = 4u8
+
+@derive(Copy)
+pub struct PadVoice {
+    pub note: u8
+    pub phase0: f32
+    pub phase1: f32
+    pub phase2: f32
+    pub inc0: f32
+    pub inc1: f32
+    pub inc2: f32
+    pub stage: u8
+    pub level: f32
+    pub attack_inc: f32
+    pub decay_inc: f32
+    pub release_inc: f32
+    pub ic1: f32
+    pub ic2: f32
+    pub a1: f32
+    pub a2: f32
+    pub a3: f32
+}
+
+pub fn PadVoice.zero() -> PadVoice {
+    PadVoice {
+        note: 0u8
+        phase0: 0.0f32
+        phase1: 0.0f32
+        phase2: 0.0f32
+        inc0: 0.0f32
+        inc1: 0.0f32
+        inc2: 0.0f32
+        stage: ENV_OFF
+        level: 0.0f32
+        attack_inc: 0.0f32
+        decay_inc: 0.0f32
+        release_inc: 0.0f32
+        ic1: 0.0f32
+        ic2: 0.0f32
+        a1: 1.0f32
+        a2: 0.0f32
+        a3: 0.0f32
+    }
+}
+
+/// Update the filter coefficients for the current tone macro and pitch.
+pub fn PadVoice.set_tone(mut v: PadVoice, tone: f32, rate: f32) {
+    let t: f32 = clamp01(tone)
+    let freq: f32 = note_to_hz(v.note)
+    // Roughly 200 Hz at 0 to 8 kHz at 1, with gentle high-note tracking.
+    let base: f32 = 210.0f32 * std.f32.exp2(t * 5.55f32)
+    let track: f32 = clamp_f32(0.65f32 + 0.35f32 * (freq / 261.63f32), 0.55f32, 2.1f32)
+    let max_c: f32 = rate * 0.27f32
+    let cutoff: f32 = clamp_f32(base * track, 80.0f32, max_c)
+    let g: f32 = PAD_PI * cutoff / rate
+    let denom: f32 = 1.0f32 + g * (g + PAD_RES_K)
+    let a1: f32 = 1.0f32 / denom
+    v.a1 = a1
+    v.a2 = g * a1
+    v.a3 = g * v.a2
+}
+
+/// Start a note on this voice. Phases are supplied by the engine (seeded in
+/// repeatable mode, free-running otherwise).
+pub fn PadVoice.start(
+    mut v: PadVoice,
+    note: u8,
+    rate: f32,
+    tone: f32,
+    attack_macro: f32,
+    p0: f32,
+    p1: f32,
+    p2: f32,
+) {
+    v.note = note
+    let freq: f32 = note_to_hz(note)
+    let base_inc: f32 = freq / rate
+    v.inc0 = base_inc * PAD_DETUNE_LO
+    v.inc1 = base_inc
+    v.inc2 = base_inc * PAD_DETUNE_HI
+    v.phase0 = wrap01(p0)
+    v.phase1 = wrap01(p1)
+    v.phase2 = wrap01(p2)
+    v.ic1 = 0.0f32
+    v.ic2 = 0.0f32
+    let a: f32 = clamp01(attack_macro)
+    let atk_s: f32 = 0.04f32 + 1.8f32 * a * a
+    let atk_samples: f32 = std.f32.max(atk_s * rate, 1.0f32)
+    v.attack_inc = 1.0f32 / atk_samples
+    let dec_s: f32 = PAD_DECAY_S
+    v.decay_inc = (1.0f32 - PAD_SUSTAIN) / std.f32.max(dec_s * rate, 1.0f32)
+    v.level = 0.0f32
+    v.stage = ENV_ATTACK
+    v.release_inc = 0.0f32
+    v.set_tone(tone, rate)
+}
+
+/// Begin the release stage. `release_macro` is sampled now so knob moves take
+/// effect on the next note-off.
+pub fn PadVoice.release(mut v: PadVoice, release_macro: f32, rate: f32) {
+    if v.stage == ENV_OFF || v.stage == ENV_RELEASE {
+        return
+    }
+    let r: f32 = clamp01(release_macro)
+    let rel_s: f32 = 0.08f32 + 4.5f32 * r * r
+    let rel_samples: f32 = std.f32.max(rel_s * rate, 1.0f32)
+    v.release_inc = std.f32.max(v.level / rel_samples, 0.000001f32)
+    v.stage = ENV_RELEASE
+}
+
+/// Render one sample from the voice and advance its oscillators, filter and
+/// envelope. Returns 0 once the envelope has finished.
+pub fn PadVoice.next(mut v: PadVoice) -> f32 {
+    if v.stage == ENV_OFF {
+        return 0.0f32
+    }
+    let s0: f32 = saw_blep(v.phase0, v.inc0)
+    let s1: f32 = saw_blep(v.phase1, v.inc1)
+    let s2: f32 = saw_blep(v.phase2, v.inc2)
+    let p0a: f32 = v.phase0 + v.inc0
+    let p0: f32 = if p0a >= 1.0f32 { p0a - 1.0f32 } else { p0a }
+    let p1a: f32 = v.phase1 + v.inc1
+    let p1: f32 = if p1a >= 1.0f32 { p1a - 1.0f32 } else { p1a }
+    let p2a: f32 = v.phase2 + v.inc2
+    let p2: f32 = if p2a >= 1.0f32 { p2a - 1.0f32 } else { p2a }
+    v.phase0 = p0
+    v.phase1 = p1
+    v.phase2 = p2
+
+    let x: f32 = (s0 * 0.85f32 + s1 + s2 * 0.90f32) * PAD_INV_WEIGHTS
+
+    // TPT / Zavalishin state variable low-pass.
+    let v3: f32 = x - v.ic2
+    let v1: f32 = v.a1 * v.ic1 + v.a2 * v3
+    let v2: f32 = v.ic2 + v.a2 * v.ic1 + v.a3 * v3
+    v.ic1 = 2.0f32 * v1 - v.ic1
+    v.ic2 = 2.0f32 * v2 - v.ic2
+
+    // Envelope.
+    let lvl0: f32 = v.level
+    let lvl: f32 = lvl0
+    if v.stage == ENV_ATTACK {
+        lvl = lvl + v.attack_inc
+        if lvl >= 1.0f32 {
+            lvl = 1.0f32
+            v.stage = ENV_DECAY
+        }
+    } else if v.stage == ENV_DECAY {
+        lvl = lvl - v.decay_inc
+        if lvl <= PAD_SUSTAIN {
+            lvl = PAD_SUSTAIN
+            v.stage = ENV_SUSTAIN
+        }
+    } else if v.stage == ENV_RELEASE {
+        lvl = lvl - v.release_inc
+        if lvl <= 0.0f32 {
+            lvl = 0.0f32
+            v.stage = ENV_OFF
+        }
+    }
+    v.level = lvl
+    if v.stage == ENV_OFF {
+        return 0.0f32
+    }
+    let out: f32 = v2 * lvl * PAD_VOICE_GAIN * FIXED_VELOCITY
+    finite_f32(out)
+}

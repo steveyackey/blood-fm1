@@ -1,0 +1,136 @@
+namespace sound
+
+priv fn fx_abs(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+priv fn fx_diff(a: f32, b: f32) -> f32 {
+    fx_abs(a - b)
+}
+
+priv fn fx_hi_energy(amt: f32) -> f32 {
+    let t = Tape.new()
+    t.configure(amt, 44100.0f32)
+    t.reset(99u64)
+    let e: f32 = 0.0f32
+    for i in 0..2048u64 {
+        let x: f32 = lfo_sin(i.to_f32() / 5.6f32) * 0.2f32
+        let y: (f32, f32) = t.process(x, x)
+        if i > 1000u64 { e += y.0 * y.0 }
+    }
+    e
+}
+
+test "chorus creates stereo spread and stays finite" {
+    let c = Chorus.new()
+    c.configure(0.7f32, 44100.0f32)
+    c.reset()
+    let energy_l: f32 = 0.0f32
+    let energy_r: f32 = 0.0f32
+    let diff: f32 = 0.0f32
+    for i in 0..2048u64 {
+        let x: f32 = lfo_sin(i.to_f32() / 64.0f32) * 0.5f32
+        let y: (f32, f32) = c.process(x, x)
+        assert std.f32.is_finite(y.0) && std.f32.is_finite(y.1)
+        energy_l += y.0 * y.0
+        energy_r += y.1 * y.1
+        diff += fx_diff(y.0, y.1)
+    }
+    assert energy_l > 1.0f32
+    assert energy_r > 1.0f32
+    assert diff > 0.1f32
+}
+
+test "tape drive lowpass and hiss behave" {
+    // Zero input: amount 0 is silent, amount high has hiss.
+    let t0 = Tape.new()
+    t0.configure(0.0f32, 44100.0f32)
+    t0.reset(1u64)
+    let (a, b) = t0.process(0.0f32, 0.0f32)
+    assert a == 0.0f32 && b == 0.0f32
+
+    let t1 = Tape.new()
+    t1.configure(0.85f32, 44100.0f32)
+    t1.reset(7u64)
+    let hiss_sum: f32 = 0.0f32
+    for _ in 0..1024u64 {
+        let y: (f32, f32) = t1.process(0.0f32, 0.0f32)
+        assert std.f32.is_finite(y.0) && std.f32.is_finite(y.1)
+        hiss_sum += fx_abs(y.0) + fx_abs(y.1)
+    }
+    assert hiss_sum > 0.05f32
+
+    // High-frequency attenuation increases with tape amount.
+    let e_clean: f32 = fx_hi_energy(0.0f32)
+    let e_dirty: f32 = fx_hi_energy(0.95f32)
+    assert e_clean > e_dirty * 0.5f32
+    assert e_dirty > 0.0f32
+
+    // Large input is softened and bounded.
+    let td = Tape.new()
+    td.configure(1.0f32, 44100.0f32)
+    td.reset(3u64)
+    let (dl, dr) = td.process(4.0f32, -4.0f32)
+    assert dl < 4.0f32 && dl > -1.0f32
+    assert dr > -4.0f32 && dr < 1.0f32
+}
+
+test "reverb four lines produce a decaying stereo tail" {
+    let r = Reverb.new()
+    r.configure(0.75f32, 44100.0f32)
+    r.reset()
+    let early: f32 = 0.0f32
+    let late: f32 = 0.0f32
+    let diff: f32 = 0.0f32
+    let saw: bool = false
+    for i in 0..6000u64 {
+        let x: f32 = if i == 0u64 { 1.0f32 } else { 0.0f32 }
+        let y: (f32, f32) = r.process(x, x)
+        assert std.f32.is_finite(y.0) && std.f32.is_finite(y.1)
+        if i >= 2000u64 && i < 2500u64 {
+            early += y.0 * y.0 + y.1 * y.1
+        }
+        if i >= 5000u64 && i < 5500u64 {
+            late += y.0 * y.0 + y.1 * y.1
+        }
+        diff += fx_diff(y.0, y.1)
+        if i > 100u64 && fx_abs(y.0) > 0.00001f32 { saw = true }
+    }
+    assert saw
+    assert early > 0.0f32
+    assert late > 0.0f32
+    assert early > late
+    assert diff > 0.0001f32
+}
+
+test "dry bypass gives mono pad and no effect tail" {
+    let e = Engine.new()
+    e.init(Config { sample_rate: 44100.0f32, repeatable: true, seed: 42u64 })
+    e.set_dry(true)
+    e.set_macro(MACRO_RELEASE, 0.0f32)
+    let _ = e.note_on(60u8)
+    let l: [f32; 128] = [0.0f32; 128]
+    let rr: [f32; 128] = [0.0f32; 128]
+    let _ = e.render(mut l, mut rr)
+    let mono: bool = true
+    let energy: f32 = 0.0f32
+    for i in 0..128u64 {
+        if l[i] != rr[i] { mono = false }
+        energy += l[i] * l[i]
+    }
+    assert mono
+    assert energy > 0.0f32
+    let _ = e.note_off(60u8)
+    // Let the 80 ms release finish, then render silence.
+    let bl: [f32; 4096] = [0.0f32; 4096]
+    let br: [f32; 4096] = [0.0f32; 4096]
+    for _ in 0..4u64 {
+        let _ = e.render(mut bl, mut br)
+    }
+    let _ = e.render(mut bl, mut br)
+    let is_zero: bool = true
+    for i in 0..4096u64 {
+        if bl[i] != 0.0f32 || br[i] != 0.0f32 { is_zero = false }
+    }
+    assert is_zero
+}

@@ -1,0 +1,193 @@
+// Host WAV renderer for the pure `sound` package.
+//
+// Renders a four-chord pad progression (Dm9 - Bbmaj7 - Gm7 - C6/9), about
+// four seconds per chord, as 16-bit stereo WAV into build/sound/ and prints
+// peak / RMS / stereo / non-silent / duration metrics.
+
+namespace sound_render
+
+pub const USAGE: str = "sound_render: render the four-chord pad demo\nusage: sound_render [options]\n  --out DIR       output directory (default: build/sound)\n  --rate RATE     44100 (default) or 44117.6 (device rate; WAV header rounds to 44118)\n  --help          show this help\nWrites pad_four_chords_<rate>.wav (wet) and pad_four_chords_<rate>_dry.wav (dry bypass).\n"
+
+const CHORDS: [u8; 20] = [
+    50u8, 57u8, 62u8, 65u8, 69u8, // Dm9: D3 A3 D4 F4 A4
+    46u8, 53u8, 58u8, 62u8, 69u8, // Bbmaj7: Bb2 F3 Bb3 D4 A4
+    43u8, 50u8, 55u8, 58u8, 62u8, // Gm7: G2 D3 G3 Bb3 D4
+    48u8, 55u8, 60u8, 64u8, 67u8, // C6/9: C3 G3 C4 E4 G4
+]
+
+const CHORD_SECONDS: f32 = 4.0f32
+const TAIL_SECONDS: f32 = 1.2f32
+const FADE_SECONDS: f32 = 0.45f32
+const RELEASE_LEAD_SECONDS: f32 = 0.35f32
+const DEMO_SEED: u64 = 20270102u64
+
+struct Options {
+    out_dir: str
+    rate: f32
+    header_rate: u32
+}
+
+fn parse_rate(s: str) -> Option<f32> {
+    if s == "44100" || s == "44100.0" {
+        .Some(44100.0f32)
+    } else if s == "44117.6" || s == "44117.647" || s == "44118" {
+        .Some(44117.6f32)
+    } else {
+        .None
+    }
+}
+
+fn header_rate_of(rate: f32) -> u32 {
+    (rate + 0.5f32).to_u32()
+}
+
+fn musical_position(sample: u64, rate: f32) -> (u32, f32) {
+    // Demo tempo is 120 bpm (2 beats per second, 4/4).
+    let beats: f32 = sample.to_f32() / rate * 2.0f32
+    let bar_f: f32 = std.f32.floor(beats / 4.0f32)
+    let bar: u32 = bar_f.to_u32()
+    let beat: f32 = beats - bar_f * 4.0f32
+    (bar, beat)
+}
+
+fn render_variant(
+    out_dir: str,
+    dry: bool,
+    rate: f32,
+    header_rate: u32,
+) -> () needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let chord_frames: u64 = (rate * CHORD_SECONDS).to_u64()
+    let lead_frames: u64 = (rate * RELEASE_LEAD_SECONDS).to_u64()
+    let hold_frames: u64 = if chord_frames > lead_frames + 1u64 { chord_frames - lead_frames } else { 1u64 }
+    let tail_frames: u64 = (rate * TAIL_SECONDS).to_u64()
+    let fade_frames: u64 = (rate * FADE_SECONDS).to_u64()
+    let total_frames: u64 = chord_frames * 4u64 + tail_frames
+
+    let engine = sound.Engine.new()
+    engine.init(sound.Config { sample_rate: rate, repeatable: true, seed: DEMO_SEED })
+    engine.set_dry(dry)
+
+    let _ = engine.push_event(sound.Event.clock(0u64, 0u32, 0.0f32, 120.0f32))
+    for c in 0..4u64 {
+        let on_at: u64 = c * chord_frames
+        let off_at: u64 = on_at + hold_frames
+        let on_pos: (u32, f32) = musical_position(on_at, rate)
+        let off_pos: (u32, f32) = musical_position(off_at, rate)
+        for j in 0..5u64 {
+            let note: u8 = CHORDS[c * 5u64 + j]
+            let _ = engine.push_event(sound.Event.note_on(on_at, on_pos.0, on_pos.1, note))
+            let _ = engine.push_event(sound.Event.note_off(off_at, off_pos.0, off_pos.1, note))
+        }
+    }
+
+    let out_bytes = std.bytes.Bytes.with_capacity(WAV_HEADER_BYTES + total_frames * 4u64)
+    append_wav_header(mut out_bytes, header_rate, total_frames)
+    let accum: MetricsAccum = MetricsAccum.new()
+
+    let left: [f32; 256] = [0.0f32; 256]
+    let right: [f32; 256] = [0.0f32; 256]
+    let written: u64 = 0u64
+    while written < total_frames {
+        let n: u64 = engine.render(mut left, mut right)
+        for i in 0..n {
+            if written < total_frames {
+                let remaining: u64 = total_frames - written
+                let gain: f32 = if remaining < fade_frames {
+                    remaining.to_f32() / fade_frames.to_f32()
+                } else {
+                    1.0f32
+                }
+                let l: f32 = left[i] * gain
+                let r: f32 = right[i] * gain
+                push_stereo_frame(mut out_bytes, l, r)
+                accum.add(l, r)
+                written += 1u64
+            }
+        }
+    }
+
+    let filename: str = if dry {
+        "pad_four_chords_${header_rate}_dry.wav"
+    } else {
+        "pad_four_chords_${header_rate}.wav"
+    }
+    let path: str = "${out_dir}/${filename}"
+    std.sys.Fs.write_atomic(path, out_bytes.view_of())?
+
+    let m: Metrics = accum.finish(rate)
+    let silent_pct: f32 = if m.frames > 0u64 {
+        (m.non_silent_frames.to_f32() / m.frames.to_f32()) * 100.0f32
+    } else {
+        0.0f32
+    }
+    let kind: str = if dry { "dry bypass" } else { "wet (chorus+tape+reverb)" }
+    std.sys.Stdio.eprintln("rendered: ${path}")
+    std.sys.Stdio.eprintln("  mode=${kind} engine_rate=${rate}Hz wav_header_rate=${header_rate}Hz frames=${m.frames} duration=${m.duration_s}s")
+    std.sys.Stdio.eprintln("  peak=${m.peak} (${db_fs(m.peak)} dBFS) rms=${m.rms} (${db_fs(m.rms)} dBFS) rms_l=${m.rms_l} rms_r=${m.rms_r}")
+    std.sys.Stdio.eprintln("  stereo_diff_rms=${m.stereo_diff_rms} stereo_width=${m.stereo_width} non_silent=${m.non_silent_frames}/${m.frames} (${silent_pct}%)")
+    ()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let out_dir: str = "build/sound"
+        let rate: f32 = 44100.0f32
+        let i: u64 = 0u64
+        let n: u64 = args.len()
+        while i < n {
+            let a: str = args[i]
+            if a == "--help" || a == "-h" {
+                std.sys.Stdio.eprintln(USAGE)
+                return 0u8
+            } else if a == "--out" || a.starts_with("--out=") {
+                if a == "--out" {
+                    if i + 1u64 >= n {
+                        std.sys.Stdio.eprintln("sound_render: --out needs a directory")
+                        return 2u8
+                    }
+                    i += 1u64
+                    out_dir = args[i].clone()
+                } else {
+                    out_dir = a[6..a.len()].clone()
+                }
+            } else if a == "--rate" || a.starts_with("--rate=") {
+                let raw: str = ""
+                if a == "--rate" {
+                    if i + 1u64 >= n {
+                        std.sys.Stdio.eprintln("sound_render: --rate needs 44100 or 44117.6")
+                        return 2u8
+                    }
+                    i += 1u64
+                    raw = args[i]
+                } else {
+                    raw = a[7..a.len()]
+                }
+                if parse_rate(raw) is .Some(r) {
+                    rate = r
+                } else {
+                    std.sys.Stdio.eprintln("sound_render: unknown rate '$raw' (use 44100 or 44117.6)")
+                    return 2u8
+                }
+            } else {
+                std.sys.Stdio.eprintln("sound_render: unknown option '$a'")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            }
+            i += 1u64
+        }
+        let header_rate: u32 = header_rate_of(rate)
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("sound_render: cannot create output directory '${out_dir}'")
+            return 2u8
+        } }
+        try {
+            render_variant(out_dir, false, rate, header_rate)?
+            render_variant(out_dir, true, rate, header_rate)?
+        } catch { e => {
+            std.sys.Stdio.eprintln("sound_render: write failed: $e")
+            return 2u8
+        } }
+        0u8
+    }
+}

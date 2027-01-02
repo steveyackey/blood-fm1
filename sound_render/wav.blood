@@ -1,0 +1,128 @@
+// 16-bit stereo PCM WAV writer and render metrics (pure helpers).
+
+namespace sound_render
+
+pub const WAV_HEADER_BYTES: u64 = 44u64
+
+fn clamp_unit(x: f32) -> f32 {
+    if x < -1.0f32 { -1.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+}
+
+fn abs_f32(x: f32) -> f32 {
+    if x < 0.0f32 { -x } else { x }
+}
+
+/// Convert a bounded float sample to signed 16-bit PCM stored in u16 bits.
+pub fn pcm16(x: f32) -> u16 {
+    let q: i32 = std.f32.round(clamp_unit(x) * 32767.0f32).to_i32()
+    if q < 0 {
+        (q + 65536).to_u32().to_u16()
+    } else {
+        q.to_u32().to_u16()
+    }
+}
+
+/// Append a canonical 44-byte RIFF/WAVE/fmt/data header for PCM16 stereo.
+pub fn append_wav_header(mut out: std.bytes.Bytes, sample_rate: u32, frames: u64) {
+    let channels: u16 = 2u16
+    let bits: u16 = 16u16
+    let data_bytes: u32 = (frames * 4u64).to_u32()
+    out.push_bytes([
+        0x52u8, 0x49u8, 0x46u8, 0x46u8, // "RIFF"
+    ])
+    out.push_u32_le(36u32 + data_bytes)
+    out.push_bytes([
+        0x57u8, 0x41u8, 0x56u8, 0x45u8, // "WAVE"
+        0x66u8, 0x6Du8, 0x74u8, 0x20u8, // "fmt "
+    ])
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16) // PCM
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * 4u32) // byte rate
+    out.push_u16_le(4u16) // block align
+    out.push_u16_le(bits)
+    out.push_bytes([
+        0x64u8, 0x61u8, 0x74u8, 0x61u8, // "data"
+    ])
+    out.push_u32_le(data_bytes)
+}
+
+pub fn push_stereo_frame(mut out: std.bytes.Bytes, l: f32, r: f32) {
+    out.push_u16_le(pcm16(l))
+    out.push_u16_le(pcm16(r))
+}
+
+@derive(Copy)
+pub struct Metrics {
+    pub frames: u64
+    pub peak: f32
+    pub rms_l: f32
+    pub rms_r: f32
+    pub rms: f32
+    pub stereo_diff_rms: f32
+    pub stereo_width: f32
+    pub non_silent_frames: u64
+    pub duration_s: f32
+}
+
+@derive(Copy)
+pub struct MetricsAccum {
+    pub frames: u64
+    pub peak: f32
+    pub sumsq_l: f32
+    pub sumsq_r: f32
+    pub sumsq_diff: f32
+    pub active: u64
+}
+
+pub fn MetricsAccum.new() -> MetricsAccum {
+    MetricsAccum {
+        frames: 0u64
+        peak: 0.0f32
+        sumsq_l: 0.0f32
+        sumsq_r: 0.0f32
+        sumsq_diff: 0.0f32
+        active: 0u64
+    }
+}
+
+pub fn MetricsAccum.add(mut m: MetricsAccum, l: f32, r: f32) {
+    m.frames += 1u64
+    let al: f32 = abs_f32(l)
+    let ar: f32 = abs_f32(r)
+    if al > m.peak { m.peak = al }
+    if ar > m.peak { m.peak = ar }
+    m.sumsq_l += l * l
+    m.sumsq_r += r * r
+    let d: f32 = l - r
+    m.sumsq_diff += d * d
+    if al > 0.00001f32 || ar > 0.00001f32 {
+        m.active += 1u64
+    }
+}
+
+pub fn MetricsAccum.finish(m: MetricsAccum, sample_rate: f32) -> Metrics {
+    let denom: f32 = if m.frames > 0u64 { m.frames.to_f32() } else { 1.0f32 }
+    let rms_l: f32 = std.f32.sqrt(m.sumsq_l / denom)
+    let rms_r: f32 = std.f32.sqrt(m.sumsq_r / denom)
+    let rms: f32 = std.f32.sqrt((m.sumsq_l + m.sumsq_r) / (2.0f32 * denom))
+    let diff: f32 = std.f32.sqrt(m.sumsq_diff / denom)
+    let width: f32 = if rms > 0.0000001f32 { diff / rms } else { 0.0f32 }
+    Metrics {
+        frames: m.frames
+        peak: m.peak
+        rms_l: rms_l
+        rms_r: rms_r
+        rms: rms
+        stereo_diff_rms: diff
+        stereo_width: width
+        non_silent_frames: m.active
+        duration_s: m.frames.to_f32() / sample_rate
+    }
+}
+
+/// Decibel conversion with a -120 dB floor for silence.
+pub fn db_fs(x: f32) -> f32 {
+    if x <= 0.000001f32 { -120.0f32 } else { 20.0f32 * std.f32.log10(x) }
+}
