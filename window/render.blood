@@ -45,6 +45,12 @@ pub struct WindowState {
     pub overlay: OverlayMode
     pub overlay_lines: Vec<str>
     pub status: str
+    pub audio_enabled: bool
+    pub audio_rate: u32
+    pub audio_state: u32
+    pub audio_queued: u64
+    pub audio_underruns: u64
+    pub audio_overruns: u64
 }
 
 // ---- canvas primitives (coordinates in logical points) --------------------

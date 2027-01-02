@@ -284,6 +284,12 @@ priv fn test_state(move m: emulator.Machine) -> WindowState {
         overlay: OverlayMode.Hidden
         overlay_lines: Vec.new<str>()
         status: "idle"
+        audio_enabled: false
+        audio_rate: AUDIO_DEFAULT_RATE
+        audio_state: AUDIO_STATE_OFF
+        audio_queued: 0u64
+        audio_underruns: 0u64
+        audio_overruns: 0u64
     }
 }
 

@@ -6,7 +6,7 @@
 
 namespace window
 
-pub const USAGE: str = "FM-1 Emulator window (Blood ui)\nusage: fm1-window [options] [FILE]\n  FILE                 .fwsc package or raw binary to open into a session\n  --session NAME       session name under .fm1 (default: existing single session, or default)\n  --root DIR           session root directory (default .fm1)\n  --raw                load FILE as a raw binary\n  --entry HEX          entry address for --raw (default 0x02000120)\n  --asset PATH         base panel PNG (default docs/emulator/ui/panel.png, 2000x1240)\n  --speed F            real-time cap multiplier (default 1.0; 0.25 on a slow host)\n  --steps N            fixed instruction budget per frame (no wall-clock pacing)\n  --size WxH           initial window size in points (default 1000x620)\n  --frames N           run N frames and exit (for smoke tests)\n  --screenshot PATH    with --frames, capture the last frame to PATH\n  --no-save            do not write the session state back on exit\n  --help               show this help\n\nKeys: Esc quit, Space pause/resume, A save session, P power toggle;\n      Z S X D C V G B H N J M , L . ; / Q 2 W 3 E R 5 T 6 Y play notes.\nMouse: click/hold keys and buttons, drag encoders vertically (14 units/step),\n       drag MASTER rotary (10-bit ADC), click power switch to toggle power."
+pub const USAGE: str = "FM-1 Emulator window (Blood ui)\nusage: fm1-window [options] [FILE]\n  FILE                 .fwsc package or raw binary to open into a session\n  --session NAME       session name under .fm1 (default: existing single session, or default)\n  --root DIR           session root directory (default .fm1)\n  --raw                load FILE as a raw binary\n  --entry HEX          entry address for --raw (default 0x02000120)\n  --asset PATH         base panel PNG (default docs/emulator/ui/panel.png, 2000x1240)\n  --speed F            real-time cap multiplier (default 1.0; 0.25 on a slow host)\n  --steps N            fixed instruction budget per frame (no wall-clock pacing)\n  --size WxH           initial window size in points (default 1000x620)\n  --frames N           run N frames and exit (for smoke tests)\n  --screenshot PATH    with --frames, capture the last frame to PATH\n  --audio              play live audio through the default output (default on)\n  --no-audio           disable live audio output\n  --audio-rate N       audio device/client rate in Hz (default 44100, 8000..192000)\n  --no-save            do not write the session state back on exit\n  --help               show this help\n\nKeys: Esc quit, Space pause/resume, A save session, P power toggle;\n      Z S X D C V G B H N J M , L . ; / Q 2 W 3 E R 5 T 6 Y play notes.\nMouse: click/hold keys and buttons, drag encoders vertically (14 units/step),\n       drag MASTER rotary (10-bit ADC), click power switch to toggle power."
 
 struct Options {
     root: str = ".fm1"
@@ -21,6 +21,8 @@ struct Options {
     frames: u64 = 0u64
     screenshot: str = ""
     no_save: bool = false
+    audio: bool = true
+    audio_rate: u32 = AUDIO_DEFAULT_RATE
     overlay: OverlayMode = OverlayMode.Hidden
     win_w: f32 = 1000.0f32
     win_h: f32 = 620.0f32
@@ -45,6 +47,8 @@ fn parse_args(args: [str]) -> ParseResult {
     let frames: u64 = 0u64
     let screenshot: str = ""
     let no_save: bool = false
+    let audio: bool = true
+    let audio_rate: u32 = AUDIO_DEFAULT_RATE
     let overlay: OverlayMode = OverlayMode.Hidden
     let win_w: f32 = 1000.0f32
     let win_h: f32 = 620.0f32
@@ -58,6 +62,22 @@ fn parse_args(args: [str]) -> ParseResult {
             raw = true
         } else if a == "--no-save" {
             no_save = true
+        } else if a == "--audio" {
+            audio = true
+        } else if a == "--no-audio" {
+            audio = false
+        } else if a == "--audio-rate" || a.starts_with("--audio-rate=") {
+            let v: str = ""
+            if a == "--audio-rate" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--audio-rate needs a rate in Hz such as 44100" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[13..a.len()] }
+            let parsed: Option<u32> = parse_audio_rate(v)
+            match parsed {
+                .Some(r) => { audio_rate = r }
+                .None => { return ParseResult.Err { message: "invalid --audio-rate '$v': expected 8000..192000" } }
+            }
         } else if a == "--overlay" || a.starts_with("--overlay=") {
             let v: str = ""
             if a == "--overlay" {
@@ -181,6 +201,8 @@ fn parse_args(args: [str]) -> ParseResult {
         frames: frames
         screenshot: screenshot.clone()
         no_save: no_save
+        audio: audio
+        audio_rate: audio_rate
         overlay: overlay
         win_w: win_w
         win_h: win_h
@@ -386,7 +408,9 @@ fn step_machine(
     wall_limit_ns: u64,
     adaptive: bool,
     exec_pcs: [u32],
-) -> (u64, bool, bool) {
+    audio_on: u8,
+    mut pcm: Vec<f32>,
+) -> (u64, bool, bool) needs { AudioOut } {
     let done: u64 = 0u64
     let halted: bool = false
     let stopped_bp: bool = false
@@ -410,6 +434,12 @@ fn step_machine(
             if m.bus.hit.found {
                 stopped_bp = true
                 break
+            }
+        }
+        if audio_on != 0u8 && m.bus.board.audio.count >= 2048u64 {
+            let _ = drain_board_audio(mut m, mut pcm)
+            if pcm.len() >= 2u64 {
+                let _ = audio_output_push(pcm.view_of())
             }
         }
         if adaptive {
@@ -559,11 +589,19 @@ fn refresh_overlay(
     let cycle: u64 = s.machine.cycle()
     let mode_label: str = state_label(StateFlags { power: s.power, paused: s.paused, halted: s.halted })
     let unk: u64 = s.machine.unknown_count()
+    let out_line: str = audio_overlay_line(
+        s.audio_state,
+        s.audio_rate,
+        s.audio_queued,
+        s.audio_underruns,
+        s.audio_overruns,
+    )
     if s.overlay is OverlayMode.Compact {
         lines.push("FM-1 DEBUG  F1/TAB = full")
         push_ovl_line(mut lines, "${mode_label} pc=${pc_sym}", 58u64)
         push_ovl_line(mut lines, "cyc=${cycle} ms=${format_cycle_ms(cycle)} rt=${s.speed_pct}%", 58u64)
         push_ovl_line(mut lines, "hash=${hash_short} bp=${bps.len()} unk=${unk} st=${s.status}", 58u64)
+        push_ovl_line(mut lines, out_line, 58u64)
         s.overlay_lines = lines
         return
     }
@@ -598,6 +636,7 @@ fn refresh_overlay(
     let halves: u64 = s.machine.bus.board.audio.halves
     let words: u64 = s.machine.bus.board.audio.total_words
     push_ovl_line(mut lines, "AUDIO pk=${format_audio_peak(peak)} drop=$dropouts halves=$halves words=$words", 68u64)
+    push_ovl_line(mut lines, out_line, 68u64)
     let lcd_frames: u64 = s.machine.bus.board.screen.frames
     let lcd_rev: u32 = s.machine.bus.board.screen.revision
     let lit: bool = s.machine.display_lit()
@@ -649,7 +688,7 @@ fn refresh_overlay(
 // ---- main -----------------------------------------------------------------
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, ui.WindowHost, AudioOut } {
         let args = std.os.args()
         let opts: Options = match parse_args(args) {
             ParseResult.Help => {
@@ -728,6 +767,19 @@ pub fn main() -> u8 {
             return 2u8
         }
         defer sh.close()
+        let audio_rc: i32 = if opts.audio { audio_output_open(opts.audio_rate) } else { 0i32 }
+        let audio_state: u32 = if !opts.audio {
+            AUDIO_STATE_OFF
+        } else if audio_rc == 0i32 {
+            AUDIO_STATE_ACTIVE
+        } else {
+            AUDIO_STATE_UNAVAILABLE
+        }
+        if opts.audio && audio_rc != 0i32 {
+            let os: i32 = audio_output_error()
+            std.sys.Stdio.eprintln("fm1-window: audio output unavailable (code $audio_rc, osstatus $os); continuing without sound")
+        }
+        defer audio_output_close()
         let panel_img: ui.ImageId = sh.upload_image(panel_px.view_of(), 2000u64, 1240u64)
         let lcd_px: Vec<u8> = Vec.filled<u8>(240u64 * 240u64 * 4u64, 0u8)
         let lcd_img: ui.ImageId = sh.upload_image(lcd_px.view_of(), 240u64, 240u64)
@@ -766,6 +818,12 @@ pub fn main() -> u8 {
             overlay: opts.overlay
             overlay_lines: Vec.new<str>()
             status: "running"
+            audio_enabled: opts.audio
+            audio_rate: opts.audio_rate
+            audio_state: audio_state
+            audio_queued: 0u64
+            audio_underruns: 0u64
+            audio_overruns: 0u64
         }
         let cache: cpu.DecodeCache = cpu.DecodeCache.new()
         sync_session_watches(mut state.machine, meta.breakpoints.view_of())
@@ -774,6 +832,7 @@ pub fn main() -> u8 {
         let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(64u64, opts.win_w, opts.win_h)
         let empty_ev: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
         let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+        let pcm: Vec<f32> = Vec.with_capacity<f32>(16384u64)
 
         update_lcd(mut sh, mut state)
         scene.invalidate()
@@ -986,7 +1045,8 @@ pub fn main() -> u8 {
             }
             if !state.paused && state.power && !state.halted && target > 0u64 {
                 let t_before: u64 = std.perf.now_ns()
-                let res: (u64, bool, bool) = step_machine(mut state.machine, mut cache, target, wall_limit_ns, adaptive, exec_pcs.view_of())
+                let audio_on: u8 = if opts.audio && audio_rc == 0i32 { 1u8 } else { 0u8 }
+                let res: (u64, bool, bool) = step_machine(mut state.machine, mut cache, target, wall_limit_ns, adaptive, exec_pcs.view_of(), audio_on, mut pcm)
                 let ran: u64 = res.0
                 if res.1 {
                     state.halted = true
@@ -1019,6 +1079,17 @@ pub fn main() -> u8 {
             }
             let cyc_now: u64 = state.machine.cycle()
             state.leds = state.machine.bus.board.led_take(cyc_now)
+            if opts.audio && audio_rc == 0i32 {
+                let _drained: u64 = drain_board_audio(mut state.machine, mut pcm)
+                if pcm.len() >= 2u64 {
+                    let _accepted: u64 = audio_output_push(pcm.view_of())
+                }
+                let astats: AudioStats = audio_output_stats()
+                state.audio_state = audio_output_state()
+                state.audio_queued = astats.queued
+                state.audio_underruns = astats.underruns
+                state.audio_overruns = astats.overruns
+            }
             update_lcd(mut sh, mut state)
             refresh_overlay(mut state, meta.symbols.view_of(), meta.breakpoints.view_of(), hash_short)
 

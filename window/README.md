@@ -19,15 +19,54 @@ Options: `--root DIR` (default `.fm1`), `--asset PATH` (panel PNG, default
 cap multiplier, default 1.0), `--steps N` (fixed instructions per frame, no
 wall-clock pacing), `--size WxH` (default 1000x620), `--frames N` +
 `--screenshot PATH` (smoke test, exit after N frames), `--overlay MODE`
-(start with the overlay `hidden` (default), `compact` or `full`), `--no-save`
-(do not write the session back), `--help`.
+(start with the overlay `hidden` (default), `compact` or `full`), `--audio`
+(live audio output, default on), `--no-audio` (disable audio output),
+`--audio-rate N` (audio client rate in Hz, default 44100, 8000..192000),
+`--no-save` (do not write the session back), `--help`.
 
 The session lock is held for the whole run (live play); state is saved
 atomically on exit and appended to the session log as `op=window`.
 
+## Live audio
+
+The window plays the board's emulated stereo audio through macOS CoreAudio
+(default-output `AudioUnit`) on a best-effort basis; audio is on by default and
+a failure to open an output device prints a warning to stderr and continues
+without sound.
+
+- **Board stream:** ALNK0 halves land in `board.Audio` as 32-bit words holding
+  interleaved 24-bit signed L/R samples at 24 MHz / 544 (~44,117.647 Hz).
+  Each frame after stepping, `window/audio.blood` drains complete L/R pairs
+  from that ring into a reusable f32 buffer (normalized by 2^23), leaving an
+  odd trailing word until its partner arrives, and pushes the frames through
+  the C shim without blocking.
+- **C shim (`platform/audio_mac.c`):** a 32,768-stereo-frame (~0.74 s) lock-free
+  SPSC ring between the UI producer and the CoreAudio render callback. The
+  callback linearly interpolates from the 44,117.647 Hz board rate to the
+  requested client rate (default 44,100 Hz; `--audio-rate` selects another
+  8,000..192,000 Hz client rate, and the AudioUnit converts to hardware). No
+  locks, allocation, or Blood calls run on the audio thread. Entry points:
+  `fm1_audio_open(rate)`, `fm1_audio_close()`, `fm1_audio_push(samples, len,
+  frames)`, and `fm1_audio_{active,rate,queued,underruns,overruns,last_error}()`.
+  On non-Apple hosts the shim compiles as a stub whose open returns
+  unavailable.
+- **Pacing and counters:** emitted samples always play at the fixed board
+  sample rate, independent of the emulator's real-time ratio. At `--speed 1`
+  the queue stays small; if the emulator runs faster than real time (for
+  example `--speed 2` or fixed `--steps`) the ring fills and drops the newest
+  frames, counted as overruns. If the emulator runs slower, or is paused/power
+  off, the callback outputs silence and increments underruns once per
+  starvation episode after audio has played. `queued` is the current stereo
+  frame backlog in the C ring. Latency is roughly the AudioUnit buffer (about
+  10 ms) plus the queued backlog.
+- **Overlay:** compact and full overlays add `OUT <state> rate=<hz> q=<frames>
+  ur=<underruns> ov=<overruns>` (state is `active`, `unavailable` or `off`)
+  next to the existing board `AUDIO pk=... drop=... halves=... words=...`
+  line. Audio is stopped and the device is disposed on exit.
+
 ### Nix / devshell note
 
-- `blood check`, `blood lint` (0 findings), and `blood test window` (20 tests)
+- `blood check`, `blood lint` (0 findings), and `blood test window` (27 tests)
   pass inside `nix develop` with Nix's LLVM 22 clang;
   `blood build window.main -o /tmp/fm1-window` works there directly (no
   `BLOOD_CC` override is needed). (If another workspace member is mid-edit and
@@ -103,9 +142,11 @@ atomically on exit and appended to the session log as `op=window`.
   `ui` group, entirely to the right of the LCD glass (design x >= 620), so the
   compact/full panels never cover the screen. Compact (right-top strip) shows
   state, PC, cycles/ms, real-time %, short state hash, breakpoint count,
-  unknown-access count and last status. Full (right side) adds flags, SP/SSP/USP,
+  unknown-access count, last status and audio output state/queue/underruns/
+  overruns. Full (right side) adds flags, SP/SSP/USP,
   core 1 status/fault, USB attached/configured/failed, audio peak/dropouts/
-  halves/words, LCD frame/revision, unknown first access, r0..r15, five
+  halves/words and output state/rate/queue/underruns/overruns, LCD
+  frame/revision, unknown first access, r0..r15, five
   disassembly instructions from the current PC (with ELF symbols when the
   session has them), 32 bytes around PC and 32 around SP. Lines refresh every
   frame; the canonical state hash is recomputed at ~4 Hz because it serialises
@@ -119,21 +160,24 @@ matrix feeding, encoder drag clicks, MASTER ADC, power switch/LED, LED duty
 overlays, knob rotation, hover/pressed visuals, session open/load/lock/save
 (with exit save), keyboard note map, debug overlays (hidden/compact/full with
 `--overlay`), step/reload/save/breakpoint controls, exec breakpoint stopping
-and read/write watchpoints, `--frames`/`--screenshot` smoke test, pure tests
-for geometry, hit testing, scaling, LED mapping, ADC, encoder steps, LCD
-extraction, pointer/key input, note mapping, overlay key/rect logic, state
-formatting and breakpoint toggling.
+and read/write watchpoints, `--frames`/`--screenshot` smoke test, live
+CoreAudio stereo audio output with resampling and queue/underrun/overrun
+visibility (`--audio`, `--no-audio`, `--audio-rate`), pure tests for geometry,
+hit testing, scaling, LED mapping, ADC, encoder steps, LCD extraction,
+pointer/key input, note mapping, overlay key/rect logic, state formatting,
+breakpoint toggling and audio sample conversion/ring draining/resampling
+math.
 
-Missing / later: audio output (dropouts/frames/peak are shown but not played),
-MIDI input, real-time audio pacing, trace/exception-log and rewind UI, true
-source-level single-step/step-over across calls (F5/F6 are single-unit steps),
-multi-touch chords (single pointer capture), editable keymap file, user skin
-selection (asset path works), periodic checkpoint saves (state is saved on
-exit, `A`/`F8`, and reloaded with `F7` from the on-disk state), and LED glow is
-a simple quad tint rather than Gaussian blur. Breakpoint edits write
-`session.json` immediately; watchpoint hits stop after the accessing
-instruction, and F9 only toggles `exec` breakpoints (use `fm1 breakpoint` for
-read/write specs).
+Missing / later: MIDI input, system volume or output-device selection (uses
+the macOS default output), recording/export from the window, trace/exception-log
+and rewind UI, true source-level single-step/step-over across calls (F5/F6 are
+single-unit steps), multi-touch chords (single pointer capture), editable
+keymap file, user skin selection (asset path works), periodic checkpoint saves
+(state is saved on exit, `A`/`F8`, and reloaded with `F7` from the on-disk
+state), and LED glow is a simple quad tint rather than Gaussian blur.
+Breakpoint edits write `session.json` immediately; watchpoint hits stop after
+the accessing instruction, and F9 only toggles `exec` breakpoints (use
+`fm1 breakpoint` for read/write specs).
 
 ## Testing overlays
 
@@ -153,5 +197,10 @@ blood build window.main -o /tmp/fm1-window
   overlay key/mode/rect helpers, debug text formatters and breakpoint toggle.
 - `render.blood`: `WindowState`, `draw`, canvas painters and the text overlay.
 - `main.blood`: CLI, session load/save, event loop, stepping, input handling,
-  overlay updates, reload and breakpoint run control.
+  audio draining/pushing, overlay updates, reload and breakpoint run control.
+- `audio.blood`: audio FFI service binding, sample normalization, board ring
+  draining, rate parsing, resample ratio and overlay formatting helpers.
+- `platform/audio_mac.c`: CoreAudio AudioUnit shim with a lock-free SPSC
+  stereo ring, linear resampler and stats (portable stub on non-Apple hosts).
 - `layout_tests.blood`: 20 pure/headless tests.
+- `audio_tests.blood`: 7 pure audio helper/ring tests.

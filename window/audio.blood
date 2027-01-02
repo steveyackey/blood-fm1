@@ -1,0 +1,170 @@
+// Live audio output for the FM-1 window.
+//
+// The C shim (platform/audio_mac.c) owns a lock-free SPSC ring of stereo f32
+// frames and a CoreAudio default-output AudioUnit. Blood drains the board's
+// 24-bit stereo words, converts them to f32 frames, and pushes them without
+// blocking; the real-time callback resamples from the board rate to the
+// chosen device-friendly rate (default 44100 Hz).
+
+namespace window
+
+pub const AUDIO_BOARD_RATE_NUM: f64 = 24000000.0f64
+pub const AUDIO_BOARD_RATE_DEN: f64 = 544.0f64
+pub const AUDIO_RATE_NUM: u64 = 24000000u64
+pub const AUDIO_RATE_DEN: u64 = 544u64
+pub const AUDIO_DEFAULT_RATE: u32 = 44100u32
+pub const AUDIO_MIN_RATE: u32 = 8000u32
+pub const AUDIO_MAX_RATE: u32 = 192000u32
+
+pub const AUDIO_STATE_OFF: u32 = 0u32
+pub const AUDIO_STATE_ACTIVE: u32 = 1u32
+pub const AUDIO_STATE_UNAVAILABLE: u32 = 2u32
+
+extern service AudioOut {
+    fn open(rate_hz: u32) -> i32 = "fm1_audio_open"
+    fn close() = "fm1_audio_close"
+    fn push(samples: [f32], frame_count: u64) -> u64 = "fm1_audio_push"
+    fn active() -> u32 = "fm1_audio_active"
+    fn rate() -> u32 = "fm1_audio_rate"
+    fn queued() -> u64 = "fm1_audio_queued"
+    fn underruns() -> u64 = "fm1_audio_underruns"
+    fn overruns() -> u64 = "fm1_audio_overruns"
+    fn last_error() -> i32 = "fm1_audio_last_error"
+}
+
+/// Normalize one 24-bit signed board sample (low bits of a 32-bit word) to
+/// f32 in [-1, 1).
+pub fn audio_word_to_f32(word: u32) -> f32 {
+    let s: i32 = board.sign_extend24(word)
+    s.to_f32() / 8388608.0f32
+}
+
+/// Number of complete stereo frames in a word count (L, R interleaved).
+pub fn audio_pair_count(words: u64) -> u64 {
+    words / 2u64
+}
+
+/// Source (board rate) frames consumed per output frame at `device_rate`.
+pub fn audio_resample_ratio(device_rate: u32) -> f64 {
+    if device_rate == 0u32 {
+        return 0.0f64
+    }
+    (AUDIO_BOARD_RATE_NUM / AUDIO_BOARD_RATE_DEN) / device_rate.to_f64()
+}
+
+/// Parse and range-check an `--audio-rate` value.
+pub fn parse_audio_rate(v: str) -> Option<u32> {
+    let parsed: Option<u64> = emulator.parse_u64_dec(v)
+    if parsed is .Some(n) {
+        if n >= AUDIO_MIN_RATE.to_u64() && n <= AUDIO_MAX_RATE.to_u64() {
+            return .Some(n.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn audio_state_label(state: u32) -> str {
+    if state == AUDIO_STATE_ACTIVE {
+        "active"
+    } else if state == AUDIO_STATE_UNAVAILABLE {
+        "unavailable"
+    } else {
+        "off"
+    }
+}
+
+/// One-line audio output status for the debug overlay.
+pub fn audio_overlay_line(
+    state: u32,
+    rate: u32,
+    queued: u64,
+    underruns: u64,
+    overruns: u64,
+) -> str {
+    "OUT ${audio_state_label(state)} rate=$rate q=$queued ur=$underruns ov=$overruns"
+}
+
+/// Drain complete stereo frames from a board audio ring into `pcm`
+/// (interleaved L, R f32). An odd trailing word stays in the ring until its
+/// partner arrives. Returns the number of frames drained.
+pub fn drain_audio_ring(mut a: board.Audio, mut pcm: Vec<f32>) -> u64 {
+    pcm.clear()
+    let count: u64 = a.count
+    let pairs: u64 = audio_pair_count(count)
+    if pairs == 0u64 {
+        return 0u64
+    }
+    let cap: u64 = a.capacity
+    let idx: u64 = a.head
+    let i: u64 = 0u64
+    while i < pairs {
+        let wl: u32 = a.ring[idx]
+        idx += 1u64
+        if idx >= cap {
+            idx = 0u64
+        }
+        let wr: u32 = a.ring[idx]
+        idx += 1u64
+        if idx >= cap {
+            idx = 0u64
+        }
+        pcm.push(audio_word_to_f32(wl))
+        pcm.push(audio_word_to_f32(wr))
+        i += 1u64
+    }
+    a.head = idx
+    a.count = count - pairs * 2u64
+    pairs
+}
+
+/// Drain complete stereo frames from the machine's board audio ring.
+pub fn drain_board_audio(mut m: emulator.Machine, mut pcm: Vec<f32>) -> u64 {
+    drain_audio_ring(mut m.bus.board.audio, mut pcm)
+}
+
+pub fn audio_output_open(rate: u32) -> i32 needs { AudioOut } {
+    let ratio: f64 = audio_resample_ratio(rate)
+    if ratio <= 0.0f64 {
+        return -2i32
+    }
+    AudioOut.open(rate)
+}
+
+pub fn audio_output_close() needs { AudioOut } {
+    AudioOut.close()
+}
+
+pub fn audio_output_push(pcm: [f32]) -> u64 needs { AudioOut } {
+    let frames: u64 = audio_pair_count(pcm.len())
+    if frames == 0u64 {
+        return 0u64
+    }
+    AudioOut.push(pcm, frames)
+}
+
+pub fn audio_output_state() -> u32 needs { AudioOut } {
+    if AudioOut.active() != 0u32 {
+        AUDIO_STATE_ACTIVE
+    } else {
+        AUDIO_STATE_UNAVAILABLE
+    }
+}
+
+pub fn audio_output_error() -> i32 needs { AudioOut } {
+    AudioOut.last_error()
+}
+
+@derive(Copy)
+pub struct AudioStats {
+    pub queued: u64
+    pub underruns: u64
+    pub overruns: u64
+}
+
+pub fn audio_output_stats() -> AudioStats needs { AudioOut } {
+    AudioStats {
+        queued: AudioOut.queued()
+        underruns: AudioOut.underruns()
+        overruns: AudioOut.overruns()
+    }
+}

@@ -3,6 +3,16 @@ Package {
     version: "0.1.0"
     entry: "window.main"
     caps: [.Env, .Fs, .Process, .Stdio, .Clock]
+    ffi: Ffi {
+        symbols: ["fm1_audio_*"]
+        common: Link {
+            c_sources: ["platform/audio_mac.c"]
+            c_flags: ["-std=c11"]
+        }
+        macos: Link {
+            frameworks: ["AudioToolbox", "CoreAudio", "AudioUnit"]
+        }
+    }
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "emulator", caps: [.Env, .Fs, .Process, .Stdio] }
