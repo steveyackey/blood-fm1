@@ -290,6 +290,15 @@ priv fn test_state(move m: emulator.Machine) -> WindowState {
         audio_queued: 0u64
         audio_underruns: 0u64
         audio_overruns: 0u64
+        midi_enabled: false
+        midi_state: MIDI_STATE_OFF
+        midi_sources: 0u32
+        midi_source_gen: 0u32
+        midi_source_names: Vec.new<str>()
+        midi_parse: midi_parse_state_new()
+        midi_stats: midi_stats_new()
+        midi_overflow: 0u64
+        midi_idle_ms: MIDI_IDLE_NEVER
     }
 }
 

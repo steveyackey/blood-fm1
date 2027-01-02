@@ -441,7 +441,7 @@ pub fn overlay_from_name(name: str) -> Option<OverlayMode> {
 pub fn overlay_rect(mode: OverlayMode) -> (f32, f32, f32, f32) {
     match mode {
         OverlayMode.Hidden => (0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        OverlayMode.Compact => (680.0f32, 8.0f32, 312.0f32, 68.0f32),
+        OverlayMode.Compact => (680.0f32, 8.0f32, 312.0f32, 80.0f32),
         OverlayMode.Full => (620.0f32, 8.0f32, 372.0f32, 604.0f32),
     }
 }

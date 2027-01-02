@@ -51,6 +51,15 @@ pub struct WindowState {
     pub audio_queued: u64
     pub audio_underruns: u64
     pub audio_overruns: u64
+    pub midi_enabled: bool
+    pub midi_state: u32
+    pub midi_sources: u32
+    pub midi_source_gen: u32
+    pub midi_source_names: Vec<str>
+    pub midi_parse: MidiParseState
+    pub midi_stats: MidiStats
+    pub midi_overflow: u64
+    pub midi_idle_ms: u64
 }
 
 // ---- canvas primitives (coordinates in logical points) --------------------

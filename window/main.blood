@@ -6,7 +6,7 @@
 
 namespace window
 
-pub const USAGE: str = "FM-1 Emulator window (Blood ui)\nusage: fm1-window [options] [FILE]\n  FILE                 .fwsc package or raw binary to open into a session\n  --session NAME       session name under .fm1 (default: existing single session, or default)\n  --root DIR           session root directory (default .fm1)\n  --raw                load FILE as a raw binary\n  --entry HEX          entry address for --raw (default 0x02000120)\n  --asset PATH         base panel PNG (default docs/emulator/ui/panel.png, 2000x1240)\n  --speed F            real-time cap multiplier (default 1.0; 0.25 on a slow host)\n  --steps N            fixed instruction budget per frame (no wall-clock pacing)\n  --size WxH           initial window size in points (default 1000x620)\n  --frames N           run N frames and exit (for smoke tests)\n  --screenshot PATH    with --frames, capture the last frame to PATH\n  --audio              play live audio through the default output (default on)\n  --no-audio           disable live audio output\n  --audio-rate N       audio device/client rate in Hz (default 44100, 8000..192000)\n  --no-save            do not write the session state back on exit\n  --help               show this help\n\nKeys: Esc quit, Space pause/resume, A save session, P power toggle;\n      Z S X D C V G B H N J M , L . ; / Q 2 W 3 E R 5 T 6 Y play notes.\nMouse: click/hold keys and buttons, drag encoders vertically (14 units/step),\n       drag MASTER rotary (10-bit ADC), click power switch to toggle power."
+pub const USAGE: str = "FM-1 Emulator window (Blood ui)\nusage: fm1-window [options] [FILE]\n  FILE                 .fwsc package or raw binary to open into a session\n  --session NAME       session name under .fm1 (default: existing single session, or default)\n  --root DIR           session root directory (default .fm1)\n  --raw                load FILE as a raw binary\n  --entry HEX          entry address for --raw (default 0x02000120)\n  --asset PATH         base panel PNG (default docs/emulator/ui/panel.png, 2000x1240)\n  --speed F            real-time cap multiplier (default 1.0; 0.25 on a slow host)\n  --steps N            fixed instruction budget per frame (no wall-clock pacing)\n  --size WxH           initial window size in points (default 1000x620)\n  --frames N           run N frames and exit (for smoke tests)\n  --screenshot PATH    with --frames, capture the last frame to PATH\n  --audio              play live audio through the default output (default on)\n  --no-audio           disable live audio output\n  --audio-rate N       audio device/client rate in Hz (default 44100, 8000..192000)\n  --midi               accept live CoreMIDI input into the MIDI jack (default on)\n  --no-midi            disable live MIDI input\n  --midi-list          list CoreMIDI input sources and exit\n  --no-save            do not write the session state back on exit\n  --help               show this help\n\nKeys: Esc quit, Space pause/resume, A save session, P power toggle;\n      Z S X D C V G B H N J M , L . ; / Q 2 W 3 E R 5 T 6 Y play notes.\nMouse: click/hold keys and buttons, drag encoders vertically (14 units/step),\n       drag MASTER rotary (10-bit ADC), click power switch to toggle power."
 
 struct Options {
     root: str = ".fm1"
@@ -23,6 +23,8 @@ struct Options {
     no_save: bool = false
     audio: bool = true
     audio_rate: u32 = AUDIO_DEFAULT_RATE
+    midi: bool = true
+    midi_list: bool = false
     overlay: OverlayMode = OverlayMode.Hidden
     win_w: f32 = 1000.0f32
     win_h: f32 = 620.0f32
@@ -49,6 +51,8 @@ fn parse_args(args: [str]) -> ParseResult {
     let no_save: bool = false
     let audio: bool = true
     let audio_rate: u32 = AUDIO_DEFAULT_RATE
+    let midi: bool = true
+    let midi_list: bool = false
     let overlay: OverlayMode = OverlayMode.Hidden
     let win_w: f32 = 1000.0f32
     let win_h: f32 = 620.0f32
@@ -66,6 +70,12 @@ fn parse_args(args: [str]) -> ParseResult {
             audio = true
         } else if a == "--no-audio" {
             audio = false
+        } else if a == "--midi" {
+            midi = true
+        } else if a == "--no-midi" {
+            midi = false
+        } else if a == "--midi-list" {
+            midi_list = true
         } else if a == "--audio-rate" || a.starts_with("--audio-rate=") {
             let v: str = ""
             if a == "--audio-rate" {
@@ -203,6 +213,8 @@ fn parse_args(args: [str]) -> ParseResult {
         no_save: no_save
         audio: audio
         audio_rate: audio_rate
+        midi: midi
+        midi_list: midi_list
         overlay: overlay
         win_w: win_w
         win_h: win_h
@@ -596,12 +608,23 @@ fn refresh_overlay(
         s.audio_underruns,
         s.audio_overruns,
     )
+    let midi_line: str = midi_overlay_line(
+        s.midi_state,
+        s.midi_sources,
+        s.midi_stats.bytes,
+        s.midi_stats.notes_on,
+        s.midi_stats.clock,
+        s.midi_overflow,
+    )
+    let midi_last: str = midi_last_line(midi_stats_last_hex(s.midi_stats), s.midi_idle_ms)
     if s.overlay is OverlayMode.Compact {
         lines.push("FM-1 DEBUG  F1/TAB = full")
         push_ovl_line(mut lines, "${mode_label} pc=${pc_sym}", 58u64)
         push_ovl_line(mut lines, "cyc=${cycle} ms=${format_cycle_ms(cycle)} rt=${s.speed_pct}%", 58u64)
         push_ovl_line(mut lines, "hash=${hash_short} bp=${bps.len()} unk=${unk} st=${s.status}", 58u64)
         push_ovl_line(mut lines, out_line, 58u64)
+        push_ovl_line(mut lines, midi_line, 58u64)
+        push_ovl_line(mut lines, midi_last, 58u64)
         s.overlay_lines = lines
         return
     }
@@ -637,6 +660,19 @@ fn refresh_overlay(
     let words: u64 = s.machine.bus.board.audio.total_words
     push_ovl_line(mut lines, "AUDIO pk=${format_audio_peak(peak)} drop=$dropouts halves=$halves words=$words", 68u64)
     push_ovl_line(mut lines, out_line, 68u64)
+    push_ovl_line(mut lines, midi_line, 68u64)
+    push_ovl_line(mut lines, midi_last, 68u64)
+    if s.midi_state == MIDI_STATE_ACTIVE && s.midi_source_names.len() > 0u64 {
+        let show: u64 = if s.midi_source_names.len() < 6u64 { s.midi_source_names.len() } else { 6u64 }
+        let si: u64 = 0u64
+        while si < show {
+            push_ovl_line(mut lines, "  MIDI SRC $si ${s.midi_source_names[si]}", 68u64)
+            si += 1u64
+        }
+        if s.midi_source_names.len() > show {
+            push_ovl_line(mut lines, "  MIDI SRC +${s.midi_source_names.len() - show} more", 68u64)
+        }
+    }
     let lcd_frames: u64 = s.machine.bus.board.screen.frames
     let lcd_rev: u32 = s.machine.bus.board.screen.revision
     let lit: bool = s.machine.display_lit()
@@ -685,10 +721,37 @@ fn refresh_overlay(
     s.overlay_lines = lines
 }
 
+// ---- MIDI listing / stdout ------------------------------------------------
+
+fn stdout_line(s: str) -> bool needs { std.sys.Stdio } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn run_midi_list() -> u8 needs { MidiIn, std.sys.Stdio } {
+    let rc: i32 = midi_input_open()
+    if rc != 0i32 {
+        let err: i32 = midi_input_error()
+        std.sys.Stdio.eprintln("fm1-window: MIDI unavailable (code $rc, error $err)")
+        return 2u8
+    }
+    defer midi_input_close()
+    let n: u32 = midi_input_refresh()
+    let names: Vec<str> = Vec.new<str>()
+    midi_load_source_names(mut names, n)
+    let _ok: bool = stdout_line("MIDI active: $n source(s)\n")
+    let i: u64 = 0u64
+    while i < names.len() {
+        let _ok2: bool = stdout_line("  $i: ${names[i]}\n")
+        i += 1u64
+    }
+    0u8
+}
+
 // ---- main -----------------------------------------------------------------
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, AudioOut } {
+    provide { std.sys.Host, ui.WindowHost, AudioOut, MidiIn } {
         let args = std.os.args()
         let opts: Options = match parse_args(args) {
             ParseResult.Help => {
@@ -701,6 +764,9 @@ pub fn main() -> u8 {
                 return 2u8
             }
             ParseResult.Ok { opts } => opts
+        }
+        if opts.midi_list {
+            return run_midi_list()
         }
 
         // Open or resolve the session.
@@ -780,6 +846,25 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("fm1-window: audio output unavailable (code $audio_rc, osstatus $os); continuing without sound")
         }
         defer audio_output_close()
+        let midi_rc: i32 = if opts.midi { midi_input_open() } else { 0i32 }
+        let midi_state: u32 = if !opts.midi {
+            MIDI_STATE_OFF
+        } else if midi_rc == 0i32 {
+            MIDI_STATE_ACTIVE
+        } else {
+            MIDI_STATE_UNAVAILABLE
+        }
+        if opts.midi && midi_rc != 0i32 {
+            let me: i32 = midi_input_error()
+            std.sys.Stdio.eprintln("fm1-window: MIDI input unavailable (code $midi_rc, error $me); continuing without MIDI")
+        }
+        defer midi_input_close()
+        let midi_sources: u32 = if midi_state == MIDI_STATE_ACTIVE { midi_input_refresh() } else { 0u32 }
+        let midi_source_gen: u32 = if midi_state == MIDI_STATE_ACTIVE { midi_input_source_gen() } else { 0u32 }
+        let midi_names: Vec<str> = Vec.new<str>()
+        if midi_state == MIDI_STATE_ACTIVE && midi_sources > 0u32 {
+            midi_load_source_names(mut midi_names, midi_sources)
+        }
         let panel_img: ui.ImageId = sh.upload_image(panel_px.view_of(), 2000u64, 1240u64)
         let lcd_px: Vec<u8> = Vec.filled<u8>(240u64 * 240u64 * 4u64, 0u8)
         let lcd_img: ui.ImageId = sh.upload_image(lcd_px.view_of(), 240u64, 240u64)
@@ -824,6 +909,15 @@ pub fn main() -> u8 {
             audio_queued: 0u64
             audio_underruns: 0u64
             audio_overruns: 0u64
+            midi_enabled: opts.midi
+            midi_state: midi_state
+            midi_sources: midi_sources
+            midi_source_gen: midi_source_gen
+            midi_source_names: midi_names
+            midi_parse: midi_parse_state_new()
+            midi_stats: midi_stats_new()
+            midi_overflow: 0u64
+            midi_idle_ms: MIDI_IDLE_NEVER
         }
         let cache: cpu.DecodeCache = cpu.DecodeCache.new()
         sync_session_watches(mut state.machine, meta.breakpoints.view_of())
@@ -833,6 +927,7 @@ pub fn main() -> u8 {
         let empty_ev: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
         let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
         let pcm: Vec<f32> = Vec.with_capacity<f32>(16384u64)
+        let midi_buf: Vec<u8> = Vec.filled<u8>(256u64, 0u8)
 
         update_lcd(mut sh, mut state)
         scene.invalidate()
@@ -1031,6 +1126,38 @@ pub fn main() -> u8 {
             }
             if done {
                 break
+            }
+
+            // Live MIDI: rescan hotplugged sources, drain received bytes,
+            // update parser stats, and inject bytes into the UART MIDI jack
+            // as INPUT_MIDI events cycle-stamped at the current machine cycle.
+            if state.midi_state == MIDI_STATE_ACTIVE {
+                let nsrc: u32 = midi_input_refresh()
+                state.midi_sources = nsrc
+                let gen: u32 = midi_input_source_gen()
+                if gen != state.midi_source_gen {
+                    state.midi_source_gen = gen
+                    midi_load_source_names(mut state.midi_source_names, nsrc)
+                }
+                let inject: bool = state.power && !state.paused && !state.halted
+                while true {
+                    let n: u64 = midi_input_read(mut midi_buf)
+                    if n == 0u64 {
+                        break
+                    }
+                    let cyc: u64 = state.machine.cycle()
+                    let bytes: [u8] = midi_buf.view_of()[0u64..n]
+                    let _sched: u64 = midi_inject_bytes(
+                        mut state.midi_parse,
+                        mut state.midi_stats,
+                        bytes,
+                        mut state.machine,
+                        cyc,
+                        inject,
+                    )
+                }
+                state.midi_overflow = midi_input_overflow()
+                state.midi_idle_ms = midi_input_idle_ms()
             }
 
             // Wall-clock paced stepping: target guest cycles for this frame.

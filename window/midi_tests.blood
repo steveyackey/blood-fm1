@@ -1,0 +1,207 @@
+namespace window
+
+priv fn midi_msg(o: Option<MidiMessage>) -> MidiMessage {
+    match o {
+        .Some(m) => m
+        .None => {
+            assert false
+            MidiMessage {
+                kind: MidiKind.SystemCommon
+                status: 0u8
+                data1: 0u8
+                data2: 0u8
+                len: 0u8
+            }
+        }
+    }
+}
+
+priv fn midi_test_machine() -> emulator.Machine {
+    emulator.Machine.new(cpu.Cpu.boot_recorded(0u8, 0x02000120u32), chip.Chip.new(), board.Board.new())
+}
+
+test "MIDI parser decodes channel voice messages and running status" {
+    let ps: MidiParseState = midi_parse_state_new()
+    assert midi_feed_byte(mut ps, 0x90u8) is .None
+    assert midi_feed_byte(mut ps, 0x3Cu8) is .None
+    let on: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x64u8))
+    assert on.kind is MidiKind.NoteOn
+    assert on.status == 0x90u8 && on.data1 == 0x3Cu8 && on.data2 == 0x64u8 && on.len == 3u8
+    // Running status: two more notes reuse 0x90. Velocity 0 is note off.
+    assert midi_feed_byte(mut ps, 0x40u8) is .None
+    let on2: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x01u8))
+    assert on2.kind is MidiKind.NoteOn && on2.status == 0x90u8 && on2.data1 == 0x40u8
+    assert midi_feed_byte(mut ps, 0x3Cu8) is .None
+    let off: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x00u8))
+    assert off.kind is MidiKind.NoteOff && off.status == 0x90u8 && off.data2 == 0u8
+    // Control change (3 bytes).
+    assert midi_feed_byte(mut ps, 0xB0u8) is .None
+    assert midi_feed_byte(mut ps, 0x07u8) is .None
+    let cc: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x64u8))
+    assert cc.kind is MidiKind.ControlChange && cc.data1 == 0x07u8 && cc.data2 == 0x64u8
+    // Pitch bend (3 bytes, data1=LSB, data2=MSB).
+    assert midi_feed_byte(mut ps, 0xE0u8) is .None
+    assert midi_feed_byte(mut ps, 0x00u8) is .None
+    let pb: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x40u8))
+    assert pb.kind is MidiKind.PitchBend && pb.data1 == 0u8 && pb.data2 == 0x40u8
+    // Program change is 2 bytes.
+    assert midi_feed_byte(mut ps, 0xC2u8) is .None
+    let pc: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x05u8))
+    assert pc.kind is MidiKind.ProgramChange && pc.status == 0xC2u8 && pc.len == 2u8 && pc.data2 == 0u8
+    // Stray data byte with no status is ignored.
+    let ps2: MidiParseState = midi_parse_state_new()
+    assert midi_feed_byte(mut ps2, 0x3Cu8) is .None
+}
+
+test "MIDI parser handles realtime, transport, SysEx ignore and system common" {
+    let ps: MidiParseState = midi_parse_state_new()
+    assert midi_feed_byte(mut ps, 0xF0u8) is .None // SysEx start ignored
+    assert midi_feed_byte(mut ps, 0x7Eu8) is .None
+    assert midi_feed_byte(mut ps, 0x01u8) is .None
+    // Real-time clock passes through even inside SysEx.
+    let clk: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0xF8u8))
+    assert clk.kind is MidiKind.Clock && clk.len == 1u8 && clk.status == 0xF8u8
+    assert midi_feed_byte(mut ps, 0x02u8) is .None
+    assert midi_feed_byte(mut ps, 0xF7u8) is .None // EOX ends SysEx
+    // Stream resumes normally after SysEx.
+    assert midi_feed_byte(mut ps, 0x90u8) is .None
+    assert midi_feed_byte(mut ps, 0x3Cu8) is .None
+    let on: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x40u8))
+    assert on.kind is MidiKind.NoteOn
+    let start: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0xFAu8))
+    assert start.kind is MidiKind.Start
+    let cont: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0xFBu8))
+    assert cont.kind is MidiKind.Continue
+    let stop: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0xFCu8))
+    assert stop.kind is MidiKind.Stop
+    assert midi_feed_byte(mut ps, 0xFEu8) is .None // active sensing ignored
+    assert midi_feed_byte(mut ps, 0xFFu8) is .None // reset ignored
+    // System common is emitted and cancels running status.
+    assert midi_feed_byte(mut ps, 0xF1u8) is .None
+    let mtc: MidiMessage = midi_msg(midi_feed_byte(mut ps, 0x12u8))
+    assert mtc.kind is MidiKind.SystemCommon && mtc.status == 0xF1u8 && mtc.len == 2u8
+    assert midi_feed_byte(mut ps, 0x3Cu8) is .None
+    assert midi_feed_byte(mut ps, 0x40u8) is .None
+    assert midi_feed_byte(mut ps, 0xF6u8) is .Some
+}
+
+test "MIDI stats count bytes, notes, clock, transport and last message hex" {
+    let ps: MidiParseState = midi_parse_state_new()
+    let stats: MidiStats = midi_stats_new()
+    let stream: [u8; 16] = [
+        0x90u8, 0x3Cu8, 0x64u8,
+        0xB0u8, 0x07u8, 0x64u8,
+        0xE0u8, 0x00u8, 0x40u8,
+        0xF8u8, 0xF8u8,
+        0xFAu8, 0xFCu8,
+        0x80u8, 0x3Cu8, 0x00u8,
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let _m: Option<MidiMessage> = midi_ingest_byte(mut ps, mut stats, stream[i])
+        i += 1u64
+    }
+    assert stats.bytes == 16u64
+    assert stats.messages == 8u64
+    assert stats.notes_on == 1u64
+    assert stats.notes_off == 1u64
+    assert stats.cc == 1u64
+    assert stats.pitch_bend == 1u64
+    assert stats.clock == 2u64
+    assert stats.transport == 2u64
+    assert midi_stats_last_hex(stats) == "80 3c 00"
+    assert midi_stats_last_hex(midi_stats_new()) == "-"
+    assert midi_format_message_hex(0xF8u8, 0u8, 0u8, 1u8) == "f8"
+    assert midi_format_message_hex(0xC0u8, 0x05u8, 0u8, 2u8) == "c0 05"
+    assert midi_format_message_hex(0x90u8, 0x3Cu8, 0x64u8, 3u8) == "90 3c 64"
+}
+
+test "MIDI idle formatting and overlay status lines" {
+    assert midi_state_label(MIDI_STATE_OFF) == "off"
+    assert midi_state_label(MIDI_STATE_ACTIVE) == "active"
+    assert midi_state_label(MIDI_STATE_UNAVAILABLE) == "unavailable"
+    assert midi_state_label(99u32) == "off"
+    assert midi_idle_text(MIDI_IDLE_NEVER) == "never"
+    assert midi_idle_text(0u64) == "0ms"
+    assert midi_idle_text(999u64) == "999ms"
+    assert midi_idle_text(1000u64) == "1.0s"
+    assert midi_idle_text(1250u64) == "1.2s"
+    assert midi_idle_text(59999u64) == "59.9s"
+    assert midi_idle_text(60000u64) == "60s"
+    assert midi_overlay_line(MIDI_STATE_ACTIVE, 2u32, 12u64, 1u64, 4u64, 0u64) == "MIDI active src=2 rx=12 notes=1 clk=4 ovf=0"
+    assert midi_overlay_line(MIDI_STATE_UNAVAILABLE, 0u32, 0u64, 0u64, 0u64, 0u64) == "MIDI unavailable src=0 rx=0 notes=0 clk=0 ovf=0"
+    assert midi_overlay_line(MIDI_STATE_OFF, 0u32, 0u64, 0u64, 0u64, 3u64) == "MIDI off src=0 rx=0 notes=0 clk=0 ovf=3"
+    assert midi_last_line("90 3c 64", 15u64) == "MIDI last=90 3c 64 idle=15ms"
+    assert midi_last_line("", MIDI_IDLE_NEVER) == "MIDI last=- idle=never"
+    assert midi_last_line("-", 2500u64) == "MIDI last=- idle=2.5s"
+}
+
+test "MIDI byte ring drops newest messages on overflow and wraps" {
+    let ring: MidiRing = midi_ring_new(4u64)
+    assert midi_ring_push_bytes(mut ring, b"\x01\x02\x03") == true
+    assert midi_ring_used(ring) == 3u64
+    // Two bytes cannot fit; the message is dropped and counted, not split.
+    assert midi_ring_push_bytes(mut ring, b"\x04\x05") == false
+    assert ring.overflow == 1u64
+    assert midi_ring_used(ring) == 3u64
+    let out: Vec<u8> = Vec.new<u8>()
+    midi_ring_pop_bytes(mut ring, mut out, 1u64)
+    assert out.len() == 1u64 && out[0u64] == 1u8
+    assert midi_ring_used(ring) == 2u64
+    // Now two more bytes fit across the wrap boundary.
+    assert midi_ring_push_bytes(mut ring, b"\x04\x05") == true
+    midi_ring_pop_bytes(mut ring, mut out, 16u64)
+    assert out.len() == 4u64
+    assert out[0u64] == 2u8 && out[1u64] == 3u8 && out[2u64] == 4u8 && out[3u64] == 5u8
+    assert midi_ring_used(ring) == 0u64
+    midi_ring_pop_bytes(mut ring, mut out, 16u64)
+    assert out.len() == 0u64
+    assert ring.overflow == 1u64
+}
+
+test "MIDI injection schedules ordered UART MIDI events and updates stats" {
+    let ps: MidiParseState = midi_parse_state_new()
+    let stats: MidiStats = midi_stats_new()
+    let m: emulator.Machine = midi_test_machine()
+    m.bus.chip.cycles = 240000u64
+    let cyc: u64 = m.cycle()
+    assert cyc == 240000u64
+    let scheduled: u64 = midi_inject_bytes(
+        mut ps,
+        mut stats,
+        b"\x90\x3C\x64",
+        mut m,
+        cyc,
+        true,
+    )
+    assert scheduled == 3u64
+    assert stats.bytes == 3u64
+    assert stats.messages == 1u64
+    assert stats.notes_on == 1u64
+    assert m.events.len() == 3u64
+    assert m.events[0u64].kind == emulator.INPUT_MIDI
+    assert m.events[0u64].cycle == cyc && m.events[1u64].cycle == cyc && m.events[2u64].cycle == cyc
+    assert m.events[0u64].arg == 0x90u32 && m.events[1u64].arg == 0x3Cu32 && m.events[2u64].arg == 0x64u32
+    assert m.events[0u64].seq < m.events[1u64].seq && m.events[1u64].seq < m.events[2u64].seq
+    // Applying due events pushes all three bytes into the UART1 MIDI queue.
+    m.apply_due_events()
+    assert m.bus.chip.uart_q_len() == 3u64
+    assert m.events[0u64].applied && m.events[2u64].applied
+
+    // When injection is disabled (paused/power-off), stats still advance but
+    // no machine events are scheduled.
+    let ps2: MidiParseState = midi_parse_state_new()
+    let stats2: MidiStats = midi_stats_new()
+    let m2: emulator.Machine = midi_test_machine()
+    let sched2: u64 = midi_inject_bytes(
+        mut ps2,
+        mut stats2,
+        b"\xF8",
+        mut m2,
+        5u64,
+        false,
+    )
+    assert sched2 == 0u64
+    assert m2.events.len() == 0u64
+    assert stats2.bytes == 1u64 && stats2.clock == 1u64
+}

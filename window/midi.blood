@@ -1,0 +1,511 @@
+// Live MIDI input for the FM-1 window.
+//
+// The C shim (platform/midi_mac.c) opens a CoreMIDI input port, parses MIDI
+// 1.0 bytes into complete messages, and queues the raw bytes in a lock-free
+// SPSC ring. Blood drains that ring each frame, keeps pure parser/stats state
+// for the overlay, and schedules each byte into the Machine as an INPUT_MIDI
+// event at the current cycle (the UART1 MIDI jack path, same as `fm1 input
+// ...:m<hex>`). The chip's UART model then serializes the bytes at 31,250 baud.
+
+namespace window
+
+pub const MIDI_STATE_OFF: u32 = 0u32
+pub const MIDI_STATE_ACTIVE: u32 = 1u32
+pub const MIDI_STATE_UNAVAILABLE: u32 = 2u32
+pub const MIDI_IDLE_NEVER: u64 = 0xFFFFFFFFFFFFFFFFu64
+pub const MIDI_NAME_BUF_LEN: u64 = 64u64
+
+extern service MidiIn {
+    fn open() -> i32 = "fm1_midi_open"
+    fn close() = "fm1_midi_close"
+    fn active() -> u32 = "fm1_midi_active"
+    fn refresh() -> u32 = "fm1_midi_refresh"
+    fn sources() -> u32 = "fm1_midi_sources"
+    fn source_gen() -> u32 = "fm1_midi_source_gen"
+    fn source_name(index: u32, mut buf: [u8]) -> u32 = "fm1_midi_source_name"
+    fn read(mut buf: [u8]) -> u64 = "fm1_midi_read"
+    fn rx_bytes() -> u64 = "fm1_midi_rx_bytes"
+    fn rx_messages() -> u64 = "fm1_midi_rx_messages"
+    fn overflow() -> u64 = "fm1_midi_overflow"
+    fn last_activity_ms() -> u64 = "fm1_midi_last_activity_ms"
+    fn last_error() -> i32 = "fm1_midi_last_error"
+}
+
+// ---- MIDI 1.0 stream parser (pure, mirrors the C callback) ----------------
+
+@derive(Copy, Eq, Show)
+pub enum MidiKind {
+    NoteOff
+    NoteOn
+    PolyPressure
+    ControlChange
+    ProgramChange
+    ChannelPressure
+    PitchBend
+    SystemCommon
+    Clock
+    Start
+    Continue
+    Stop
+}
+
+@derive(Copy)
+pub struct MidiMessage {
+    pub kind: MidiKind
+    pub status: u8
+    pub data1: u8
+    pub data2: u8
+    pub len: u8
+}
+
+@derive(Copy)
+pub struct MidiParseState {
+    pub status: u8
+    pub want: u8
+    pub have: u8
+    pub data0: u8
+    pub data1: u8
+    pub in_sysex: bool
+}
+
+pub fn midi_parse_state_new() -> MidiParseState {
+    MidiParseState {
+        status: 0u8
+        want: 0u8
+        have: 0u8
+        data0: 0u8
+        data1: 0u8
+        in_sysex: false
+    }
+}
+
+/// Data-byte count for a channel voice or system common status byte.
+pub fn midi_status_data_len(status: u8) -> u8 {
+    if status >= 0xC0u8 && status <= 0xDFu8 {
+        return 1u8
+    }
+    if status == 0xF1u8 || status == 0xF3u8 {
+        return 1u8
+    }
+    if status == 0xF2u8 {
+        return 2u8
+    }
+    2u8
+}
+
+fn midi_classify(status: u8, data1: u8, data2: u8) -> MidiKind {
+    if status >= 0x80u8 && status <= 0x8Fu8 {
+        MidiKind.NoteOff
+    } else if status >= 0x90u8 && status <= 0x9Fu8 {
+        if data2 == 0u8 {
+            MidiKind.NoteOff
+        } else {
+            MidiKind.NoteOn
+        }
+    } else if status >= 0xA0u8 && status <= 0xAFu8 {
+        MidiKind.PolyPressure
+    } else if status >= 0xB0u8 && status <= 0xBFu8 {
+        MidiKind.ControlChange
+    } else if status >= 0xC0u8 && status <= 0xCFu8 {
+        MidiKind.ProgramChange
+    } else if status >= 0xD0u8 && status <= 0xDFu8 {
+        MidiKind.ChannelPressure
+    } else if status >= 0xE0u8 && status <= 0xEFu8 {
+        MidiKind.PitchBend
+    } else if status == 0xF8u8 {
+        MidiKind.Clock
+    } else if status == 0xFAu8 {
+        MidiKind.Start
+    } else if status == 0xFBu8 {
+        MidiKind.Continue
+    } else if status == 0xFCu8 {
+        MidiKind.Stop
+    } else {
+        MidiKind.SystemCommon
+    }
+}
+
+fn midi_one_byte(kind: MidiKind, status: u8) -> Option<MidiMessage> {
+    .Some(MidiMessage {
+        kind: kind
+        status: status
+        data1: 0u8
+        data2: 0u8
+        len: 1u8
+    })
+}
+
+/// Feed one byte of a MIDI 1.0 stream. Returns a complete message when one is
+/// finished. Real-time bytes pass through anywhere, SysEx blocks are ignored
+/// until EOX (0xF7), and running status expands to a full status + data
+/// message. Active sensing/reset and undefined status bytes are ignored.
+pub fn midi_feed_byte(mut st: MidiParseState, b: u8) -> Option<MidiMessage> {
+    if b >= 0xF8u8 {
+        if b == 0xF8u8 {
+            return midi_one_byte(MidiKind.Clock, b)
+        }
+        if b == 0xFAu8 {
+            return midi_one_byte(MidiKind.Start, b)
+        }
+        if b == 0xFBu8 {
+            return midi_one_byte(MidiKind.Continue, b)
+        }
+        if b == 0xFCu8 {
+            return midi_one_byte(MidiKind.Stop, b)
+        }
+        return .None
+    }
+    if st.in_sysex {
+        if b == 0xF7u8 {
+            st.in_sysex = false
+            st.status = 0u8
+            st.want = 0u8
+            st.have = 0u8
+        }
+        return .None
+    }
+    if (b & 0x80u8) != 0u8 {
+        if b == 0xF0u8 {
+            st.in_sysex = true
+            st.status = 0u8
+            st.want = 0u8
+            st.have = 0u8
+            return .None
+        }
+        if b == 0xF6u8 {
+            st.status = 0u8
+            st.want = 0u8
+            st.have = 0u8
+            return midi_one_byte(MidiKind.SystemCommon, b)
+        }
+        if b >= 0xF1u8 && b <= 0xF3u8 {
+            st.status = b
+            st.want = if b == 0xF2u8 { 2u8 } else { 1u8 }
+            st.have = 0u8
+            st.data0 = 0u8
+            st.data1 = 0u8
+            return .None
+        }
+        if b >= 0x80u8 && b <= 0xEFu8 {
+            st.status = b
+            st.want = midi_status_data_len(b)
+            st.have = 0u8
+            st.data0 = 0u8
+            st.data1 = 0u8
+            return .None
+        }
+        st.status = 0u8
+        st.want = 0u8
+        st.have = 0u8
+        return .None
+    }
+    if st.status == 0u8 || st.want == 0u8 {
+        return .None
+    }
+    if st.have >= st.want {
+        st.have = 0u8
+    }
+    if st.have == 0u8 {
+        st.data0 = b
+    } else {
+        st.data1 = b
+    }
+    st.have += 1u8
+    if st.have < st.want {
+        return .None
+    }
+    let status: u8 = st.status
+    let data1: u8 = st.data0
+    let data2: u8 = if st.want >= 2u8 { st.data1 } else { 0u8 }
+    let len: u8 = 1u8 + st.want
+    st.have = 0u8
+    if status >= 0xF0u8 {
+        st.status = 0u8
+        st.want = 0u8
+    }
+    .Some(MidiMessage {
+        kind: midi_classify(status, data1, data2)
+        status: status
+        data1: data1
+        data2: data2
+        len: len
+    })
+}
+
+// ---- Stats, formatting and overlay text (pure) ----------------------------
+
+pub struct MidiStats {
+    pub bytes: u64
+    pub messages: u64
+    pub notes_on: u64
+    pub notes_off: u64
+    pub cc: u64
+    pub pitch_bend: u64
+    pub clock: u64
+    pub transport: u64
+    pub last_len: u8
+    pub last_status: u8
+    pub last_data1: u8
+    pub last_data2: u8
+}
+
+pub fn midi_stats_new() -> MidiStats {
+    MidiStats {
+        bytes: 0u64
+        messages: 0u64
+        notes_on: 0u64
+        notes_off: 0u64
+        cc: 0u64
+        pitch_bend: 0u64
+        clock: 0u64
+        transport: 0u64
+        last_len: 0u8
+        last_status: 0u8
+        last_data1: 0u8
+        last_data2: 0u8
+    }
+}
+
+pub fn midi_stats_record(mut st: MidiStats, msg: MidiMessage) {
+    st.messages += 1u64
+    match msg.kind {
+        MidiKind.NoteOn => { st.notes_on += 1u64 }
+        MidiKind.NoteOff => { st.notes_off += 1u64 }
+        MidiKind.ControlChange => { st.cc += 1u64 }
+        MidiKind.PitchBend => { st.pitch_bend += 1u64 }
+        MidiKind.Clock => { st.clock += 1u64 }
+        MidiKind.Start => { st.transport += 1u64 }
+        MidiKind.Continue => { st.transport += 1u64 }
+        MidiKind.Stop => { st.transport += 1u64 }
+        MidiKind.PolyPressure => ()
+        MidiKind.ProgramChange => ()
+        MidiKind.ChannelPressure => ()
+        MidiKind.SystemCommon => ()
+    }
+    st.last_len = msg.len
+    st.last_status = msg.status
+    st.last_data1 = msg.data1
+    st.last_data2 = msg.data2
+}
+
+/// Ingest one stream byte into parser + stats. Counts every byte received.
+pub fn midi_ingest_byte(
+    mut ps: MidiParseState,
+    mut stats: MidiStats,
+    b: u8,
+) -> Option<MidiMessage> {
+    stats.bytes += 1u64
+    let msg: Option<MidiMessage> = midi_feed_byte(mut ps, b)
+    if msg is .Some(m) {
+        midi_stats_record(mut stats, m)
+    }
+    msg
+}
+
+pub fn midi_format_message_hex(status: u8, data1: u8, data2: u8, len: u8) -> str {
+    if len == 0u8 {
+        return "-"
+    }
+    let s: str = hex8_text(status)
+    if len >= 2u8 {
+        s.push(" ")
+        s.push(hex8_text(data1))
+    }
+    if len >= 3u8 {
+        s.push(" ")
+        s.push(hex8_text(data2))
+    }
+    s
+}
+
+pub fn midi_stats_last_hex(st: MidiStats) -> str {
+    if st.last_len == 0u8 {
+        "-"
+    } else {
+        midi_format_message_hex(st.last_status, st.last_data1, st.last_data2, st.last_len)
+    }
+}
+
+pub fn midi_state_label(state: u32) -> str {
+    if state == MIDI_STATE_ACTIVE {
+        "active"
+    } else if state == MIDI_STATE_UNAVAILABLE {
+        "unavailable"
+    } else {
+        "off"
+    }
+}
+
+/// Human idle age since the last received MIDI message, or "never".
+pub fn midi_idle_text(idle_ms: u64) -> str {
+    if idle_ms == MIDI_IDLE_NEVER {
+        "never"
+    } else if idle_ms < 1000u64 {
+        "${idle_ms}ms"
+    } else if idle_ms < 60000u64 {
+        let sec: u64 = idle_ms / 1000u64
+        let tenths: u64 = (idle_ms % 1000u64) / 100u64
+        "${sec}.${tenths}s"
+    } else {
+        let sec: u64 = idle_ms / 1000u64
+        "${sec}s"
+    }
+}
+
+/// One-line MIDI receive status for the debug overlay.
+pub fn midi_overlay_line(
+    state: u32,
+    sources: u32,
+    rx_bytes: u64,
+    notes: u64,
+    clock: u64,
+    overflow: u64,
+) -> str {
+    "MIDI ${midi_state_label(state)} src=$sources rx=$rx_bytes notes=$notes clk=$clock ovf=$overflow"
+}
+
+/// Last complete MIDI message (hex bytes) and idle time line.
+pub fn midi_last_line(last_hex: str, idle_ms: u64) -> str {
+    let last: str = if last_hex.is_empty() { "-" } else { last_hex.clone() }
+    "MIDI last=$last idle=${midi_idle_text(idle_ms)}"
+}
+
+// ---- Machine injection (pure over a Machine value) ------------------------
+
+/// Parse `bytes` into stats and, when `inject` is true, schedule every raw
+/// byte as an INPUT_MIDI event (UART1 MIDI jack) at `cycle`. All bytes share
+/// the cycle stamp; schedule_event's sequence numbers preserve byte order.
+/// Returns the number of scheduled bytes.
+pub fn midi_inject_bytes(
+    mut ps: MidiParseState,
+    mut stats: MidiStats,
+    bytes: [u8],
+    mut m: emulator.Machine,
+    cycle: u64,
+    inject: bool,
+) -> u64 {
+    let scheduled: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        let _msg: Option<MidiMessage> = midi_ingest_byte(mut ps, mut stats, b)
+        if inject {
+            let _seq: u64 = m.schedule_event(cycle, emulator.INPUT_MIDI, b.to_u32(), 0i32)
+            scheduled += 1u64
+        }
+        i += 1u64
+    }
+    scheduled
+}
+
+// ---- Pure byte ring model (mirrors the C shim's SPSC ring contract) --------
+
+priv struct MidiRing {
+    data: Vec<u8>
+    read: u64
+    write: u64
+    overflow: u64
+}
+
+priv fn midi_ring_new(cap: u64) -> MidiRing {
+    let c: u64 = if cap == 0u64 { 1u64 } else { cap }
+    MidiRing {
+        data: Vec.filled<u8>(c, 0u8)
+        read: 0u64
+        write: 0u64
+        overflow: 0u64
+    }
+}
+
+priv fn midi_ring_used(r: MidiRing) -> u64 {
+    r.write - r.read
+}
+
+priv fn midi_ring_push_bytes(mut r: MidiRing, bytes: [u8]) -> bool {
+    let cap: u64 = r.data.len()
+    let used: u64 = r.write - r.read
+    if used + bytes.len() > cap {
+        r.overflow += 1u64
+        return false
+    }
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let idx: u64 = (r.write + i) % cap
+        r.data[idx] = bytes[i]
+        i += 1u64
+    }
+    r.write += bytes.len()
+    true
+}
+
+priv fn midi_ring_pop_bytes(mut r: MidiRing, mut out: Vec<u8>, max_len: u64) {
+    out.clear()
+    let used: u64 = r.write - r.read
+    let n: u64 = if max_len < used { max_len } else { used }
+    let cap: u64 = r.data.len()
+    let i: u64 = 0u64
+    while i < n {
+        let idx: u64 = (r.read + i) % cap
+        out.push(r.data[idx])
+        i += 1u64
+    }
+    r.read += n
+}
+
+// ---- FFI helpers -----------------------------------------------------------
+
+pub fn midi_input_open() -> i32 needs { MidiIn } {
+    MidiIn.open()
+}
+
+pub fn midi_input_close() needs { MidiIn } {
+    MidiIn.close()
+}
+
+pub fn midi_input_active() -> bool needs { MidiIn } {
+    MidiIn.active() != 0u32
+}
+
+pub fn midi_input_refresh() -> u32 needs { MidiIn } {
+    MidiIn.refresh()
+}
+
+pub fn midi_input_source_gen() -> u32 needs { MidiIn } {
+    MidiIn.source_gen()
+}
+
+pub fn midi_input_error() -> i32 needs { MidiIn } {
+    MidiIn.last_error()
+}
+
+pub fn midi_input_overflow() -> u64 needs { MidiIn } {
+    MidiIn.overflow()
+}
+
+pub fn midi_input_idle_ms() -> u64 needs { MidiIn } {
+    MidiIn.last_activity_ms()
+}
+
+pub fn midi_input_read(mut buf: Vec<u8>) -> u64 needs { MidiIn } {
+    let dst: [u8] = buf.view_of_mut()
+    MidiIn.read(mut dst)
+}
+
+pub fn midi_source_name(index: u32) -> str needs { MidiIn } {
+    let buf: Vec<u8> = Vec.filled<u8>(MIDI_NAME_BUF_LEN, 0u8)
+    let n: u32 = {
+        let dst: [u8] = buf.view_of_mut()
+        MidiIn.source_name(index, mut dst)
+    }
+    let len: u64 = if n.to_u64() < MIDI_NAME_BUF_LEN { n.to_u64() } else { MIDI_NAME_BUF_LEN - 1u64 }
+    std.text.from_utf8_lossy(buf.view_of()[0u64..len])
+}
+
+pub fn midi_load_source_names(mut out: Vec<str>, count: u32) needs { MidiIn } {
+    out.clear()
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        out.push(midi_source_name(i.to_u32()))
+        i += 1u64
+    }
+}

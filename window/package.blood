@@ -4,13 +4,13 @@ Package {
     entry: "window.main"
     caps: [.Env, .Fs, .Process, .Stdio, .Clock]
     ffi: Ffi {
-        symbols: ["fm1_audio_*"]
+        symbols: ["fm1_audio_*", "fm1_midi_*"]
         common: Link {
-            c_sources: ["platform/audio_mac.c"]
+            c_sources: ["platform/audio_mac.c", "platform/midi_mac.c"]
             c_flags: ["-std=c11"]
         }
         macos: Link {
-            frameworks: ["AudioToolbox", "CoreAudio", "AudioUnit"]
+            frameworks: ["AudioToolbox", "CoreAudio", "AudioUnit", "CoreMIDI", "CoreFoundation"]
         }
     }
     deps: [
