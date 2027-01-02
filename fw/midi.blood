@@ -1,0 +1,296 @@
+namespace fw.midi
+
+// TRS MIDI input on UART1 (31,250 baud), in only.
+//
+// UART1 receives into a small fixed RAM ring via RX DMA. The register setup
+// follows the chip model's RX-DMA path: RXSADR/RXEADR/RXCNT, CON bits RXDMA
+// (0x40), RDC (0x80), bit 0 enable; latch the received count by writing CON
+// with RDC set and read HRXCNT. No interrupt is enabled; poll_byte is safe
+// from the main loop and never allocates.
+
+pub const UART_CON: u32 = 0x00012100u32
+pub const UART_OTCNT: u32 = 0x00012110u32
+pub const UART_RXSADR: u32 = 0x0001211Cu32
+pub const UART_RXEADR: u32 = 0x00012120u32
+pub const UART_RXCNT: u32 = 0x00012124u32
+pub const UART_HRXCNT: u32 = 0x00012128u32
+
+pub const UART_RING_BASE: u32 = 0x01C56000u32
+pub const UART_RING_LEN: u32 = 256u32
+
+pub const UART_CON_RXDMA: u32 = 0x40u32
+pub const UART_CON_RDC: u32 = 0x80u32
+pub const UART_CON_ENABLE: u32 = 0x01u32
+pub const UART_CON_RX: u32 = UART_CON_RXDMA | UART_CON_RDC | UART_CON_ENABLE
+pub const UART_CON_CLEAR: u32 = 0x1000u32 | 0x400u32
+
+@derive(Copy)
+pub enum MidiEvent {
+    NoteOn { note: u8, velocity: u8 }
+    NoteOff { note: u8, velocity: u8 }
+    ControlChange { control: u8, value: u8 }
+    ProgramChange { program: u8 }
+    PitchBend { value: u16 }
+    Clock
+    Start
+    Continue
+    Stop
+    ActiveSensing
+    Reset
+}
+
+@derive(Copy)
+pub struct Parser {
+    pub status: u8
+    pub have_status: bool
+    pub sysex: bool
+    pub data: [u8; 3]
+    pub data_len: u8
+    pub expected: u8
+}
+
+pub fn Parser.new() -> Parser {
+    Parser {
+        status: 0u8
+        have_status: false
+        sysex: false
+        data: [0u8; 3]
+        data_len: 0u8
+        expected: 0u8
+    }
+}
+
+pub fn Parser.reset(mut p: Parser) {
+    p.status = 0u8
+    p.have_status = false
+    p.sysex = false
+    p.data_len = 0u8
+    p.expected = 0u8
+}
+
+pub fn expected_data(status: u8) -> u8 {
+    let hi: u8 = status & 0xF0u8
+    if hi == 0xC0u8 || hi == 0xD0u8 {
+        1u8
+    } else if hi == 0x80u8 || hi == 0x90u8 || hi == 0xA0u8 || hi == 0xB0u8 || hi == 0xE0u8 {
+        2u8
+    } else {
+        0u8
+    }
+}
+
+// Feed one MIDI byte. System real-time bytes (0xF8..0xFF) pass through without
+// disturbing running status or an incomplete message. Channel messages keep
+// running status; System Common/Exclusive clears it.
+pub fn Parser.feed(mut p: Parser, byte: u8) -> Option<MidiEvent> {
+    if byte >= 0xF8u8 {
+        if byte == 0xF8u8 {
+            return .Some(MidiEvent.Clock)
+        } else if byte == 0xFAu8 {
+            return .Some(MidiEvent.Start)
+        } else if byte == 0xFBu8 {
+            return .Some(MidiEvent.Continue)
+        } else if byte == 0xFCu8 {
+            return .Some(MidiEvent.Stop)
+        } else if byte == 0xFEu8 {
+            return .Some(MidiEvent.ActiveSensing)
+        } else if byte == 0xFFu8 {
+            return .Some(MidiEvent.Reset)
+        }
+        return .None
+    }
+    if byte >= 0x80u8 {
+        if byte == 0xF0u8 {
+            p.sysex = true
+            p.have_status = false
+            p.status = 0u8
+            p.data_len = 0u8
+            return .None
+        }
+        if byte == 0xF7u8 {
+            p.sysex = false
+            p.have_status = false
+            p.status = 0u8
+            p.data_len = 0u8
+            return .None
+        }
+        if byte >= 0xF0u8 {
+            // Other System Common (F1..F6): clear running status, ignore.
+            p.sysex = false
+            p.have_status = false
+            p.status = 0u8
+            p.data_len = 0u8
+            p.expected = 0u8
+            return .None
+        }
+        p.status = byte
+        p.have_status = true
+        p.sysex = false
+        p.data_len = 0u8
+        p.expected = expected_data(byte)
+        return .None
+    }
+    // Data byte.
+    if p.sysex || !p.have_status || p.expected == 0u8 {
+        return .None
+    }
+    if p.data_len < p.expected {
+        p.data[p.data_len.to_u64()] = byte
+        p.data_len += 1u8
+    }
+    if p.data_len < p.expected {
+        return .None
+    }
+    let st: u8 = p.status
+    let d0: u8 = p.data[0]
+    let d1: u8 = p.data[1]
+    p.data_len = 0u8
+    let hi: u8 = st & 0xF0u8
+    if hi == 0x90u8 {
+        if d1 == 0u8 {
+            return .Some(MidiEvent.NoteOff { note: d0, velocity: 0u8 })
+        }
+        return .Some(MidiEvent.NoteOn { note: d0, velocity: d1 })
+    } else if hi == 0x80u8 {
+        return .Some(MidiEvent.NoteOff { note: d0, velocity: d1 })
+    } else if hi == 0xB0u8 {
+        return .Some(MidiEvent.ControlChange { control: d0, value: d1 })
+    } else if hi == 0xC0u8 {
+        return .Some(MidiEvent.ProgramChange { program: d0 })
+    } else if hi == 0xE0u8 {
+        let value: u16 = (d0.to_u16()) | (d1.to_u16() << 7u16)
+        return .Some(MidiEvent.PitchBend { value: value })
+    }
+    .None
+}
+
+@derive(Copy)
+pub struct Midi {
+    pub base: u32
+    pub len: u32
+    pub read_pos: u32
+    pub avail: u32
+}
+
+pub fn Midi.new() -> Midi {
+    Midi {
+        base: UART_RING_BASE
+        len: UART_RING_LEN
+        read_pos: 0u32
+        avail: 0u32
+    }
+}
+
+pub fn Midi.at(base: u32, len: u32) -> Midi {
+    Midi {
+        base: base
+        len: if len == 0u32 { 1u32 } else { len }
+        read_pos: 0u32
+        avail: 0u32
+    }
+}
+
+pub fn Midi.init(mut m: Midi) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(UART_RXSADR, m.base)
+    fw.mmio.poke32(UART_RXEADR, m.base + m.len)
+    fw.mmio.poke32(UART_RXCNT, 1u32)
+    fw.mmio.poke32(UART_OTCNT, 60000u32)
+    // Clear latched/OT pending, configure RX DMA + RDC, then enable.
+    fw.mmio.poke32(UART_CON, UART_CON_CLEAR | UART_CON_RXDMA | UART_CON_RDC)
+    fw.mmio.poke32(UART_CON, UART_CON_RX)
+    m.read_pos = 0u32
+    m.avail = 0u32
+}
+
+/// Latch the DMA received count via CON RDC and return how many bytes are
+/// waiting since the previous latch.
+pub fn Midi.latch_count(mut m: Midi) -> u32 needs { fw.mmio.Mmio } {
+    // Writing CON with RDC set latches HRXCNT and resets the since counter.
+    fw.mmio.poke32(UART_CON, UART_CON_CLEAR | UART_CON_RX)
+    let n: u32 = fw.mmio.peek32(UART_HRXCNT)
+    m.avail = n
+    n
+}
+
+/// Read one received byte, or None when the ring has none pending.
+pub fn Midi.poll_byte(mut m: Midi) -> Option<u8> needs { fw.mmio.Mmio } {
+    if m.avail == 0u32 {
+        if m.latch_count() == 0u32 {
+            return .None
+        }
+    }
+    let idx: u32 = m.read_pos % m.len
+    let b: u8 = fw.mmio.peek8(m.base + idx)
+    m.read_pos = (m.read_pos + 1u32) % m.len
+    m.avail -= 1u32
+    .Some(b)
+}
+
+/// Drain up to 64 bytes looking for the next MIDI event.
+pub fn Midi.poll_event(mut m: Midi, mut p: Parser) -> Option<MidiEvent> needs { fw.mmio.Mmio } {
+    let guard: u32 = 0u32
+    while guard < 64u32 {
+        if m.poll_byte() is .Some(b) {
+            if p.feed(b) is .Some(ev) {
+                return .Some(ev)
+            }
+        } else {
+            return .None
+        }
+        guard += 1u32
+    }
+    .None
+}
+
+test "midi parser running status note on off and realtime" {
+    let p: Parser = Parser.new()
+    assert p.feed(0x90u8) is .None
+    assert p.feed(60u8) is .None
+    assert p.feed(100u8) is .Some(MidiEvent.NoteOn { note: 60u8, velocity: 100u8 })
+    // Realtime does not disturb running status.
+    assert p.feed(0xF8u8) is .Some(MidiEvent.Clock)
+    // Running status: next two data bytes are a new note-on.
+    assert p.feed(64u8) is .None
+    assert p.feed(80u8) is .Some(MidiEvent.NoteOn { note: 64u8, velocity: 80u8 })
+    // Running status note-on velocity 0 means note-off.
+    assert p.feed(64u8) is .None
+    assert p.feed(0u8) is .Some(MidiEvent.NoteOff { note: 64u8, velocity: 0u8 })
+    // Explicit note-off.
+    assert p.feed(0x80u8) is .None
+    assert p.feed(60u8) is .None
+    assert p.feed(32u8) is .Some(MidiEvent.NoteOff { note: 60u8, velocity: 32u8 })
+    // Realtime in the middle of a partial message preserves data.
+    assert p.feed(0x90u8) is .None
+    assert p.feed(0xF8u8) is .Some(MidiEvent.Clock)
+    assert p.feed(67u8) is .None
+    assert p.feed(90u8) is .Some(MidiEvent.NoteOn { note: 67u8, velocity: 90u8 })
+}
+
+test "midi parser system common clears running status and sysex ignored" {
+    let p: Parser = Parser.new()
+    assert p.feed(0xC0u8) is .None
+    assert p.feed(5u8) is .Some(MidiEvent.ProgramChange { program: 5u8 })
+    assert p.feed(0xB0u8) is .None
+    assert p.feed(7u8) is .None
+    assert p.feed(127u8) is .Some(MidiEvent.ControlChange { control: 7u8, value: 127u8 })
+    // Pitch bend is 14-bit little end first.
+    assert p.feed(0xE0u8) is .None
+    assert p.feed(0x00u8) is .None
+    assert p.feed(0x40u8) is .Some(MidiEvent.PitchBend { value: 0x2000u16 })
+    // System common clears running status; stray data ignored.
+    assert p.feed(0xF2u8) is .None
+    assert p.feed(60u8) is .None
+    // Sysex data is ignored until F7.
+    assert p.feed(0xF0u8) is .None
+    assert p.feed(0x01u8) is .None
+    assert p.feed(0x02u8) is .None
+    assert p.feed(0xF7u8) is .None
+    assert p.feed(0x3Cu8) is .None
+    assert p.feed(0x90u8) is .None
+    assert p.feed(60u8) is .None
+    assert p.feed(1u8) is .Some(MidiEvent.NoteOn { note: 60u8, velocity: 1u8 })
+    // Transport bytes.
+    assert p.feed(0xFAu8) is .Some(MidiEvent.Start)
+    assert p.feed(0xFBu8) is .Some(MidiEvent.Continue)
+    assert p.feed(0xFCu8) is .Some(MidiEvent.Stop)
+}

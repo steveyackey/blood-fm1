@@ -188,11 +188,44 @@
             dontInstall = true;
             dontFixup = true;
           };
+          firmware-fw = pkgs.stdenvNoCC.mkDerivation {
+            pname = "fm1-firmware-fw";
+            version = "0.1.0";
+            src = ./.;
+            nativeBuildInputs = [
+              fm1
+              blood-nix.packages.${system}.blood
+              (pi32v2Llvm system)
+            ];
+            buildPhase = ''
+              runHook preBuild
+              export HOME=$TMPDIR
+              export BLOOD_CACHE_DIR=$TMPDIR/blood-cache
+              export BLOOD_PKG_CACHE=$TMPDIR/blood-pkgs
+              export BLOOD_OFFLINE=1
+              export BLOOD_TOOLCHAIN=local
+              cp -r ${fm1.passthru.pkgCache}/cache "$BLOOD_PKG_CACHE"
+              chmod -R u+w "$BLOOD_PKG_CACHE"
+              mkdir -p "$out"
+              for demo in screen_bars led_blink audio_tone button_tone sound_pad; do
+                outdir="$TMPDIR/fw-$demo"
+                fm1 fw build "fw.demo_$demo.entry" --out "$outdir" --fwsc \
+                  --blood ${blood-nix.packages.${system}.blood}/bin/blood \
+                  --toolchain ${pi32v2Llvm system}
+                cp "$outdir/fw.elf" "$out/fw-$demo.elf"
+                cp "$outdir/fw.bin" "$out/fw-$demo.bin"
+                cp "$outdir/fw.fwsc" "$out/fw-$demo.fwsc"
+              done
+              runHook postBuild
+            '';
+            dontInstall = true;
+            dontFixup = true;
+          };
         in
         {
           default = fm1;
           inherit gen;
-          inherit window sound-render firmware-blink;
+          inherit window sound-render firmware-blink firmware-fw;
           pi32v2-llvm = pi32v2Llvm system;
         }
       );

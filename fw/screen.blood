@@ -1,0 +1,238 @@
+namespace fw.screen
+
+// ST7789-class 240x240 RGB565 panel on SPI1 (PC8 data/command).
+//
+// Frames are streamed as strips from a single 240x40 strip buffer at
+// 0x01C50800 (19,200 bytes, immediately after the audio DMA window) inside
+// one RAMWR pixel stream. That keeps RAM small, lets the next strip be filled
+// while the previous strip is on the wire on real hardware (call wait_ready
+// before reusing the buffer if polling), and produces the same panel image
+// and frame counter as one full-frame RAMWR.
+//
+// The minimal init matches the existing demos and the emulator's ST7789
+// model (revision 57601, frames 2). The full M-VAVE/newer-panel setup sends
+// the complete ST7789 register table. The emulator only parses 2A/2B/2C/3A/
+// 36/21/29/01; unknown-command argument bytes would be treated as pixels.
+// Before the full sequence we set an intentionally empty window (x0 > x1)
+// so those argument bytes do not dirty the model's framebuffer/counters; the
+// drawing window is set afterwards. Fall back to `baud = 15` (~3.75 MHz) if
+// the fast 12 MHz clock (baud 4) is unreliable on a unit.
+
+pub const WIDTH: u32 = 240u32
+pub const HEIGHT: u32 = 240u32
+pub const STRIP_ROWS: u32 = 40u32
+pub const STRIP_PIXELS: u32 = WIDTH * STRIP_ROWS
+pub const STRIP_BYTES: u32 = STRIP_PIXELS * 2u32
+pub const STRIP_BASE: u32 = 0x01C50800u32
+pub const STRIP_END: u32 = STRIP_BASE + STRIP_BYTES
+
+pub const SPI1_CON: u32 = 0x00011D00u32
+pub const SPI1_BAUD: u32 = 0x00011D04u32
+pub const SPI1_BUF: u32 = 0x00011D08u32
+pub const SPI1_ADR: u32 = 0x00011D0Cu32
+pub const SPI1_CNT: u32 = 0x00011D10u32
+
+pub const GPIO_PA_OUT: u32 = 0x00050000u32
+pub const GPIO_PC_OUT: u32 = 0x00050080u32
+pub const PC8_DC: u32 = 0x100u32
+pub const PA2_BACKLIGHT: u32 = 0x4u32
+
+pub const CMD_SWRESET: u32 = 0x01u32
+pub const CMD_SLPOUT: u32 = 0x11u32
+pub const CMD_INVOFF: u32 = 0x20u32
+pub const CMD_INVON: u32 = 0x21u32
+pub const CMD_DISPON: u32 = 0x29u32
+pub const CMD_CASET: u32 = 0x2Au32
+pub const CMD_RASET: u32 = 0x2Bu32
+pub const CMD_RAMWR: u32 = 0x2Cu32
+pub const CMD_MADCTL: u32 = 0x36u32
+pub const CMD_COLMOD: u32 = 0x3Au32
+
+pub const BAUD_FAST: u32 = 4u32 // 60 MHz / (4+1) = 12 MHz
+pub const BAUD_SLOW: u32 = 15u32 // 60 MHz / 16 = 3.75 MHz
+
+@overflow(wrap)
+pub fn swap16(v: u32) -> u32 {
+    ((v >> 8u32) & 0xFFu32) | ((v & 0xFFu32) << 8u32)
+}
+
+@overflow(wrap)
+pub fn rgb565(r: u8, g: u8, b: u8) -> u32 {
+    ((r.to_u32() >> 3u32) << 11u32) | ((g.to_u32() >> 2u32) << 5u32) | (b.to_u32() >> 3u32)
+}
+
+// Two RGB565 pixels packed into one little-endian 32-bit RAM word as the
+// panel expects them on the wire (first pixel's high byte first).
+@overflow(wrap)
+pub fn pack2(p0: u32, p1: u32) -> u32 {
+    swap16(p0) | (swap16(p1) << 16u32)
+}
+
+// Big-endian 16-bit argument pair for a 0x2A/0x2B window: [first hi, first lo,
+// second hi, second lo].
+@overflow(wrap)
+pub fn window_bytes(first: u32, second: u32) -> [u8; 4] {
+    [
+        ((first >> 8u32) & 0xFFu32).to_u8(),
+        (first & 0xFFu32).to_u8(),
+        ((second >> 8u32) & 0xFFu32).to_u8(),
+        (second & 0xFFu32).to_u8(),
+    ]
+}
+
+pub fn spi_init(baud: u32) needs { fw.mmio.Mmio } {
+    // Keep CON bit 13 (IRQ enable) clear: BUF/CNT transfers finish
+    // synchronously in the chip model.
+    fw.mmio.poke32(SPI1_BAUD, baud)
+    fw.mmio.poke32(SPI1_CON, 0u32)
+}
+
+pub fn set_dc(data: bool) needs { fw.mmio.Mmio } {
+    if data {
+        fw.mmio.poke32(GPIO_PC_OUT, PC8_DC)
+    } else {
+        fw.mmio.poke32(GPIO_PC_OUT, 0u32)
+    }
+}
+
+pub fn send_cmd(cmd: u32) needs { fw.mmio.Mmio } {
+    set_dc(false)
+    fw.mmio.poke32(SPI1_BUF, cmd & 0xFFu32)
+}
+
+pub fn send_data(value: u32) needs { fw.mmio.Mmio } {
+    set_dc(true)
+    fw.mmio.poke32(SPI1_BUF, value & 0xFFu32)
+}
+
+pub fn send_cmd1(cmd: u32, arg: u32) needs { fw.mmio.Mmio } {
+    send_cmd(cmd)
+    send_data(arg)
+}
+
+pub fn send_cmd_args(cmd: u32, args: [u8]) needs { fw.mmio.Mmio } {
+    send_cmd(cmd)
+    let i: u64 = 0u64
+    while i < args.len() {
+        send_data(args[i].to_u32())
+        i += 1u64
+    }
+}
+
+// Full ST7789 register setup used by newer / M-VAVE panels. Gamma tables are
+// the standard 240x240 values. Does not include SWRESET/SLPOUT or DISPON.
+pub fn full_panel_setup() needs { fw.mmio.Mmio } {
+    send_cmd_args(0xB2u32, [0x0Cu8, 0x0Cu8, 0x00u8, 0x33u8, 0x33u8])
+    send_cmd1(0xB7u32, 0x35u32)
+    send_cmd1(0xBBu32, 0x19u32)
+    send_cmd1(0xC0u32, 0x2Cu32)
+    send_cmd1(0xC2u32, 0x01u32)
+    send_cmd1(0xC3u32, 0x12u32)
+    send_cmd1(0xC4u32, 0x20u32)
+    send_cmd1(0xC6u32, 0x0Fu32)
+    send_cmd_args(0xD0u32, [0xA4u8, 0xA1u8])
+    send_cmd_args(0xE0u32, [
+        0xD0u8, 0x04u8, 0x0Du8, 0x11u8, 0x13u8, 0x2Bu8, 0x3Fu8,
+        0x54u8, 0x4Cu8, 0x18u8, 0x0Du8, 0x0Bu8, 0x1Fu8, 0x23u8,
+    ])
+    send_cmd_args(0xE1u32, [
+        0xD0u8, 0x04u8, 0x0Cu8, 0x11u8, 0x13u8, 0x2Cu8, 0x3Fu8,
+        0x44u8, 0x51u8, 0x2Fu8, 0x1Fu8, 0x1Fu8, 0x20u8, 0x23u8,
+    ])
+}
+
+pub fn init(baud: u32, full_panel: bool) needs { fw.mmio.Mmio } {
+    spi_init(baud)
+    send_cmd(CMD_SWRESET)
+    send_cmd(CMD_SLPOUT)
+    if full_panel {
+        // Empty window so emulator models ignore unknown-command arg bytes
+        // instead of treating them as pixels before the real frame window.
+        send_cmd_args(CMD_CASET, window_bytes(0x0100u32, 0x0000u32))
+        full_panel_setup()
+    }
+    send_cmd1(CMD_COLMOD, 0x55u32)
+    send_cmd1(CMD_MADCTL, 0x00u32)
+    send_cmd(CMD_INVON)
+    send_cmd(CMD_DISPON)
+}
+
+pub fn init_fast() needs { fw.mmio.Mmio } {
+    init(BAUD_FAST, false)
+}
+
+pub fn init_slow_fallback() needs { fw.mmio.Mmio } {
+    init(BAUD_SLOW, true)
+}
+
+pub fn set_window(x0: u32, y0: u32, x1: u32, y1: u32) needs { fw.mmio.Mmio } {
+    send_cmd_args(CMD_CASET, window_bytes(x0, x1))
+    send_cmd_args(CMD_RASET, window_bytes(y0, y1))
+}
+
+/// Set the full-screen window and start RAMWR. Keep D/C high and call
+/// send_pixels for each strip until the whole frame has been sent.
+pub fn begin_frame() needs { fw.mmio.Mmio } {
+    set_window(0u32, 0u32, WIDTH - 1u32, HEIGHT - 1u32)
+    send_cmd(CMD_RAMWR)
+    set_dc(true)
+}
+
+/// Wait until SPI1 reports not busy (CON bit 15 done in the model). On real
+/// hardware this is the polling fallback for a strip DMA; the model returns
+/// ready immediately because CON bit 13 is clear.
+pub fn wait_ready() needs { fw.mmio.Mmio } {
+    let guard: u32 = 0u32
+    while guard < 2_000_000u32 {
+        if (fw.mmio.peek32(SPI1_CON) & 0x8000u32) != 0u32 {
+            return
+        }
+        guard += 1u32
+    }
+}
+
+pub fn dma(addr: u32, bytes: u32) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(SPI1_ADR, addr)
+    fw.mmio.poke32(SPI1_CNT, bytes)
+    fw.mmio.barrier()
+    wait_ready()
+}
+
+/// Send a strip of RGB565 pixels from RAM at an already-started RAMWR stream.
+pub fn send_pixels(addr: u32, bytes: u32) needs { fw.mmio.Mmio } {
+    set_dc(true)
+    dma(addr, bytes)
+}
+
+/// Send one complete frame that already exists contiguously in RAM.
+pub fn flush_full(addr: u32) needs { fw.mmio.Mmio } {
+    begin_frame()
+    send_pixels(addr, WIDTH * HEIGHT * 2u32)
+}
+
+/// Backlight on PA2 is active low. Read-modify-write preserves the key scan
+/// and LED pins sharing port A.
+pub fn backlight(on: bool) needs { fw.mmio.Mmio } {
+    let pa: u32 = fw.mmio.peek32(GPIO_PA_OUT)
+    if on {
+        fw.mmio.poke32(GPIO_PA_OUT, pa & (0xFFFFFFFFu32 ^ PA2_BACKLIGHT))
+    } else {
+        fw.mmio.poke32(GPIO_PA_OUT, pa | PA2_BACKLIGHT)
+    }
+}
+
+test "screen color and window helpers" {
+    assert swap16(0xF800u32) == 0x00F8u32
+    assert pack2(0xF800u32, 0x07E0u32) == 0xE00700F8u32
+    assert rgb565(255u8, 255u8, 255u8) == 0xFFFFu32
+    assert rgb565(255u8, 0u8, 0u8) == 0xF800u32
+    assert rgb565(0u8, 255u8, 0u8) == 0x07E0u32
+    assert rgb565(0u8, 0u8, 255u8) == 0x001Fu32
+    let w: [u8; 4] = window_bytes(0u32, 239u32)
+    assert w[0] == 0u8 && w[1] == 0u8 && w[2] == 0u8 && w[3] == 239u8
+    let w2: [u8; 4] = window_bytes(0x0123u32, 0xABCDu32)
+    assert w2[0] == 0x01u8 && w2[1] == 0x23u8 && w2[2] == 0xABu8 && w2[3] == 0xCDu8
+    assert STRIP_END <= 0x01C6F000u32
+    assert STRIP_BYTES == 19200u32
+    assert STRIP_ROWS * 6u32 == HEIGHT
+}

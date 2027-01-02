@@ -1,0 +1,71 @@
+namespace fw.demo_screen_bars
+
+// Step 2 port of firmware.demos.screen_bars on the fw.screen module: eight
+// vertical RGB565 bars, streamed from the 240x40 strip buffer inside one
+// full-screen RAMWR window (same panel pixels and hash, frames=2).
+
+fn bar_color(x: u32) -> u32 {
+    let bar: u32 = x / 30u32
+    if bar == 0u32 {
+        0xFFFFu32 // white
+    } else if bar == 1u32 {
+        0xFFE0u32 // yellow
+    } else if bar == 2u32 {
+        0x07FFu32 // cyan
+    } else if bar == 3u32 {
+        0x07E0u32 // green
+    } else if bar == 4u32 {
+        0xF81Fu32 // magenta
+    } else if bar == 5u32 {
+        0xF800u32 // red
+    } else if bar == 6u32 {
+        0x001Fu32 // blue
+    } else {
+        0xFD20u32 // orange
+    }
+}
+
+// Fill one 240x40 strip for panel rows y0..y0+39 into RAM at addr.
+@overflow(wrap)
+fn fill_strip(addr: u32, y0: u32) needs { fw.mmio.Mmio } {
+    let row: u32 = 0u32
+    while row < fw.screen.STRIP_ROWS {
+        let pair: u32 = 0u32
+        while pair < 120u32 {
+            let x0: u32 = pair * 2u32
+            let word: u32 = fw.screen.pack2(bar_color(x0), bar_color(x0 + 1u32))
+            fw.mmio.poke32(addr + ((row * 120u32 + pair) * 4u32), word)
+            pair += 1u32
+        }
+        row += 1u32
+    }
+    let _ = y0
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        fw.screen.init_fast()
+        fw.screen.begin_frame()
+        let y: u32 = 0u32
+        while y < fw.screen.HEIGHT {
+            fill_strip(fw.screen.STRIP_BASE, y)
+            fw.screen.send_pixels(fw.screen.STRIP_BASE, fw.screen.STRIP_BYTES)
+            y += fw.screen.STRIP_ROWS
+        }
+        while true {
+            fw.mmio.barrier()
+        }
+    }
+    0u8
+}
+
+test "bars are eight distinct RGB565 colors" {
+    assert bar_color(0u32) == 0xFFFFu32
+    assert bar_color(29u32) == 0xFFFFu32
+    assert bar_color(30u32) == 0xFFE0u32
+    assert bar_color(90u32) == 0x07E0u32
+    assert bar_color(239u32) == 0xFD20u32
+    assert fw.screen.swap16(0xF800u32) == 0x00F8u32
+}

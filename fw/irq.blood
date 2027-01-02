@@ -1,0 +1,209 @@
+namespace fw.irq
+
+// Interrupt controller, priorities, vector table helper and the polling hooks
+// used by the Step 2 firmware.
+//
+// Current Blood runtime limit: a `@export` function has no way to expose its
+// address to firmware code, and the runtime keeps one TLS arena/state block
+// rather than a per-stack interrupt frame. The safest Step 2 firmware
+// therefore configures the controller and services sources by polling in the
+// main loop (audio half, timer 5, UART, SPI), with the CPU's global interrupt
+// enable left off (crt0.S does `cli`). The vector table at 0x01C7FE00 is
+// still writable through `set_vector(number, raw_handler_address)` so a
+// future assembly trampoline or runtime-provided handler address can use it;
+// never enable a source whose vector is zero while interrupts are enabled.
+
+pub const IRQ_BASE: u32 = 0x01EEF000u32
+pub const IRQ_CFG0: u32 = 0x01EEF100u32
+pub const IRQ_CFG1: u32 = 0x01EEF300u32
+pub const IRQ_PENDING: u32 = 0x01EEF180u32
+pub const IRQ_SOFT_SET: u32 = 0x01EEF1A0u32
+pub const IRQ_SOFT_CLR: u32 = 0x01EEF1A4u32
+pub const IRQ_VECTORS: u32 = 0x01C7FE00u32
+pub const IRQ_VECTOR_WORDS: u32 = 128u32
+
+pub const IRQ_EXCEPTION: u8 = 1u8
+pub const IRQ_OS_TICK: u8 = 3u8
+pub const IRQ_TIMER0: u8 = 4u8
+pub const IRQ_ALNK0: u8 = 11u8
+pub const IRQ_SPI1: u8 = 16u8
+pub const IRQ_UART1: u8 = 20u8
+pub const IRQ_SARADC: u8 = 24u8
+pub const IRQ_SPI2: u8 = 37u8
+pub const IRQ_TIMER5: u8 = 63u8
+pub const IRQ_SOFT0: u8 = 120u8
+
+pub const TIMER5_CON: u32 = 0x00010900u32
+pub const TIMER5_CNT: u32 = 0x00010904u32
+pub const TIMER5_PRD: u32 = 0x00010908u32
+pub const TIMER5_RUN: u32 = 0x4019u32 // bit 14 clears pending; bit 0 enable
+pub const ALNK_PEND: u32 = 0x00012E08u32
+pub const ALNK_ACK: u32 = 0x08u32
+pub const ALNK_PENDING_BIT: u32 = 0x80u32
+
+pub const PRIO_MIN: u8 = 0u8
+pub const PRIO_MAX: u8 = 7u8
+
+// Nibble layout per source: bit 0 enable, bits 1..3 priority.
+pub fn nibble(priority: u8, enable: bool) -> u32 {
+    let p: u32 = if priority > 7u8 { 7u32 } else { priority.to_u32() }
+    let e: u32 = if enable { 1u32 } else { 0u32 }
+    (p << 1u32) | e
+}
+
+pub fn config_addr(core: u8, number: u8) -> u32 {
+    let base: u32 = if core == 0u8 { IRQ_CFG0 } else { IRQ_CFG1 }
+    base + (number.to_u32() / 8u32) * 4u32
+}
+
+pub fn config_shift(number: u8) -> u32 {
+    (number.to_u32() & 7u32) * 4u32
+}
+
+pub fn set_vector(number: u8, handler: u32) needs { fw.mmio.Mmio } {
+    if number.to_u32() < IRQ_VECTOR_WORDS {
+        fw.mmio.poke32(IRQ_VECTORS + number.to_u32() * 4u32, handler)
+        fw.mmio.barrier()
+    }
+}
+
+pub fn get_vector(number: u8) -> u32 needs { fw.mmio.Mmio } {
+    if number.to_u32() < IRQ_VECTOR_WORDS {
+        fw.mmio.peek32(IRQ_VECTORS + number.to_u32() * 4u32)
+    } else {
+        0u32
+    }
+}
+
+pub fn clear_vectors() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < IRQ_VECTOR_WORDS {
+        fw.mmio.poke32(IRQ_VECTORS + i * 4u32, 0u32)
+        i += 1u32
+    }
+    fw.mmio.barrier()
+}
+
+@overflow(wrap)
+pub fn configure(core: u8, number: u8, priority: u8, enable: bool) needs { fw.mmio.Mmio } {
+    let addr: u32 = config_addr(core, number)
+    let shift: u32 = config_shift(number)
+    let word: u32 = fw.mmio.peek32(addr)
+    let mask: u32 = 0xFu32 << shift
+    let value: u32 = nibble(priority, enable) << shift
+    fw.mmio.poke32(addr, (word & (0xFFFFFFFFu32 ^ mask)) | value)
+}
+
+pub fn enable(number: u8, priority: u8) needs { fw.mmio.Mmio } {
+    configure(0u8, number, priority, true)
+}
+
+pub fn disable(number: u8) needs { fw.mmio.Mmio } {
+    let word: u32 = fw.mmio.peek32(config_addr(0u8, number))
+    let shift: u32 = config_shift(number)
+    let cur: u32 = (word >> shift) & 0xFu32
+    let prio: u8 = ((cur >> 1u32) & 7u32).to_u8()
+    configure(0u8, number, prio, false)
+}
+
+pub fn configure_audio(priority: u8) needs { fw.mmio.Mmio } {
+    configure(0u8, IRQ_ALNK0, priority, true)
+}
+
+pub fn configure_timer5(priority: u8) needs { fw.mmio.Mmio } {
+    configure(0u8, IRQ_TIMER5, priority, true)
+}
+
+pub fn configure_midi(priority: u8) needs { fw.mmio.Mmio } {
+    configure(0u8, IRQ_UART1, priority, true)
+}
+
+// Snapshot one pending-bitmap word (sources 32*word .. 32*word+31).
+pub fn pending_word(word: u32) -> u32 needs { fw.mmio.Mmio } {
+    if word < 4u32 {
+        fw.mmio.peek32(IRQ_PENDING + word * 4u32)
+    } else {
+        0u32
+    }
+}
+
+pub fn pending(number: u8) -> bool needs { fw.mmio.Mmio } {
+    let word: u32 = fw.mmio.peek32(IRQ_PENDING + (number.to_u32() >> 5u32) * 4u32)
+    ((word >> (number.to_u32() & 31u32)) & 1u32) != 0u32
+}
+
+pub fn raise_soft(bit: u8) needs { fw.mmio.Mmio } {
+    if bit < 8u8 {
+        fw.mmio.poke32(IRQ_SOFT_SET, 1u32 << bit.to_u32())
+    }
+}
+
+pub fn clear_soft(bit: u8) needs { fw.mmio.Mmio } {
+    if bit < 8u8 {
+        fw.mmio.poke32(IRQ_SOFT_CLR, 1u32 << bit.to_u32())
+    }
+}
+
+// --- Timer 5 (10 kHz by default: 6 MHz / PRD 600) -------------------------
+
+pub fn timer5_setup(prd: u32) needs { fw.mmio.Mmio } {
+    let p: u32 = if prd == 0u32 { 600u32 } else { prd }
+    fw.mmio.poke32(TIMER5_PRD, p)
+    fw.mmio.poke32(TIMER5_CON, 0u32)
+    fw.mmio.poke32(TIMER5_CON, TIMER5_RUN)
+    fw.mmio.barrier()
+}
+
+pub fn timer5_stop() needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(TIMER5_CON, 0u32)
+}
+
+pub fn timer5_count() -> u32 needs { fw.mmio.Mmio } {
+    fw.mmio.peek32(TIMER5_CNT)
+}
+
+pub fn timer5_pending() -> bool needs { fw.mmio.Mmio } {
+    (fw.mmio.peek32(TIMER5_CON) & 0x8000u32) != 0u32
+}
+
+pub fn timer5_poll() -> bool needs { fw.mmio.Mmio } {
+    if timer5_pending() {
+        fw.mmio.poke32(TIMER5_CON, TIMER5_RUN)
+        true
+    } else {
+        false
+    }
+}
+
+// --- Audio half-complete IRQ 11 poll/ack --------------------------------
+
+pub fn audio_pending() -> bool needs { fw.mmio.Mmio } {
+    (fw.mmio.peek32(ALNK_PEND) & ALNK_PENDING_BIT) != 0u32
+}
+
+pub fn audio_ack() needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(ALNK_PEND, ALNK_ACK)
+}
+
+pub fn audio_poll() -> bool needs { fw.mmio.Mmio } {
+    if audio_pending() {
+        audio_ack()
+        true
+    } else {
+        false
+    }
+}
+
+test "irq nibble and config addressing" {
+    assert nibble(7u8, true) == 15u32
+    assert nibble(1u8, true) == 3u32
+    assert nibble(3u8, false) == 6u32
+    assert nibble(9u8, true) == 15u32
+    assert config_addr(0u8, 0u8) == IRQ_CFG0
+    assert config_addr(0u8, 8u8) == IRQ_CFG0 + 4u32
+    assert config_addr(0u8, 63u8) == IRQ_CFG0 + 28u32
+    assert config_addr(1u8, 63u8) == IRQ_CFG1 + 28u32
+    assert config_shift(7u8) == 28u32
+    assert config_shift(8u8) == 0u32
+    assert IRQ_ALNK0 == 11u8 && IRQ_TIMER5 == 63u8 && IRQ_UART1 == 20u8
+}

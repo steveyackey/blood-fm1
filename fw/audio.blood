@@ -1,0 +1,187 @@
+namespace fw.audio
+
+// ALNK0 stereo audio DMA: two halves of 128 stereo frames (2.90 ms each) at
+// 0x01C50000, the start of the reserved DMA/scratch window in fm1.ld. Each
+// 32-bit word carries one signed 24-bit sample in its low 24 bits. Step 2
+// polls the half-complete pending bit (IRQ 11 is also available in the
+// controller; see fw.irq) and refills the finished half without allocating.
+
+pub const AUDIO_BASE: u32 = 0x01C50000u32
+pub const AUDIO_FRAMES: u32 = 128u32
+pub const AUDIO_WORDS_PER_HALF: u32 = AUDIO_FRAMES * 2u32 // stereo
+pub const AUDIO_WORDS: u32 = AUDIO_WORDS_PER_HALF * 2u32
+pub const AUDIO_BYTES: u32 = AUDIO_WORDS * 4u32 // 2048
+pub const AUDIO_HALF_BYTES: u32 = AUDIO_WORDS_PER_HALF * 4u32 // 1024
+pub const AUDIO_PCM_SCALE: f32 = 8388607.0f32
+pub const AUDIO_PORT_BASE: u32 = AUDIO_BASE + AUDIO_BYTES
+
+pub const ALNK_CON0: u32 = 0x00012E00u32
+pub const ALNK_CON1: u32 = 0x00012E04u32
+pub const ALNK_PEND: u32 = 0x00012E08u32
+pub const ALNK_CON3: u32 = 0x00012E0Cu32
+pub const ALNK_ADR: u32 = 0x00012E1Cu32
+pub const ALNK_LEN: u32 = 0x00012E20u32
+
+pub const ALNK_ENABLE: u32 = 0x800u32
+pub const ALNK_CHANNELS: u32 = 0x5000u32 // channel 3 (bits 12,14)
+pub const ALNK_FORMAT_24_STEREO: u32 = 0x83u32
+pub const ALNK_PENDING: u32 = 0x80u32
+pub const ALNK_ACK: u32 = 0x08u32
+
+@derive(Copy)
+pub struct Audio {
+    pub base: u32
+    pub frames: u32
+    pub which: u32
+    pub next_frame: u64
+    pub halves: u64
+    pub running: bool
+}
+
+pub fn Audio.new() -> Audio {
+    Audio {
+        base: AUDIO_BASE
+        frames: AUDIO_FRAMES
+        which: 0u32
+        next_frame: 0u64
+        halves: 0u64
+        running: false
+    }
+}
+
+pub fn Audio.at(base: u32, frames: u32) -> Audio {
+    Audio {
+        base: base
+        frames: frames
+        which: 0u32
+        next_frame: 0u64
+        halves: 0u64
+        running: false
+    }
+}
+
+pub fn Audio.half_bytes(a: Audio) -> u32 {
+    a.frames * 2u32 * 4u32
+}
+
+pub fn f32_to_pcm24(sample: f32) -> u32 {
+    let s: f32 = if sample > 1.0f32 {
+        1.0f32
+    } else if sample < -1.0f32 {
+        -1.0f32
+    } else if sample == sample {
+        sample
+    } else {
+        0.0f32
+    }
+    let scaled: f32 = s * AUDIO_PCM_SCALE
+    let v: i32 = scaled.to_i32()
+    v.to_u32() & 0x00FFFFFFu32
+}
+
+pub fn write_frame(addr: u32, frame: u32, left_word: u32, right_word: u32) needs { fw.mmio.Mmio } {
+    let at: u32 = addr + frame * 8u32
+    fw.mmio.poke32(at, left_word)
+    fw.mmio.poke32(at + 4u32, right_word)
+}
+
+pub fn Audio.fill_silence(a: Audio) needs { fw.mmio.Mmio } {
+    let words: u32 = a.frames * 4u32
+    let i: u32 = 0u32
+    while i < words {
+        fw.mmio.poke32(a.base + i * 4u32, 0u32)
+        i += 1u32
+    }
+}
+
+/// Program ALNK0 for two halves of `a.frames` stereo frames. Caller fills
+/// both halves (or uses start_engine), then calls enable.
+pub fn Audio.setup(a: Audio) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(ALNK_CON1, ALNK_CHANNELS)
+    fw.mmio.poke32(ALNK_CON3, ALNK_FORMAT_24_STEREO)
+    fw.mmio.poke32(ALNK_ADR, a.base)
+    fw.mmio.poke32(ALNK_LEN, a.frames * 2u32)
+    fw.mmio.poke32(ALNK_PEND, ALNK_ACK)
+}
+
+pub fn Audio.enable(a: Audio) needs { fw.mmio.Mmio } {
+    fw.mmio.barrier()
+    fw.mmio.poke32(ALNK_CON0, ALNK_ENABLE)
+}
+
+pub fn stop() needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(ALNK_CON0, 0u32)
+}
+
+/// If a half finished, acknowledge it and return the address to refill.
+/// `which` starts at 0 (the first half ALNK0 plays) and toggles.
+pub fn Audio.next_half(mut a: Audio) -> Option<u32> needs { fw.mmio.Mmio } {
+    if (fw.mmio.peek32(ALNK_PEND) & ALNK_PENDING) == 0u32 {
+        return .None
+    }
+    fw.mmio.poke32(ALNK_PEND, ALNK_ACK)
+    let addr: u32 = a.base + a.which * a.half_bytes()
+    a.which = a.which ^ 1u32
+    a.halves += 1u64
+    .Some(addr)
+}
+
+/// Render one 128-frame half from the sound engine into `addr` as 24-bit
+/// stereo words. No heap allocation; the two f32 scratch buffers are 1 KiB on
+/// the stack. `Engine.render` advances the engine's sample clock exactly 128
+/// frames.
+pub fn render_engine_into(addr: u32, mut engine: sound.Engine) needs { fw.mmio.Mmio } {
+    let left: [f32; 128] = [0.0f32; 128]
+    let right: [f32; 128] = [0.0f32; 128]
+    let _frames: u64 = engine.render(mut left, mut right)
+    let i: u32 = 0u32
+    while i < AUDIO_FRAMES {
+        let lw: u32 = f32_to_pcm24(left[i.to_u64()])
+        let rw: u32 = f32_to_pcm24(right[i.to_u64()])
+        write_frame(addr, i, lw, rw)
+        i += 1u32
+    }
+}
+
+/// Fill both initial halves from the engine, then start DMA.
+pub fn Audio.start_engine(mut a: Audio, mut engine: sound.Engine) needs { fw.mmio.Mmio } {
+    a.which = 0u32
+    a.halves = 0u64
+    a.running = true
+    setup(a)
+    render_engine_into(a.base, mut engine)
+    render_engine_into(a.base + a.half_bytes(), mut engine)
+    enable(a)
+}
+
+/// Poll the pending bit; if a half finished, render the next 128 frames from
+/// the sound engine into it. Returns true when a half was refilled.
+pub fn Audio.poll_engine(mut a: Audio, mut engine: sound.Engine) -> bool needs { fw.mmio.Mmio } {
+    if next_half(mut a) is .Some(addr) {
+        render_engine_into(addr, mut engine)
+        true
+    } else {
+        false
+    }
+}
+
+test "pcm24 conversion and clamping" {
+    assert f32_to_pcm24(0.0f32) == 0u32
+    assert f32_to_pcm24(1.0f32) == 0x007FFFFFu32
+    assert f32_to_pcm24(-1.0f32) == 0x00800001u32
+    assert f32_to_pcm24(2.0f32) == 0x007FFFFFu32
+    assert f32_to_pcm24(-2.0f32) == 0x00800001u32
+    assert f32_to_pcm24(0.5f32) == 0x003FFFFFu32
+    assert f32_to_pcm24(-0.5f32) == 0x00C00001u32
+    // 24-bit negative words sign-extend with bit 23 set.
+    assert (f32_to_pcm24(-0.5f32) & 0x00800000u32) != 0u32
+}
+
+test "audio window layout" {
+    assert AUDIO_FRAMES == 128u32
+    assert AUDIO_HALF_BYTES == 1024u32
+    assert AUDIO_BYTES == 2048u32
+    assert AUDIO_PORT_BASE == AUDIO_BASE + 2048u32
+    let a: Audio = Audio.new()
+    assert a.frames == 128u32 && a.half_bytes() == 1024u32
+}

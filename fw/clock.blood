@@ -1,0 +1,127 @@
+namespace fw.clock
+
+// CPU clock detection on the AC791N. The V15 loader leaves 360 MHz and the
+// V16 loader 320 MHz; fm1-emu models 240 MHz. Rather than trusting a loader
+// table, measure the ratio of the core cycle counter (0x1EEE218) to the
+// free-running 24 MHz TIMER4 (0x10800..0x10808), then snap to the known
+// clocks. The measurement takes about 10 us (at least 240 TIMER4 ticks).
+
+pub const TIMER4_CON: u32 = 0x00010800
+pub const TIMER4_CNT: u32 = 0x00010804
+pub const TIMER4_PRD: u32 = 0x00010808
+pub const CORE_DBG_CON: u32 = 0x01EEE344
+pub const CORE_CYCLES_LO: u32 = 0x01EEE218
+pub const PLL0_CON0: u32 = 0x000119A0
+pub const PLL0_CON1: u32 = 0x000119A4
+
+pub const TIMER4_HZ: u64 = 24_000_000u64
+pub const TIMER4_RUN: u32 = 0x19u32
+
+@derive(Copy)
+pub struct ClockInfo {
+    pub mhz: u32
+    pub cycles: u32
+    pub t4_ticks: u32
+    pub pll0: u32
+    pub pll1: u32
+}
+
+fn near(mhz: u32, target: u32, tol: u32) -> bool {
+    if mhz >= target {
+        mhz - target <= tol
+    } else {
+        target - mhz <= tol
+    }
+}
+
+@overflow(wrap)
+pub fn classify_mhz(core_cycles: u64, t4_ticks: u64) -> u32 {
+    if t4_ticks == 0u64 {
+        return 0u32
+    }
+    let mhz64: u64 = (core_cycles * 24u64 + t4_ticks / 2u64) / t4_ticks
+    let mhz: u32 = mhz64.to_u32()
+    if near(mhz, 360u32, 18u32) {
+        360u32
+    } else if near(mhz, 320u32, 18u32) {
+        320u32
+    } else if near(mhz, 240u32, 15u32) {
+        240u32
+    } else if mhz == 0u32 {
+        0u32
+    } else {
+        // Unknown clock: round to the nearest 10 MHz, with 0 meaning failed.
+        ((mhz + 5u32) / 10u32) * 10u32
+    }
+}
+
+@overflow(wrap)
+pub fn cycles_for_us(us: u32, mhz: u32) -> u32 {
+    (us.to_u64() * mhz.to_u64()).to_u32()
+}
+
+pub fn us_from_cycles(cycles: u64, mhz: u32) -> u64 {
+    if mhz == 0u32 {
+        return 0u64
+    }
+    cycles / mhz.to_u64()
+}
+
+/// Measure the CPU clock by comparing the core cycle counter with TIMER4.
+/// Leaves TIMER4 stopped; PLL registers are read for diagnostics only.
+@overflow(wrap)
+pub fn measure() -> ClockInfo needs { fw.mmio.Mmio } {
+    let dbg: u32 = fw.mmio.peek32(CORE_DBG_CON)
+    fw.mmio.poke32(CORE_DBG_CON, dbg | 7u32)
+    fw.mmio.poke32(TIMER4_PRD, 0xFFFFFFFFu32)
+    fw.mmio.poke32(TIMER4_CNT, 0u32)
+    fw.mmio.poke32(TIMER4_CON, TIMER4_RUN)
+    let c0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    let t0: u32 = fw.mmio.peek32(TIMER4_CNT)
+    let guard: u32 = 0u32
+    while guard < 200000u32 {
+        let now: u32 = fw.mmio.peek32(TIMER4_CNT)
+        if now.wrapping_sub(t0) >= 240u32 {
+            break
+        }
+        guard += 1u32
+    }
+    let c1: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
+    let t1: u32 = fw.mmio.peek32(TIMER4_CNT)
+    let dc: u32 = c1.wrapping_sub(c0)
+    let dt: u32 = t1.wrapping_sub(t0)
+    fw.mmio.poke32(TIMER4_CON, 0u32)
+    ClockInfo {
+        mhz: classify_mhz(dc.to_u64(), dt.to_u64())
+        cycles: dc
+        t4_ticks: dt
+        pll0: fw.mmio.peek32(PLL0_CON0)
+        pll1: fw.mmio.peek32(PLL0_CON1)
+    }
+}
+
+pub fn detect_mhz() -> u32 needs { fw.mmio.Mmio } {
+    measure().mhz
+}
+
+test "classify 360 320 and 240 MHz ratios" {
+    // 10 us at 24 MHz is 240 TIMER4 ticks; core cycles are mhz * 10.
+    assert classify_mhz(3600u64, 240u64) == 360u32
+    assert classify_mhz(3200u64, 240u64) == 320u32
+    assert classify_mhz(2400u64, 240u64) == 240u32
+    // One-tick rounding and slight drift still snap to the known clocks.
+    assert classify_mhz(1500u64, 100u64) == 360u32
+    assert classify_mhz(1334u64, 100u64) == 320u32
+    assert classify_mhz(1000u64, 100u64) == 240u32
+    assert classify_mhz(1234u64, 0u64) == 0u32
+    // Unknown rate reports the nearest 10 MHz.
+    assert classify_mhz(1000u64, 100u64) == 240u32
+    assert classify_mhz(1125u64, 100u64) == 270u32
+}
+
+test "cycle and microsecond conversions" {
+    assert cycles_for_us(1000u32, 360u32) == 360_000u32
+    assert cycles_for_us(29u32, 320u32) == 9280u32
+    assert us_from_cycles(360_000u64, 360u32) == 1000u64
+    assert us_from_cycles(1000u64, 0u32) == 0u64
+}

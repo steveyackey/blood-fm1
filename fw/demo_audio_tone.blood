@@ -1,0 +1,55 @@
+namespace fw.demo_audio_tone
+
+// Step 2 port of firmware.demos.audio_tone on fw.audio: ~2.2 kHz square wave
+// (20-frame period at 44.1 kHz) at half scale (0x400000), stereo 24-bit
+// samples in 128-frame ALNK0 halves (2.90 ms each). The half size changed
+// from the original 32 frames, so the half count for a given time is ~1/4.
+
+fn frame_word(frame: u64) -> u32 {
+    let phase: u32 = (frame % 20u64).to_u32()
+    if phase < 10u32 {
+        0x00400000u32 // +0x400000 in the low 24 bits
+    } else {
+        0x00C00000u32 // -0x400000
+    }
+}
+
+@overflow(wrap)
+fn fill_half(addr: u32, start_frame: u64, frames: u32) needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < frames {
+        let w: u32 = frame_word(start_frame + i.to_u64())
+        fw.audio.write_frame(addr, i, w, w)
+        i += 1u32
+    }
+}
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        let a: fw.audio.Audio = fw.audio.Audio.new()
+        let frames: u32 = a.frames
+        fill_half(a.base, 0u64, frames)
+        fill_half(a.base + a.half_bytes(), frames.to_u64(), frames)
+        a.setup()
+        a.enable()
+
+        let next_frame: u64 = (frames * 2u32).to_u64()
+        while true {
+            if a.next_half() is .Some(addr) {
+                fill_half(addr, next_frame, frames)
+                next_frame += frames.to_u64()
+            }
+        }
+    }
+    0u8
+}
+
+test "tone frame square wave and amplitude" {
+    assert frame_word(0u64) == 0x00400000u32
+    assert frame_word(9u64) == 0x00400000u32
+    assert frame_word(10u64) == 0x00C00000u32
+    assert frame_word(19u64) == 0x00C00000u32
+    assert frame_word(20u64) == 0x00400000u32
+}

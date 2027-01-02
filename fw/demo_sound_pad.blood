@@ -1,0 +1,41 @@
+namespace fw.demo_sound_pad
+
+// Step 2 integration demo: the pure `sound` engine renders a held chord into
+// fw.audio's two 128-frame ALNK0 halves with no heap allocation after init.
+// Engine lives in the caller's stack frame (~96 KiB, clear of the 2 KiB audio
+// buffer at 0x01C50000 and the other fixed windows); render uses two 1 KiB
+// stack scratch arrays and writes 24-bit stereo words directly to the DMA
+// halves.
+
+@export("fw_entry")
+@overflow(wrap)
+pub fn entry() -> u8 {
+    provide { fw.mmio.Mmio } {
+        let engine: sound.Engine = sound.Engine.new()
+        engine.init(sound.Config {
+            sample_rate: sound.SAMPLE_RATE
+            repeatable: true
+            seed: 20270102u64
+        })
+        let _ = engine.push_event(sound.Event.clock(0u64, 0u32, 0.0f32, 120.0f32))
+        let notes: [u8; 5] = [50u8, 57u8, 62u8, 65u8, 69u8]
+        let i: u64 = 0u64
+        while i < 5u64 {
+            let _ = engine.push_event(sound.Event.note_on(0u64, 0u32, 0.0f32, notes[i]))
+            i += 1u64
+        }
+
+        let a: fw.audio.Audio = fw.audio.Audio.new()
+        a.start_engine(mut engine)
+        while true {
+            let _ = a.poll_engine(mut engine)
+        }
+    }
+    0u8
+}
+
+test "pad demo notes are ascending" {
+    let notes: [u8; 5] = [50u8, 57u8, 62u8, 65u8, 69u8]
+    assert notes[0] < notes[4]
+    assert notes[0] == 50u8
+}

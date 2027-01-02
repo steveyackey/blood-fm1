@@ -1,0 +1,394 @@
+namespace fw.panel
+
+// FM-1 front panel: 11 columns x 6 rows (PA0, PA5..PA8, PB7), two 74HC595
+// column shift registers (PA4 SER, PA3 SRCLK, PA1 RCLK), 27 note keys + 14
+// buttons (controls 0..40), 7 quadrature encoders, four multiplexed LED lines
+// (PA9, PA10, PH6, PH9) and the master pot on SARADC channel 4.
+
+pub const PA_OUT: u32 = 0x00050000u32
+pub const PA_IN: u32 = 0x00050004u32
+pub const PB_IN: u32 = 0x00050044u32
+pub const PH_OUT: u32 = 0x000501C0u32
+
+pub const PA_SER: u32 = 1u32 << 4u32
+pub const PA_SRCLK: u32 = 1u32 << 3u32
+pub const PA_RCLK: u32 = 1u32 << 1u32
+
+pub const ADC_CON: u32 = 0x00013100u32
+pub const ADC_RES: u32 = 0x00013104u32
+pub const ADC_POT_CHANNEL: u32 = 4u32
+pub const ADC_BATTERY_CHANNEL: u32 = 3u32
+
+pub const CONTROL_COUNT: u32 = 41u32
+pub const NOTE_KEY_FIRST: u8 = 14u8
+pub const NOTE_KEY_LAST: u8 = 40u8
+pub const NOTE_KEY_BASE_MIDI: u8 = 53u8 // F3; control 14 = F3, 21 = C4
+
+// Physical rows 0..5 = PA0, PA5, PA6, PA7, PA8, PB7. Rows 0 and 5 have no
+// keys (encoder contacts only). Value is the matrix control number, -1 none.
+pub const KEYMAP: [i8; 66] = [
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    5, 11, 4, 10, 3, 9, 2, 8, -1, -1, -1,
+    34, 35, 36, 37, 38, 40, 39, 13, 7, 6, 12,
+    23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+    0, 1, 15, 14, 17, 16, 19, 18, 20, 21, 22,
+    -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+]
+
+// Encoders as (colA, rowA, colB, rowB), physical row = 0..5.
+pub const ENC: [u8; 28] = [
+    0, 0, 1, 0,
+    2, 0, 3, 0,
+    8, 1, 9, 1,
+    8, 0, 9, 0,
+    6, 0, 7, 0,
+    4, 0, 5, 0,
+    0, 5, 1, 5,
+]
+
+pub fn key_at(row: u32, col: u32) -> i32 {
+    if row >= 6u32 || col >= 11u32 {
+        -1i32
+    } else {
+        KEYMAP[(row * 11u32 + col).to_u64()].to_i32()
+    }
+}
+
+pub fn is_note_key(control: u8) -> bool {
+    control >= NOTE_KEY_FIRST && control <= NOTE_KEY_LAST
+}
+
+pub fn note_of_control(control: u8) -> u8 {
+    if is_note_key(control) {
+        NOTE_KEY_BASE_MIDI + (control - NOTE_KEY_FIRST)
+    } else {
+        0u8
+    }
+}
+
+pub fn key_row_col(control: u8) -> (u8, u8) {
+    let r: u32 = 0u32
+    while r < 6u32 {
+        let c: u32 = 0u32
+        while c < 11u32 {
+            if key_at(r, c) == control.to_i32() {
+                return (r.to_u8(), c.to_u8())
+            }
+            c += 1u32
+        }
+        r += 1u32
+    }
+    (0xFFu8, 0xFFu8)
+}
+
+// Quadrature states in board order: 0=(0,0) 1=(1,0) 2=(1,1) 3=(0,1).
+// Clockwise runs the states backwards (0->3->2->1->0), so +1 = clockwise.
+pub fn quadrature_step(old: u8, next: u8) -> i8 {
+    let o: u32 = old.to_u32() & 3u32
+    let n: u32 = next.to_u32() & 3u32
+    if o == n {
+        0i8
+    } else if ((o + 3u32) & 3u32) == n {
+        1i8
+    } else if ((o + 1u32) & 3u32) == n {
+        -1i8
+    } else {
+        0i8
+    }
+}
+
+// Pack port A/B input pins into 6 low bits: bit0 PA0, bit1 PA5, bit2 PA6,
+// bit3 PA7, bit4 PA8, bit5 PB7. Active low pins become 1 when pressed.
+@overflow(wrap)
+pub fn pack_rows(pa_in: u32, pb_in: u32) -> u8 {
+    let low: u32 = 0u32
+    if (pa_in & (1u32 << 0u32)) == 0u32 { low |= 1u32 }
+    if (pa_in & (1u32 << 5u32)) == 0u32 { low |= 2u32 }
+    if (pa_in & (1u32 << 6u32)) == 0u32 { low |= 4u32 }
+    if (pa_in & (1u32 << 7u32)) == 0u32 { low |= 8u32 }
+    if (pa_in & (1u32 << 8u32)) == 0u32 { low |= 16u32 }
+    if (pb_in & (1u32 << 7u32)) == 0u32 { low |= 32u32 }
+    low.to_u8()
+}
+
+pub fn read_rows() -> u8 needs { fw.mmio.Mmio } {
+    let pa: u32 = fw.mmio.peek32(PA_IN)
+    let pb: u32 = fw.mmio.peek32(PB_IN)
+    pack_rows(pa, pb)
+}
+
+@overflow(wrap)
+pub fn shift_word(word: u32) needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 16u32 {
+        let bit: u32 = (word >> (15u32 - i)) & 1u32
+        let ser: u32 = bit << 4u32
+        fw.mmio.poke32(PA_OUT, ser)
+        fw.mmio.poke32(PA_OUT, ser | PA_SRCLK)
+        i += 1u32
+    }
+    fw.mmio.poke32(PA_OUT, 0u32)
+}
+
+pub fn latch_columns() needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(PA_OUT, 0u32)
+    fw.mmio.poke32(PA_OUT, PA_RCLK)
+    fw.mmio.poke32(PA_OUT, 0u32)
+}
+
+@overflow(wrap)
+pub fn select_column(col: u32) needs { fw.mmio.Mmio } {
+    let word: u32 = 0xFFFFu32 ^ (1u32 << (col & 15u32))
+    shift_word(word)
+    latch_columns()
+}
+
+@overflow(wrap)
+pub fn delay(iterations: u32) needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    let sink: u32 = 0u32
+    while i < iterations {
+        sink = sink ^ fw.mmio.peek32(PA_IN)
+        i += 1u32
+    }
+    if sink == 0x12345678u32 {
+        fw.mmio.poke32(0x01C6F008u32, sink)
+    }
+}
+
+// Lit row lines: rows bits 1..4 map to PA9, PA10, PH6, PH9.
+pub fn drive_led_rows(rows: u32) needs { fw.mmio.Mmio } {
+    let pa: u32 = 0u32
+    let ph: u32 = 0u32
+    if (rows & (1u32 << 1u32)) != 0u32 { pa |= 1u32 << 9u32 }
+    if (rows & (1u32 << 2u32)) != 0u32 { pa |= 1u32 << 10u32 }
+    if (rows & (1u32 << 3u32)) != 0u32 { ph |= 1u32 << 6u32 }
+    if (rows & (1u32 << 4u32)) != 0u32 { ph |= 1u32 << 9u32 }
+    fw.mmio.poke32(PH_OUT, ph)
+    fw.mmio.poke32(PA_OUT, pa)
+}
+
+pub fn clear_leds() needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(PA_OUT, 0u32)
+    fw.mmio.poke32(PH_OUT, 0u32)
+}
+
+// SARADC one-shot conversion (channel 3 battery or 4 master pot; 0..1023
+// after masking to 10 bits).
+pub fn read_adc(channel: u32) -> u16 needs { fw.mmio.Mmio } {
+    let con: u32 = 0x4000u32 | ((channel & 0xFu32) << 8u32) | 0x10u32 | 0x40u32
+    fw.mmio.poke32(ADC_CON, con)
+    let guard: u32 = 0u32
+    while guard < 100000u32 {
+        if (fw.mmio.peek32(ADC_CON) & 0x80u32) != 0u32 {
+            break
+        }
+        guard += 1u32
+    }
+    let sample: u32 = fw.mmio.peek32(ADC_RES) & 0x3FFu32
+    fw.mmio.poke32(ADC_CON, 0x40u32)
+    sample.to_u16()
+}
+
+pub fn read_pot() -> u16 needs { fw.mmio.Mmio } {
+    read_adc(ADC_POT_CHANNEL)
+}
+
+pub fn read_battery() -> u16 needs { fw.mmio.Mmio } {
+    read_adc(ADC_BATTERY_CHANNEL)
+}
+
+pub struct Panel {
+    /// Bit i is set while control i (0..40) is held.
+    pub keys: u64
+    pub pressed: u64
+    pub released: u64
+    pub enc_state: [u8; 7]
+    pub enc_steps: [i32; 7]
+    /// Last control found in the most recent scan + 1, 0 when none.
+    pub last_key1: u32
+    pub scans: u32
+    /// Desired steady LEDs, bit i = control i lit.
+    pub leds: u64
+    /// If true the four-row sweep used by led_blink runs when no key is down.
+    pub chase_enabled: bool
+    pub chase: u32
+}
+
+pub fn Panel.new() -> Panel {
+    Panel {
+        keys: 0u64
+        pressed: 0u64
+        released: 0u64
+        enc_state: [0u8; 7]
+        enc_steps: [0i32; 7]
+        last_key1: 0u32
+        scans: 0u32
+        leds: 0u64
+        chase_enabled: false
+        chase: 0u32
+    }
+}
+
+pub fn Panel.set_leds(mut p: Panel, mask: u64) {
+    p.leds = mask & ((1u64 << 41u64) - 1u64)
+}
+
+pub fn Panel.encoder_steps(p: Panel, id: u8) -> i32 {
+    if id < 7u8 { p.enc_steps[id.to_u64()] } else { 0i32 }
+}
+
+/// Take whole detents (4 quadrature steps each) from encoder `id`, leaving
+/// the remainder for the next turn.
+pub fn Panel.take_encoder_clicks(mut p: Panel, id: u8) -> i32 {
+    if id >= 7u8 {
+        return 0i32
+    }
+    let idx: u64 = id.to_u64()
+    let steps: i32 = p.enc_steps[idx]
+    let clicks: i32 = if steps >= 0i32 { steps / 4i32 } else { -((-steps) / 4i32) }
+    p.enc_steps[idx] = steps - clicks * 4i32
+    clicks
+}
+
+// One full 11-column scan. Updates keys/pressed/released, encoders, last key
+// and scans; drives LEDs when chase is enabled or any steady LED bit is set.
+@overflow(wrap)
+pub fn Panel.scan(mut p: Panel, delay_iters: u32) needs { fw.mmio.Mmio } {
+    let new_keys: u64 = 0u64
+    let found1: u32 = 0u32
+    let a_seen: [bool; 7] = [false; 7]
+    let b_seen: [bool; 7] = [false; 7]
+    let col: u32 = 0u32
+    while col < 11u32 {
+        select_column(col)
+        let low: u8 = read_rows()
+        let col_key_row: u32 = 0u32
+        let row: u32 = 1u32
+        while row < 5u32 {
+            if (low.to_u32() & (1u32 << row)) != 0u32 {
+                let k: i32 = key_at(row, col)
+                if k >= 0i32 {
+                    let c: u32 = k.to_u32()
+                    if c < 41u32 {
+                        new_keys |= 1u64 << c
+                        found1 = c + 1u32
+                        col_key_row = row
+                    }
+                }
+            }
+            row += 1u32
+        }
+        // Sample the two contacts of every encoder that lives in this column.
+        let e: u32 = 0u32
+        while e < 7u32 {
+            let base: u64 = (e * 4u32).to_u64()
+            let col_a: u32 = ENC[base].to_u32()
+            let row_a: u32 = ENC[base + 1u64].to_u32()
+            let col_b: u32 = ENC[base + 2u64].to_u32()
+            let row_b: u32 = ENC[base + 3u64].to_u32()
+            if col_a == col && (low.to_u32() & (1u32 << row_a)) != 0u32 {
+                a_seen[e.to_u64()] = true
+            }
+            if col_b == col && (low.to_u32() & (1u32 << row_b)) != 0u32 {
+                b_seen[e.to_u64()] = true
+            }
+            e += 1u32
+        }
+
+        // LEDs share the selected column.
+        if p.chase_enabled {
+            let led_row: u32 = if col_key_row != 0u32 {
+                col_key_row
+            } else {
+                ((p.chase + col) & 3u32) + 1u32
+            }
+            drive_led_rows(1u32 << led_row)
+            delay(delay_iters)
+            clear_leds()
+        } else if p.leds != 0u64 {
+            let rows: u32 = 0u32
+            let r: u32 = 1u32
+            while r < 5u32 {
+                let k: i32 = key_at(r, col)
+                if k >= 0i32 {
+                    let c: u32 = k.to_u32()
+                    if ((p.leds >> c) & 1u64) != 0u64 {
+                        rows |= 1u32 << r
+                    }
+                }
+                r += 1u32
+            }
+            if rows != 0u32 {
+                drive_led_rows(rows)
+                delay(delay_iters)
+                clear_leds()
+            }
+        }
+        col += 1u32
+    }
+
+    p.released = p.keys & (0xFFFFFFFFFFFFFFFFu64 ^ new_keys)
+    p.pressed = new_keys & (0xFFFFFFFFFFFFFFFFu64 ^ p.keys)
+    p.keys = new_keys
+    p.last_key1 = found1
+
+    let e: u32 = 0u32
+    while e < 7u32 {
+        let a: bool = a_seen[e.to_u64()]
+        let b: bool = b_seen[e.to_u64()]
+        let st: u8 = if a {
+            if b { 2u8 } else { 1u8 }
+        } else if b {
+            3u8
+        } else {
+            0u8
+        }
+        let delta: i8 = quadrature_step(p.enc_state[e.to_u64()], st)
+        p.enc_state[e.to_u64()] = st
+        if delta != 0i8 {
+            p.enc_steps[e.to_u64()] += delta.to_i32()
+        }
+        e += 1u32
+    }
+    p.scans += 1u32
+    p.chase += 1u32
+}
+
+test "panel key map and note mapping" {
+    assert key_at(1u32, 0u32) == 5i32
+    assert key_at(1u32, 7u32) == 8i32
+    assert key_at(1u32, 8u32) == -1i32
+    assert key_at(2u32, 0u32) == 34i32
+    assert key_at(2u32, 10u32) == 12i32
+    assert key_at(3u32, 0u32) == 23i32
+    assert key_at(3u32, 10u32) == 33i32
+    assert key_at(4u32, 0u32) == 0i32
+    assert key_at(4u32, 9u32) == 21i32 // C4
+    assert key_at(0u32, 0u32) == -1i32
+    assert key_at(6u32, 0u32) == -1i32
+    assert is_note_key(14u8) && is_note_key(40u8) && !is_note_key(13u8)
+    assert note_of_control(21u8) == 60u8
+    assert note_of_control(14u8) == 53u8
+    assert note_of_control(40u8) == 79u8
+    assert note_of_control(0u8) == 0u8
+    assert key_row_col(21u8) == (4u8, 9u8)
+    assert key_row_col(5u8) == (1u8, 0u8)
+    assert key_row_col(99u8) == (0xFFu8, 0xFFu8)
+}
+
+test "panel rows pack and quadrature" {
+    assert pack_rows(0xFFFFu32, 0xFFFFu32) == 0u8
+    assert pack_rows(0xFFFFu32 ^ 0x20u32, 0xFFFFu32) == 2u8
+    assert pack_rows(0xFFFFu32 ^ 0x01u32, 0xFFFFu32) == 1u8
+    assert pack_rows(0xFFFFu32, 0xFFFFu32 ^ 0x80u32) == 32u8
+    assert pack_rows(0xFFFFu32 ^ 0x1E1u32, 0xFFFFu32 ^ 0x80u32) == 63u8
+    // Clockwise 0->3->2->1->0 gives +1 each; counter-clockwise gives -1.
+    assert quadrature_step(0u8, 3u8) == 1i8
+    assert quadrature_step(3u8, 2u8) == 1i8
+    assert quadrature_step(2u8, 1u8) == 1i8
+    assert quadrature_step(1u8, 0u8) == 1i8
+    assert quadrature_step(0u8, 1u8) == -1i8
+    assert quadrature_step(2u8, 2u8) == 0i8
+    assert quadrature_step(0u8, 2u8) == 0i8
+}
