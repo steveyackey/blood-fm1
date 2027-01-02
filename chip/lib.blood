@@ -206,6 +206,8 @@ pub struct Chip {
     pub cpu1_release: bool
     pub cpu1_released_once: bool
     pub dbg_cause: u32
+    pub pc_out: bool
+    pub pc_guard_spent: bool
     pub emu_con_reg: u32
     pub emu_cause: u32
     pub emu_msg: u32
@@ -458,6 +460,8 @@ pub fn Chip.with_memory(ram_size: u64, xip: Vec<u8>) -> Chip {
         cpu1_release: false,
         cpu1_released_once: false,
         dbg_cause: 0u32,
+        pc_out: false,
+        pc_guard_spent: false,
         emu_con_reg: 3u32,
         emu_cause: 0u32,
         emu_msg: 0u32,
@@ -702,6 +706,20 @@ pub fn Chip.record_unknown(mut c: Chip, write: bool, addr: u32, width: u8, value
     }
 }
 
+// DBG_EN (0x1EEE340, core_regs word 208): bit 4 / bit 5 raise
+// DBG_MSG's AXI-read / AXI-write guard on a NULL-page access, as
+// fm1-emu's bus_invalid. (The cause is kept; the CPU exception pends only
+// while IRQ 1 is enabled for core 0.)
+@overflow(wrap)
+pub fn Chip.bus_invalid(mut c: Chip, bit: u32) {
+    if (c.core_regs[208u64] & (1u32 << bit)) != 0u32 {
+        c.dbg_cause = c.dbg_cause | (1u32 << bit)
+        if Chip.irq_enabled(c, 0u8, IRQ_EXCEPTION) {
+            c.exc_pending = true
+        }
+    }
+}
+
 /// Raw 32-bit read with no logging. `None` means unmapped.
 @overflow(wrap)
 pub fn Chip.read32_opt(mut c: Chip, addr: u32) -> Option<u32> {
@@ -733,7 +751,12 @@ pub fn Chip.read32_opt(mut c: Chip, addr: u32) -> Option<u32> {
     let a: u32 = addr & 0xFFFFFFFCu32
     match Chip.read_io(mut c, a) {
         .Some(v) => .Some(v),
-        .None => .None,
+        .None => {
+            if a < 0x1000u32 {
+                Chip.bus_invalid(mut c, 4u32)
+            }
+            .None
+        }
     }
 }
 
@@ -849,6 +872,9 @@ pub fn Chip.write32(mut c: Chip, addr: u32, value: u32) {
     if Chip.write_io(mut c, ra, value) {
         return
     }
+    if ra < 0x1000u32 {
+        Chip.bus_invalid(mut c, 5u32)
+    }
     Chip.record_unknown(mut c, true, addr, 4u8, value)
 }
 
@@ -884,9 +910,17 @@ pub fn Chip.write16(mut c: Chip, addr: u32, value: u16) {
             if Chip.write_io(mut c, a, merged) {
                 return
             }
+            if a < 0x1000u32 {
+                Chip.bus_invalid(mut c, 5u32)
+            }
             Chip.record_unknown(mut c, true, addr, 2u8, value.to_u32())
         }
-        .None => Chip.record_unknown(mut c, true, addr, 2u8, value.to_u32()),
+        .None => {
+            if a < 0x1000u32 {
+                Chip.bus_invalid(mut c, 5u32)
+            }
+            Chip.record_unknown(mut c, true, addr, 2u8, value.to_u32())
+        },
     }
 }
 
@@ -921,9 +955,17 @@ pub fn Chip.write8(mut c: Chip, addr: u32, value: u8) {
             if Chip.write_io(mut c, a, merged) {
                 return
             }
+            if a < 0x1000u32 {
+                Chip.bus_invalid(mut c, 5u32)
+            }
             Chip.record_unknown(mut c, true, addr, 1u8, value.to_u32())
         }
-        .None => Chip.record_unknown(mut c, true, addr, 1u8, value.to_u32()),
+        .None => {
+            if a < 0x1000u32 {
+                Chip.bus_invalid(mut c, 5u32)
+            }
+            Chip.record_unknown(mut c, true, addr, 1u8, value.to_u32())
+        },
     }
 }
 

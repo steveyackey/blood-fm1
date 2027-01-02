@@ -72,6 +72,12 @@ pub fn Board.append_state(b: Board, mut out: std.bytes.Bytes) {
     for i in 0..41u64 {
         wbool(mut out, k.keys_down[i])
     }
+    for i in 0..41u64 {
+        out.push_u32_le(k.key_from[i].to_bits())
+        out.push_u32_le(k.key_to[i].to_bits())
+        out.push_u64_le(k.key_t0[i])
+        out.push_u64_le(k.key_dur[i])
+    }
     out.push_u32_le(8u32)
     for i in 0..8u64 {
         out.push_byte(k.enc_state[i])
@@ -199,6 +205,16 @@ fn rkeys(mut r: chip.StateReader) -> Keys fails { chip.StateError } {
     for i in 0..41u64 {
         keys_down[i] = r.bool("board.keys.keys_down")?
     }
+    let key_from: [f32; 41] = [0.0f32; 41]
+    let key_to: [f32; 41] = [0.0f32; 41]
+    let key_t0: [u64; 41] = [0u64; 41]
+    let key_dur: [u64; 41] = [0u64; 41]
+    for i in 0..41u64 {
+        key_from[i] = std.f32.from_bits(r.u32()?)
+        key_to[i] = std.f32.from_bits(r.u32()?)
+        key_t0[i] = r.u64()?
+        key_dur[i] = r.u64()?
+    }
     let en: u64 = r.len_u32(16u64)?
     check_exact(en, 8u64, "board.keys.enc_state")?
     let enc_state: [u8; 8] = [0u8; 8]
@@ -221,6 +237,10 @@ fn rkeys(mut r: chip.StateReader) -> Keys fails { chip.StateError } {
         shift: shift,
         latched: latched,
         keys_down: keys_down,
+        key_from: key_from,
+        key_to: key_to,
+        key_t0: key_t0,
+        key_dur: key_dur,
         enc_state: enc_state,
         enc_pending: enc_pending,
         enc_next: enc_next,

@@ -24,6 +24,7 @@ fn ct_plan(move ids: Vec<str>, ms: u64) -> CheckPlan {
         has_shard: false,
         cache: .None,
         out: .None,
+        pcm: .None,
         json: true,
         quiet: true,
     }
@@ -620,6 +621,36 @@ test "check gates expected silence dropouts unknown resets exceptions" {
     assert reset_gate.contains("chip reset during run: 2")
     assert reset_gate.contains("watchdog")
     assert check_reset_name(chip.P33_RST_SOFT) == "soft"
+    // A firmware soft reset with an exact pinned audio match is faithful
+    // reference behavior (e.g. visceratape) and allowed; with no oracle it fails.
+    let soft_ok_gate: str = check_gate_reasons(
+        sc,
+        ok_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        2u64,
+        chip.P33_RST_SOFT,
+        0u64,
+        "",
+    )
+    assert soft_ok_gate.is_empty()
+    let soft_upd_gate: str = check_gate_reasons(
+        sc,
+        upd_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        1u64,
+        chip.P33_RST_SOFT,
+        0u64,
+        "",
+    )
+    assert soft_upd_gate.contains("chip reset during run: 1")
 
     let exc_gate: str = check_gate_reasons(
         sc,

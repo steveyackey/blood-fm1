@@ -292,6 +292,8 @@ pub fn Chip.append_state(c: Chip, mut out: std.bytes.Bytes) {
     wb(mut out, c.cpu1_release)
     wb(mut out, c.cpu1_released_once)
     out.push_u32_le(c.dbg_cause)
+    wb(mut out, c.pc_out)
+    wb(mut out, c.pc_guard_spent)
     out.push_u32_le(c.emu_con_reg)
     out.push_u32_le(c.emu_cause)
     out.push_u32_le(c.emu_msg)
@@ -592,6 +594,8 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
     let cpu1_release: bool = r.bool("chip.cpu1_release")?
     let cpu1_released_once: bool = r.bool("chip.cpu1_released_once")?
     let dbg_cause: u32 = r.u32()?
+    let pc_out: bool = r.bool("chip.pc_out")?
+    let pc_guard_spent: bool = r.bool("chip.pc_guard_spent")?
     let emu_con_reg: u32 = r.u32()?
     let emu_cause: u32 = r.u32()?
     let emu_msg: u32 = r.u32()?
@@ -796,6 +800,8 @@ pub fn Chip.decode_state(mut r: StateReader) -> Chip fails { StateError } {
         cpu1_release: cpu1_release,
         cpu1_released_once: cpu1_released_once,
         dbg_cause: dbg_cause,
+        pc_out: pc_out,
+        pc_guard_spent: pc_guard_spent,
         emu_con_reg: emu_con_reg,
         emu_cause: emu_cause,
         emu_msg: emu_msg,

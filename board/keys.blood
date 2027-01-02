@@ -52,6 +52,11 @@ pub struct Keys {
     pub shift: u16,
     pub latched: u16,
     pub keys_down: [bool; 41],
+    /// Key pill force ramps (fm1-emu Ramp: from -> to over dur cycles from t0).
+    pub key_from: [f32; 41],
+    pub key_to: [f32; 41],
+    pub key_t0: [u64; 41],
+    pub key_dur: [u64; 41],
     /// Quadrature state 0..3 per encoder.
     pub enc_state: [u8; 8],
     /// Pending quadrature transitions (negative = counter-clockwise).
@@ -68,6 +73,10 @@ pub fn Keys.new() -> Keys {
         shift: 0xFFFFu16,
         latched: 0xFFFFu16,
         keys_down: [false; 41],
+        key_from: [0.0f32; 41],
+        key_to: [0.0f32; 41],
+        key_t0: [0u64; 41],
+        key_dur: [0u64; 41],
         enc_state: [0u8; 8],
         enc_pending: [0i32; 8],
         enc_next: [0u64; 8],
@@ -78,16 +87,50 @@ pub fn Keys.new() -> Keys {
     }
 }
 
-pub fn Keys.set_key(mut k: Keys, control: u8, down: bool) -> bool {
+/// Force a key's pill lands at for the FM-1's default velocity (100):
+/// 1.0 for the buttons, 0.33 + 0.67 * vel / 127 for the note keys.
+pub fn key_force_target(control: u8) -> f32 {
+    if control < 14u8 {
+        1.0f32
+    } else {
+        0.33f32 + 0.67f32 * 100.0f32 / 127.0f32
+    }
+}
+
+/// Current pill force of a key at cycle `t`, from its last press/release ramp.
+pub fn Keys.key_force_at(k: Keys, idx: u64, t: u64) -> f32 {
+    let dur: u64 = k.key_dur[idx]
+    if dur == 0u64 || t >= k.key_t0[idx] + dur {
+        return k.key_to[idx]
+    }
+    let from: f32 = k.key_from[idx]
+    let to: f32 = k.key_to[idx]
+    let elapsed: u64 = if t > k.key_t0[idx] { t - k.key_t0[idx] } else { 0u64 }
+    let x: f32 = elapsed.to_f64().to_f32() / dur.to_f64().to_f32()
+    from + (to - from) * x
+}
+
+pub fn Keys.set_key_at(mut k: Keys, control: u8, down: bool, t: u64, hz: u64) -> bool {
     if control > 40u8 {
         return false
     }
     let idx: u64 = control.to_u64()
     if k.keys_down[idx] != down {
+        let cur: f32 = Keys.key_force_at(k, idx, t)
+        let to: f32 = if down { key_force_target(control) } else { 0.0f32 }
+        let ms: f64 = if down { 1.5f64 } else { 8.0f64 }
+        k.key_from[idx] = cur
+        k.key_to[idx] = to
+        k.key_t0[idx] = t
+        k.key_dur[idx] = (hz.to_f64() * ms / 1000.0f64).to_u64()
         k.keys_down[idx] = down
         k.rows_dirty = true
     }
     true
+}
+
+pub fn Keys.set_key(mut k: Keys, control: u8, down: bool) -> bool {
+    Keys.set_key_at(mut k, control, down, k.now, chip.CPU_HZ)
 }
 
 pub fn Keys.key_down(k: Keys, control: u8) -> bool {

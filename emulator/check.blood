@@ -6,7 +6,7 @@
 
 namespace emulator
 
-pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalog package id (from the cache) or path to a .fwsc package\n  --all                check every catalog package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz, stopped on guest cycles (default 8000; the catalog script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz, captured from the first ALNK0 half).\nA package whose cached hash differs from the catalog (updated/rebuild) is run but its catalog audio hash is unchecked.\nCore 1 is modeled (compat core release/slices); two-core audio hashes are checked like single-core.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match, no dropouts,\n      no unknown memory accesses, no chip resets, no CPU exceptions, no fault/gap.\n      Silent audio passes only when the pinned catalog hash matches silence (silent_expected=true).\n      Silent updated/unlisted packages (no catalog hash oracle) and silent pinned mismatches fail.\n      Unknown accesses are always a failure (strict by default; no --allow-unknown option).\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, or nothing checked.\n"
+pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalog package id (from the cache) or path to a .fwsc package\n  --all                check every catalog package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz, stopped on guest cycles (default 8000; the catalog script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --pcm FILE           write the captured raw s16le stereo PCM to FILE (debugging)\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz, captured from the first ALNK0 half).\nA package whose cached hash differs from the catalog (updated/rebuild) is run but its catalog audio hash is unchecked.\nCore 1 is modeled (compat core release/slices); two-core audio hashes are checked like single-core.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match, no dropouts,\n      no unknown memory accesses, no chip resets (a soft reset is allowed when the full pinned audio hash matches), no CPU exceptions, no fault/gap.\n      Silent audio passes only when the pinned catalog hash matches silence (silent_expected=true).\n      Silent updated/unlisted packages (no catalog hash oracle) and silent pinned mismatches fail.\n      Unknown accesses are always a failure (strict by default; no --allow-unknown option).\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, or nothing checked.\n"
 
 pub const CHECK_FULL_MS: u64 = 8000u64
 pub const CHECK_DEFAULT_MS: u64 = CHECK_FULL_MS
@@ -28,6 +28,7 @@ pub struct CheckPlan {
     pub has_shard: bool
     pub cache: Option<str>
     pub out: Option<str>
+    pub pcm: Option<str>
     pub json: bool
     pub quiet: bool
 }
@@ -84,6 +85,7 @@ pub fn parse_check_args(args: [str]) -> CheckParse {
     let has_shard: bool = false
     let cache: Option<str> = .None
     let out: Option<str> = .None
+    let pcm: Option<str> = .None
     let json: bool = false
     let quiet: bool = false
     let i: u64 = 0u64
@@ -156,6 +158,21 @@ pub fn parse_check_args(args: [str]) -> CheckParse {
                 return CheckParse.Usage { message: "--cache needs a non-empty directory" }
             }
             cache = .Some(v.clone())
+        } else if a == "--pcm" || a.starts_with("--pcm=") {
+            let v: str = ""
+            if a == "--pcm" {
+                if i + 1u64 >= n {
+                    return CheckParse.Usage { message: "--pcm needs a file path" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            if v.is_empty() {
+                return CheckParse.Usage { message: "--pcm needs a non-empty file path" }
+            }
+            pcm = .Some(v.clone())
         } else if a == "--out" || a.starts_with("--out=") {
             let v: str = ""
             if a == "--out" {
@@ -194,6 +211,7 @@ pub fn parse_check_args(args: [str]) -> CheckParse {
             has_shard: has_shard,
             cache: cache,
             out: out,
+            pcm: pcm,
             json: json,
             quiet: quiet,
         },
@@ -872,7 +890,7 @@ pub fn check_gate_reasons(
         }
         reasons.push("unknown memory access: ${unknown_count} access(es); first: ${first}${sample_note}")
     }
-    if resets > 0u64 {
+    if resets > 0u64 && !(audio.status == "match" && reset_cause == chip.P33_RST_SOFT) {
         let rn: str = check_reset_name(reset_cause)
         reasons.push("chip reset during run: ${resets} reset(s) (last cause ${rn} 0x${hex_width(reset_cause.to_u64(), 2u64)})")
     }
@@ -1097,7 +1115,8 @@ fn check_run_machine(
     info: CheckCatalogInfo,
     package_status: str,
     requested_ms: u64,
-) -> CheckPackageResult {
+    pcm_path: Option<str>,
+) -> CheckPackageResult needs { std.sys.Fs } {
     let expected_pkg: str = if info.present { info.package.clone() } else { "" }
     let _inputs: u64 = schedule_check_script(mut m)
     let limit_cycles: u64 = requested_ms * CYCLES_PER_MS
@@ -1207,6 +1226,15 @@ fn check_run_machine(
         }
     }
     drain_check_audio(mut m, mut pcm)
+    match pcm_path {
+        .Some(pcm_out) => {
+            match try { std.sys.Fs.write_atomic(pcm_out, pcm.view_of())? } {
+                .Ok(_unit) => {}
+                .Err(_e) => {}
+            }
+        }
+        .None => {}
+    }
     let end_ns: u64 = std.perf.now_ns()
     let wall_ns: u64 = if end_ns >= started_ns { end_ns - started_ns } else { 0u64 }
     let wall_ms: f64 = wall_ns.to_f64() / 1000000.0
@@ -1344,6 +1372,7 @@ fn check_run_file(
     target: CheckTarget,
     entries: [CatalogEntry],
     requested_ms: u64,
+    pcm_path: Option<str>,
 ) -> CheckPackageResult needs { std.sys.Fs } {
     let info: CheckCatalogInfo = match target.entry_index {
         .Some(idx) => catalog_check_info(entries, idx),
@@ -1398,6 +1427,7 @@ fn check_run_file(
             info,
             package_status,
             requested_ms,
+            pcm_path,
         ),
         .Err(e) => {
             let reason: str = "invalid .fwsc package: $e"
@@ -1463,7 +1493,7 @@ pub fn check_execute(
     while ti < targets.len() {
         let t: CheckTarget = clone_check_target(targets[ti])
         let label_for_file: str = t.label.clone()
-        let r: CheckPackageResult = check_run_file(t, entries, plan.ms)
+        let r: CheckPackageResult = check_run_file(t, entries, plan.ms, plan.pcm)
         if out_enabled {
             let ok_write: bool = write_check_result(out_dir, label_for_file, r)
             if !ok_write && out_note.is_empty() {

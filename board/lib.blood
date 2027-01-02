@@ -32,7 +32,7 @@ pub fn Board.new() -> Board {
         audio: Audio.new(),
         pot: 900u16,
         battery: 640u16,
-        row_analog: [1023u16, 1023u16, 1023u16],
+        row_analog: [1023u16, 1023u16, 512u16],
         pa_out: 0u32,
         ph_out: 0u32,
         backlight_on: true,
@@ -48,6 +48,10 @@ pub fn Board.with_audio_capacity(cap: u64) -> Board {
 
 pub fn Board.set_key(mut b: Board, control: u8, down: bool) -> bool {
     b.keys.set_key(control, down)
+}
+
+pub fn Board.set_key_at(mut b: Board, control: u8, down: bool, cycle: u64, hz: u64) -> bool {
+    b.keys.set_key_at(control, down, cycle, hz)
 }
 
 pub fn Board.key_down(b: Board, control: u8) -> bool {
@@ -84,22 +88,13 @@ pub fn Board.set_row_analog(mut b: Board, ch: u8, value: u16) {
     }
 }
 
-fn b_pill_reading(f: f64, rs: f64) -> f64 {
-    if f <= 0.001f64 {
-        return 1023.0f64
+fn b_pill_reading(f: f32, rs: f32) -> f32 {
+    if f <= 0.001f32 {
+        return 1023.0f32
     }
-    let ff: f64 = if f > 1.0f64 { 1.0f64 } else { f }
-    let r: f64 = 100.0f64 * ff.pow(-3.06f64)
-    186.0f64 + 837.0f64 * r / (r + rs)
-}
-
-fn b_key_force(id: u8) -> f64 {
-    if id < 14u8 {
-        1.0f64
-    } else {
-        // default key velocity 100/127: 0.33 + 0.67 * vel / 127
-        0.33f64 + 0.67f64 * 100.0f64 / 127.0f64
-    }
+    let ff: f32 = if f > 1.0f32 { 1.0f32 } else { f }
+    let r: f32 = 100.0f32 * (ff.to_f64().pow(-3.06f64)).to_f32()
+    186.0f32 + 837.0f32 * r / (r + rs)
 }
 
 /// The SARADC reading of analog key row `ch` (0 = PA7 row 3, 1 = PA8 row 4):
@@ -118,35 +113,35 @@ pub fn Board.row_pill_reading(b: Board, c: chip.Chip, ch: u8) -> Option<u16> {
     let pa_pu: u32 = c.gpio_regs[4]
     let pa_hd0: u32 = c.gpio_regs[6]
     let pa_hd: u32 = c.gpio_regs[7]
-    let rs: f64 = if (pa_dir & m) == 0u32 {
+    let rs: f32 = if (pa_dir & m) == 0u32 {
         if (b.pa_out & m) == 0u32 {
             return .Some(0u16)
         }
         let sel: u32 = (if (pa_hd0 & m) != 0u32 { 1u32 } else { 0u32 })
             | (if (pa_hd & m) != 0u32 { 2u32 } else { 0u32 })
         if sel == 0u32 {
-            312.0f64
+            312.0f32
         } else if sel == 1u32 {
-            132.0f64
+            132.0f32
         } else if sel == 2u32 {
-            51.0f64
+            51.0f32
         } else {
-            35.0f64
+            35.0f32
         }
     } else if (pa_pu & m) != 0u32 {
-        10000.0f64
+        10000.0f32
     } else {
         return .None
     }
     let lat: u32 = b.keys.latched.to_u32()
-    let v: f64 = 1023.0f64
+    let v: f32 = 1023.0f32
     let col: u64 = 0u64
     while col < 11u64 {
         if ((lat >> col.to_u32()) & 1u32) == 0u32 {
             let id: i8 = key_at(row, col)
-            if id >= 0i8 && b.keys.keys_down[id.to_u64()] {
-                let f: f64 = b_key_force(id.to_u8())
-                let pv: f64 = b_pill_reading(f, rs)
+            if id >= 0i8 {
+                let f: f32 = b.keys.key_force_at(id.to_u64(), c.cycles)
+                let pv: f32 = b_pill_reading(f, rs)
                 if pv < v {
                     v = pv
                 }
@@ -154,7 +149,7 @@ pub fn Board.row_pill_reading(b: Board, c: chip.Chip, ch: u8) -> Option<u16> {
         }
         col = col + 1u64
     }
-    let r: f64 = v.round()
+    let r: f64 = (v.to_f64()).round()
     if r < 0.0f64 {
         .Some(0u16)
     } else if r > 1023.0f64 {

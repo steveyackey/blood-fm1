@@ -55,6 +55,11 @@ pub const MACHINE_CPU_MHZ: u64 = 240000000u64;
 pub const MACHINE_CYCLES_PER_MS: u64 = 240000u64;
 /// Core 0 runs in slices of this many instructions before core 1 gets a turn.
 pub const MACHINE_CORE_SLICE: u32 = 1024u32;
+/// fm1-live's benchmark runner calls m.run(100_000): within each call the
+/// reference run_dual slices core 0 in 1024s and a final remainder slice.
+pub const MACHINE_BENCH_CHUNK: u32 = 100000u32;
+/// reference SOLO_CHUNK: a call that releases core 1 rounds its solo done up to this.
+pub const MACHINE_SOLO_CHUNK: u32 = 4096u32;
 /// Core 1 boot fallback entry and stack pointers (fm1-emu released_cpu1).
 pub const MACHINE_CORE1_ENTRY_WORD: u32 = 0x01C7FFF8u32;
 pub const MACHINE_CORE1_FALLBACK_ENTRY: u32 = 0x01C022B6u32;
@@ -141,6 +146,10 @@ pub struct MachineBus {
     pub compat_c1_polls: bool
     pub compat_mode: bool
     pub compat_adc_noise: u32
+    /// Reference-like icache occupancy (compat only): bits for fetched XIP
+    /// and RAM instruction addresses, so block lookahead's flags_read_later
+    /// bus peeks run once per instruction as in fm1-emu's fetch_at.
+    pub ref_fetched: Vec<u8>
 }
 
 pub fn MachineBus.new(move chip: chip.Chip, move board: board.Board) -> MachineBus {
@@ -161,6 +170,7 @@ pub fn MachineBus.new(move chip: chip.Chip, move board: board.Board) -> MachineB
         compat_c1_polls: false,
         compat_mode: false,
         compat_adc_noise: 1u32,
+        ref_fetched: Vec.new<u8>(),
     }
 }
 
@@ -182,6 +192,7 @@ pub fn MachineBus.with_watches(move chip: chip.Chip, move board: board.Board, mo
         compat_c1_polls: false,
         compat_mode: false,
         compat_adc_noise: 1u32,
+        ref_fetched: Vec.new<u8>(),
     }
 }
 
@@ -207,6 +218,11 @@ fn compat_next_event(b: MachineBus) -> u64 {
     n = compat_min(n, c.usb_next)
     n = compat_min(n, c.wdt_at)
     n = compat_min(n, b.compat_next_input)
+    let ti: u64 = 0u64
+    while ti < c.tmr.len() {
+        n = compat_min(n, c.tmr[ti].next)
+        ti = ti + 1u64
+    }
     let k: board.Keys = b.board.keys
     let i: u64 = 0u64
     while i < 8u64 {
@@ -418,6 +434,16 @@ impl cpu.Bus for MachineBus {
 
     fn idle(mut b: MachineBus) {
         b.chip.idle_count = b.chip.idle_count + 1u64
+        // fm1-emu Periph::idle: with skip_idle and nothing pending, an idle
+        // instruction jumps the clock to just before the next timed event.
+        if b.compat_mode && b.compat_skip_idle && b.compat_core0 && !chip_any_pending(b.chip) {
+            let c: u64 = b.chip.cycles
+            let next: u64 = compat_next_event(b)
+            if next != MACHINE_NEVER && next > c.wrapping_add(1u64) {
+                b.compat_skipped = b.compat_skipped + (next - 1u64 - c)
+                b.chip.cycles = next - 1u64
+            }
+        }
     }
 
     fn raise_exception(mut b: MachineBus, cause: u32, culprit_pc: u32, reported_pc: u32) {
@@ -483,6 +509,10 @@ pub struct Machine {
     /// Core 0 slice scheduler: instructions used in the current slice.
     pub slice_used: u32
     pub slice_start_cycle: u64
+    /// Compat only: position in fm1-live's 100,000-instruction run call and
+    /// the current slice length (final call slice is shorter than 1024).
+    pub compat_chunk_done: u32
+    pub compat_slice_len: u32
     /// Core 1 interrupt delivery counters.
     pub irq_count1: u64
     pub last_irq1: i32
@@ -520,6 +550,8 @@ pub fn Machine.new(move core0: cpu.Cpu, move chip: chip.Chip, move board: board.
         core1_fault_kind: 0u8,
         slice_used: 0u32,
         slice_start_cycle: 0u64,
+        compat_chunk_done: 0u32,
+        compat_slice_len: MACHINE_CORE_SLICE,
         irq_count1: 0u64,
         last_irq1: -1i32,
         compat_mode: false,
@@ -626,7 +658,11 @@ fn Machine.from_fwsc_mode(bytes: [u8], compat: bool) -> Machine fails { package.
     let entry: u32 = entry64.to_u32()
     let xip_owned: Vec<u8> = pkg.xip.clone()
     let cm: chip.Chip = chip.Chip.with_flash_image(chip.DEFAULT_RAM_SIZE, xip_owned, flash)
-    // SFCENC left as fm1-emu's package boot: the app window is already decoded.
+    // The package loader's SFCENC: the chip key and the plain window from
+    // app_end, so the firmware's own SFCENC window setup (CON/UNENC) starts
+    // from the same value as fm1-live's package boot.
+    let app_end: u32 = pkg.end.to_u32()
+    chip.Chip.sfc_boot(mut cm, key, app_end)
     let core: cpu.Cpu = if compat {
         cpu.Cpu.boot_emu_compat(0u8, entry)
     } else {
@@ -711,9 +747,9 @@ pub fn Machine.schedule_usb_midi(mut m: Machine, cycle: u64, bytes: [u8]) -> u64
 
 fn apply_event(mut m: Machine, ev: InputEvent) {
     if ev.kind == INPUT_KEY_DOWN {
-        let _ok: bool = m.bus.board.set_key(ev.arg.to_u8(), true)
+        let _ok: bool = m.bus.board.set_key_at(ev.arg.to_u8(), true, ev.cycle, m.bus.chip.hz)
     } else if ev.kind == INPUT_KEY_UP {
-        let _ok: bool = m.bus.board.set_key(ev.arg.to_u8(), false)
+        let _ok: bool = m.bus.board.set_key_at(ev.arg.to_u8(), false, ev.cycle, m.bus.chip.hz)
     } else if ev.kind == INPUT_ENCODER {
         let _ok: bool = m.bus.board.set_encoder_delta(ev.arg.to_u8(), ev.arg2)
     } else if ev.kind == INPUT_POT {
@@ -823,6 +859,8 @@ fn service_chip_reset(mut m: Machine) {
             m.lock_owner = LOCK_NONE
             m.slice_used = 0u32
             m.slice_start_cycle = m.bus.chip.cycles
+            m.compat_chunk_done = 0u32
+            m.compat_slice_len = MACHINE_CORE_SLICE
             m.last_irq1 = -1i32
             m.bus.hit = empty_watch_hit()
             m.bus.compat_last_cnt_read = 0u64
@@ -871,6 +909,33 @@ fn irq_source_maybe_pending(m: Machine) -> bool {
         return true
     }
     false
+}
+
+// Guard registers 0x1EEE380..0x1EEE38F: window 0 high/low, window 1 high/low.
+// An instruction fetched outside both windows (when armed) runs, then raises
+// the CPU exception once per arm (DBG_CON bit 18 re-arms; DBG_MSG bit 12 is
+// set even when spent), as fm1-emu's pc_enter / guard_trip.
+fn pc_guard_enter(mut m: Machine, pc: u32) -> bool {
+    let high0: u32 = m.bus.chip.core_regs[224u64]
+    let low0: u32 = m.bus.chip.core_regs[225u64]
+    let high1: u32 = m.bus.chip.core_regs[226u64]
+    let low1: u32 = m.bus.chip.core_regs[227u64]
+    let armed: bool = high0 != 0u32 || high1 != 0u32
+    let inside: bool = (low0 <= pc && pc <= high0) || (low1 <= pc && pc <= high1)
+    let outside: bool = armed && !inside
+    let trip: bool = outside && !m.bus.chip.pc_out
+    m.bus.chip.pc_out = outside
+    trip
+}
+
+fn pc_guard_trip(mut m: Machine) {
+    m.bus.chip.dbg_cause = m.bus.chip.dbg_cause | (1u32 << 12u32)
+    if !m.bus.chip.pc_guard_spent {
+        m.bus.chip.pc_guard_spent = true
+        if chip.Chip.irq_enabled(m.bus.chip, 0u8, chip.IRQ_EXCEPTION) {
+            m.bus.chip.exc_pending = true
+        }
+    }
 }
 
 fn deliver_irq(mut m: Machine) {
@@ -1050,10 +1115,291 @@ fn compat_tick(mut m: Machine) {
     m.apply_due_events()
 }
 
+// Reference fm1-emu block building peeks ahead through the block with
+// fetch_at: a flag-setting fast instruction's decode runs flags_read_later,
+// which reads instruction words through the bus (including NULL-page reads
+// when a scan follows a call target 0), raising DBG_EN's bus guard. In the
+// compat path, mirror those fetch reads on new instruction fetches while the
+// guard is armed, and keep the reference icache occupancy in ref_fetched.
+@derive(Copy)
+struct RefInsn {
+    pub len: u32
+    pub fast: bool
+    pub may_jump: bool
+}
+
+fn ref_fetch_bit_index(b: MachineBus, pc: u32) -> i64 {
+    let xip_span: u32 = 0x80000u32
+    if pc >= chip.XIP_BASE && pc.wrapping_sub(chip.XIP_BASE) < xip_span {
+        return (pc.wrapping_sub(chip.XIP_BASE) >> 1u32).to_i64()
+    }
+    let ram_span: u32 = 0x80000u32
+    if pc >= b.chip.ram_base && pc.wrapping_sub(b.chip.ram_base) < b.chip.ram.len().to_u32()
+        && pc.wrapping_sub(b.chip.ram_base) < ram_span {
+        return 262144i64 + (pc.wrapping_sub(b.chip.ram_base) >> 1u32).to_i64()
+    }
+    -1i64
+}
+
+fn ref_bit_test(b: MachineBus, pc: u32) -> bool {
+    if b.ref_fetched.len() == 0u64 {
+        return false
+    }
+    let bit: i64 = ref_fetch_bit_index(b, pc)
+    if bit < 0i64 {
+        return false
+    }
+    let idx: u64 = bit.to_u64()
+    let byte: u8 = b.ref_fetched[idx >> 3u64]
+    ((byte >> (idx & 7u64).to_u8()) & 1u8) != 0u8
+}
+
+fn ref_bit_mark(mut b: MachineBus, pc: u32) {
+    if b.ref_fetched.len() == 0u64 {
+        b.ref_fetched = Vec.filled<u8>(65536u64, 0u8)
+    }
+    let bit: i64 = ref_fetch_bit_index(b, pc)
+    if bit < 0i64 {
+        return
+    }
+    let idx: u64 = bit.to_u64()
+    let byte: u8 = b.ref_fetched[idx >> 3u64]
+    b.ref_fetched[idx >> 3u64] = byte | (1u8 << (idx & 7u64).to_u8())
+}
+
+fn ref_fetch32(mut b: MachineBus, addr: u32) -> u32 {
+    let off: u32 = addr.wrapping_sub(b.chip.ram_base)
+    if off.to_u64() + 4u64 <= b.chip.ram.len() {
+        return chip.Chip.fetch32(b.chip, addr)
+    }
+    // Speculative lookahead fetch: bus side effects (DBG_EN guard) apply, but
+    // it is not an architectural firmware access, so do not log it unknown.
+    match chip.Chip.read32_opt(mut b.chip, addr) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+}
+
+fn ref_raw_fetch32(b: MachineBus, addr: u32) -> u32 {
+    chip.Chip.fetch32(b.chip, addr)
+}
+
+fn ref_group_sets_flags(dec: isa.Decoded) -> bool {
+    let g: u8 = dec.group
+    g == cpu.GROUP_ARITHMETIC || g == cpu.GROUP_BITOPS || g == cpu.GROUP_LOGIC
+        || g == cpu.GROUP_SHIFTS || g == cpu.GROUP_MULTIPLY
+}
+
+fn ref_sets_flags(dec: isa.Decoded) -> bool {
+    if ref_group_sets_flags(dec) {
+        return true
+    }
+    let id: str = isa.form_id(dec.form)
+    id == "cc.set" || id.starts_with("testset")
+}
+
+fn ref_reads_flags(dec: isa.Decoded) -> bool {
+    let id: str = isa.form_id(dec.form)
+    if id.starts_with("ifeq") || id.starts_with("ifne") {
+        return true
+    }
+    let s: str = isa.format(dec)
+    s.contains("+ c") || s.contains("- !c") || s.contains("<c>")
+        || s.contains("= psr") || s.contains("psr,") || s.contains("{psr")
+}
+
+fn ref_is_flag_producer(dec: isa.Decoded) -> bool {
+    let s: str = isa.format(dec)
+    if s.contains(" += ") || s.contains(" -= ") {
+        return true
+    }
+    if !s.starts_with("r") || s.contains("sp") {
+        return false
+    }
+    if !s.contains(" + ") && !s.contains(" - ") {
+        return false
+    }
+    if s.contains("*") {
+        return false
+    }
+    if s.contains("(") && !s.ends_with("(brev)") {
+        return false
+    }
+    true
+}
+
+fn ref_branch_target(dec: isa.Decoded, pc: u32) -> Option<u32> {
+    let i: u64 = dec.count.to_u64()
+    while i > 0u64 {
+        i -= 1u64
+        let f: isa.Field = isa.field_at(dec, i.to_u8())
+        if f.kind == isa.KIND_SIMM {
+            let off: u32 = (f.value & 0xFFFFFFFFi64).to_u32()
+            return .Some(pc.wrapping_add(dec.length.to_u32()).wrapping_add(off))
+        }
+    }
+    .None
+}
+
+fn ref_is_branch_id(id: str) -> bool {
+    id.starts_with("beq") || id.starts_with("bne") || id.starts_with("bgt")
+        || id.starts_with("bge") || id.starts_with("blt") || id.starts_with("ble")
+        || id.starts_with("beqz") || id.starts_with("bnez") || id.starts_with("bf")
+        || id.starts_with("bc.") || id.starts_with("bunknown.")
+}
+
+fn ref_successors(dec: isa.Decoded, pc: u32) -> (bool, Option<u32>) {
+    let id: str = isa.form_id(dec.form)
+    if id.starts_with("if.") || id.starts_with("iff.") {
+        return (true, .None)
+    }
+    if id == "rts" || id == "rti" || id == "rtx" || id == "rte" || id == "rthw"
+        || id == "rtss" || id == "rtns" || id == "tbb" || id == "tbh"
+        || id.starts_with("pop.pc") || id.starts_with("pop.ret") {
+        return (false, .None)
+    }
+    if id.starts_with("goto.") || id.starts_with("gotoss") {
+        if id == "goto.r" {
+            return (false, .None)
+        }
+        return (false, ref_branch_target(dec, pc))
+    }
+    if id.starts_with("call.") || id.starts_with("callns.") {
+        if id == "call.r" || id == "callns.r" {
+            return (false, .None)
+        }
+        return (true, ref_branch_target(dec, pc))
+    }
+    if ref_is_branch_id(id) {
+        return (true, ref_branch_target(dec, pc))
+    }
+    (true, .None)
+}
+
+fn ref_may_jump(dec: isa.Decoded) -> bool {
+    let id: str = isa.form_id(dec.form)
+    if id.starts_with("if.") || id.starts_with("iff.") || id.starts_with("goto.")
+        || id.starts_with("gotoss") || id.starts_with("call.") || id.starts_with("callns.") {
+        return true
+    }
+    if id == "rts" || id == "rti" || id == "rtx" || id == "rte" || id == "rthw"
+        || id == "rtss" || id == "rtns" || id == "tbb" || id == "tbh"
+        || id.starts_with("pop.pc") || id.starts_with("pop.ret") {
+        return true
+    }
+    ref_is_branch_id(id)
+}
+
+fn ref_flags_read_later(mut b: MachineBus, start_pc: u32) {
+    let todo_pc: Vec<u32> = Vec.new<u32>()
+    let todo_left: Vec<u32> = Vec.new<u32>()
+    todo_pc.push(start_pc)
+    todo_left.push(8u32)
+    let visits: u32 = 0u32
+    while todo_pc.len() > 0u64 && visits < 32u32 {
+        let ti: u64 = todo_pc.len() - 1u64
+        let pc: u32 = todo_pc[ti]
+        let left: u32 = todo_left[ti]
+        let _popped_pc: u32 = todo_pc.pop() ?? 0u32
+        let _popped_left: u32 = todo_left.pop() ?? 0u32
+        while left > 0u32 && visits < 32u32 {
+            left = left - 1u32
+            visits = visits + 1u32
+            let hi: u32 = ref_fetch32(mut b, pc.wrapping_add(4u32))
+            let lo: u32 = ref_fetch32(mut b, pc)
+            let win: u64 = lo.to_u64() | (hi.to_u64() << 32u64)
+            let r: Result<isa.Decoded, isa.DecodeError> = try { isa.decode_window(win)? }
+            match r {
+                .Ok(dec) => {
+                    if ref_reads_flags(dec) {
+                        return
+                    }
+                    if ref_is_flag_producer(dec) {
+                        break
+                    }
+                    let succ: (bool, Option<u32>) = ref_successors(dec, pc)
+                    if succ.1 is .Some(t) {
+                        todo_pc.push(t)
+                        todo_left.push(left)
+                    }
+                    if !succ.0 {
+                        break
+                    }
+                    pc = pc.wrapping_add(dec.length.to_u32())
+                }
+                .Err(_e) => { break }
+            }
+        }
+    }
+}
+
+fn ref_fetch_at(mut b: MachineBus, pc: u32) -> Option<RefInsn> {
+    let cached: bool = ref_bit_test(b, pc)
+    let lo: u32 = 0u32
+    let hi: u32 = 0u32
+    if cached {
+        lo = ref_raw_fetch32(b, pc)
+        hi = ref_raw_fetch32(b, pc.wrapping_add(4u32))
+    } else {
+        lo = ref_fetch32(mut b, pc)
+        hi = ref_fetch32(mut b, pc.wrapping_add(4u32))
+        ref_bit_mark(mut b, pc)
+    }
+    let win: u64 = lo.to_u64() | (hi.to_u64() << 32u64)
+    let r: Result<isa.Decoded, isa.DecodeError> = try { isa.decode_window(win)? }
+    match r {
+        .Ok(dec) => {
+            let fast: bool = cpu.form_has_fast(dec.form)
+            if !cached && fast && ref_sets_flags(dec) {
+                ref_flags_read_later(mut b, pc.wrapping_add(dec.length.to_u32()))
+            }
+            .Some(RefInsn { len: dec.length.to_u32(), fast: fast, may_jump: ref_may_jump(dec) })
+        }
+        .Err(_e) => .None,
+    }
+}
+
+fn compat_ref_prefetch(mut b: MachineBus, start_pc: u32) {
+    let dbg_en: u32 = b.chip.core_regs[208u64]
+    if (dbg_en & 0x30u32) == 0u32 {
+        return
+    }
+    if ref_bit_test(b, start_pc) {
+        return
+    }
+    let p: u32 = start_pc
+    let n: u32 = 0u32
+    while n < 32u32 {
+        let r: Option<RefInsn> = ref_fetch_at(mut b, p)
+        match r {
+            .Some(ins) => {
+                n = n + 1u32
+                p = p.wrapping_add(ins.len)
+                if !ins.fast || ins.may_jump {
+                    break
+                }
+            }
+            .None => { break }
+        }
+    }
+}
+
 /// Compat core 0 step: tick before the instruction (as fm1-emu's run loop),
 /// split parallel pairs across two ticks, keep interrupts held between pair
 /// halves, and enable the Periph::skip_idle TIMER4 poll hook.
 fn step_core0_compat(mut m: Machine, mut cache: cpu.DecodeCache) -> Core0Outcome {
+    if !m.bus.chip.reset_pending {
+        let pc_now: u32 = m.cpu.pc
+        let dbg_en: u32 = m.bus.chip.core_regs[208u64]
+        if (dbg_en & 0x30u32) == 0u32 {
+            // Unarmed, an executed instruction is still a reference icache
+            // fetch; record it so the later armed block lookahead does not
+            // re-run its flags_read_later scan.
+            ref_bit_mark(mut m.bus, pc_now)
+        } else {
+            compat_ref_prefetch(mut m.bus, pc_now)
+        }
+    }
     compat_tick(mut m)
     service_chip_reset(mut m)
     let _started: bool = m.core1_start()
@@ -1065,6 +1411,7 @@ fn step_core0_compat(mut m: Machine, mut cache: cpu.DecodeCache) -> Core0Outcome
     mirror_before_step(mut m)
     deliver_irq(mut m)
     let exec_pc: u32 = m.cpu.pc
+    let pc_trip: bool = pc_guard_enter(mut m, exec_pc)
     let word: u32 = chip.Chip.fetch32(m.bus.chip, exec_pc) & 0xFFFFu32
     let is_lockset: bool = word == LOCK_WORD_LOCKSET
     let is_lockclr: bool = word == LOCK_WORD_LOCKCLR
@@ -1087,6 +1434,9 @@ fn step_core0_compat(mut m: Machine, mut cache: cpu.DecodeCache) -> Core0Outcome
         head
     }
     mirror_after_step(mut m, prev_msg)
+    if pc_trip {
+        pc_guard_trip(mut m)
+    }
     m.bus.compat_core0 = false
     let lock_wait: bool = false
     let byte_wait: bool = false
@@ -1139,9 +1489,13 @@ fn step_core0_once(mut m: Machine, mut cache: cpu.DecodeCache) -> Core0Outcome {
     let is_testset: bool = (word & 0xFFF0u32) == 0x00B0u32 && (word & 0xFF00u32) == 0u32
     mirror_before_step(mut m)
     deliver_irq(mut m)
+    let pc_trip: bool = pc_guard_enter(mut m, m.cpu.pc)
     let prev_msg: u32 = m.cpu.emu_msg
     let sr: cpu.StepResult = cpu.step(mut m.cpu, mut m.bus, mut cache)
     mirror_after_step(mut m, prev_msg)
+    if pc_trip {
+        pc_guard_trip(mut m)
+    }
     let lock_wait: bool = false
     let byte_wait: bool = false
     let byte_addr: u32 = 0u32
@@ -1442,18 +1796,90 @@ pub fn core1_fault_kind_name(kind: u8) -> str {
     }
 }
 
+fn compat_slice_length(chunk_done: u32) -> u32 {
+    let rem: u32 = MACHINE_BENCH_CHUNK - chunk_done
+    if rem < MACHINE_CORE_SLICE { rem } else { MACHINE_CORE_SLICE }
+}
+
 fn after_core0_step(mut m: Machine, mut cache1: cpu.DecodeCache, o: Core0Outcome) {
     let was_active: bool = m.core1_active
     let _started: bool = m.core1_start()
+    if m.compat_mode {
+        if !m.core1_active {
+            m.compat_chunk_done = m.compat_chunk_done + 1u32
+            if m.compat_chunk_done >= MACHINE_BENCH_CHUNK {
+                m.compat_chunk_done = 0u32
+            }
+            return
+        }
+        if !was_active {
+            // Release instruction: reference run_dual rounds the solo call's
+            // done up to SOLO_CHUNK, then slices the rest of its 100,000.
+            m.compat_chunk_done = m.compat_chunk_done + 1u32
+            let rounded: u32 = ((m.compat_chunk_done + MACHINE_SOLO_CHUNK - 1u32)
+                / MACHINE_SOLO_CHUNK) * MACHINE_SOLO_CHUNK
+            if rounded >= MACHINE_BENCH_CHUNK {
+                m.compat_chunk_done = 0u32
+                m.compat_slice_len = MACHINE_CORE_SLICE
+            } else {
+                m.compat_chunk_done = rounded
+                m.compat_slice_len = compat_slice_length(rounded)
+            }
+            m.slice_used = 0u32
+            m.slice_start_cycle = m.bus.chip.cycles
+            return
+        }
+        m.slice_used = m.slice_used + 1u32
+        m.compat_chunk_done = m.compat_chunk_done + 1u32
+        let slice_target: u32 = m.compat_slice_len
+        let wait_ready: bool = !m.core1_faulted && !m.bus.chip.paused1 && !m.bus.chip.reset_pending
+        if o.lock_wait && m.lock_owner == LOCK_CORE1 && wait_ready {
+            let rem: u32 = if m.slice_used < slice_target {
+                slice_target - m.slice_used
+            } else {
+                slice_target
+            }
+            let spun: u64 = run_core1_slice_internal(mut m, mut cache1, rem.to_u64(), WAIT_LOCK, 0u32)
+            if spun > 0u64 {
+                m.bus.chip.tick(spun)
+                m.bus.after_tick()
+                let add: u32 = if spun > slice_target.to_u64() { slice_target } else { spun.to_u32() }
+                m.slice_used = m.slice_used + add
+                m.compat_chunk_done = m.compat_chunk_done + add
+            }
+        } else if o.byte_wait && wait_ready {
+            let rem: u32 = if m.slice_used < slice_target {
+                slice_target - m.slice_used
+            } else {
+                slice_target
+            }
+            let spun: u64 = run_core1_slice_internal(mut m, mut cache1, rem.to_u64(), WAIT_BYTE, o.byte_addr)
+            if spun > 0u64 {
+                m.bus.chip.tick(spun)
+                m.bus.after_tick()
+                let add: u32 = if spun > slice_target.to_u64() { slice_target } else { spun.to_u32() }
+                m.slice_used = m.slice_used + add
+                m.compat_chunk_done = m.compat_chunk_done + add
+            }
+        }
+        service_chip_reset(mut m)
+        if m.core1_active && m.slice_used >= m.compat_slice_len {
+            let dt: u64 = m.bus.chip.cycles.wrapping_sub(m.slice_start_cycle)
+            let budget: u64 = if dt == 0u64 { m.compat_slice_len.to_u64() } else { dt }
+            let _ran: u64 = m.run_core1_slice(mut cache1, budget)
+            m.slice_used = 0u32
+            m.slice_start_cycle = m.bus.chip.cycles
+            if m.compat_chunk_done >= MACHINE_BENCH_CHUNK {
+                m.compat_chunk_done = 0u32
+                m.compat_slice_len = MACHINE_CORE_SLICE
+            } else {
+                m.compat_slice_len = compat_slice_length(m.compat_chunk_done)
+            }
+        }
+        return
+    }
     if m.core1_active {
         if !was_active {
-            // The release instruction that started core 1 precedes slice 0 (fm1-emu's
-            // run_dual starts the first 1,024-instruction slice after it). In compat
-            // tick-before stepping the next instruction's tick has not happened yet, while
-            // fm1-emu's release call carried that tick: start the slice at cycles+1.
-            if m.compat_mode {
-                m.slice_start_cycle = m.slice_start_cycle + 1u64
-            }
             return
         }
         let insns: u32 = 1u32
@@ -1687,6 +2113,8 @@ pub fn append_machine_state(st: MachineState, mut out: std.bytes.Bytes) {
         out.push_u64_le(m.bus.compat_skipped)
         out.push_u64_le(m.bus.compat_c1_cnt_at)
         out.push_u32_le(m.bus.compat_c1_cnt_reads)
+        out.push_u32_le(m.compat_chunk_done)
+        out.push_u32_le(m.compat_slice_len)
         out.push_byte(if m.pair_aux.active { 1u8 } else { 0u8 })
         out.push_u32_le(m.pair_aux.head_pc)
         out.push_byte(m.pair_aux.pre_flags)
@@ -1710,6 +2138,8 @@ pub fn append_machine_state(st: MachineState, mut out: std.bytes.Bytes) {
         out.push_u32_le(m.pair_aux1.head_target)
         out.push_u64_le(m.pair_aux1.head_insn_before)
         out.push_u32_le(m.bus.compat_adc_noise)
+        out.push_u32_le(m.bus.ref_fetched.len().to_u32())
+        out.push_bytes(m.bus.ref_fetched.view_of())
     }
     if m.usb_midi_msgs.len() > 0u64 {
         out.push_bytes(b"UMID")
@@ -1876,9 +2306,12 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     let compat_skipped: u64 = 0u64
     let compat_c1_cnt_at: u64 = MACHINE_NEVER
     let compat_c1_cnt_reads: u32 = 0u32
+    let compat_chunk_done: u32 = 0u32
+    let compat_slice_len: u32 = MACHINE_CORE_SLICE
     let pair_aux: cpu.SplitPairPending = cpu.empty_split_pair_pending()
     let pair_aux1: cpu.SplitPairPending = cpu.empty_split_pair_pending()
     let compat_adc_noise: u32 = 1u32
+    let ref_fetched: Vec<u8> = Vec.new<u8>()
     let has_cmp_ext: bool = r.at + 4u64 <= len
         && bytes[r.at] == 67u8 && bytes[r.at + 1u64] == 77u8
         && bytes[r.at + 2u64] == 80u8 && bytes[r.at + 3u64] == 49u8
@@ -1895,6 +2328,8 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
         compat_skipped = m_u64(mut r)?
         compat_c1_cnt_at = m_u64(mut r)?
         compat_c1_cnt_reads = m_u32(mut r)?
+        compat_chunk_done = m_u32(mut r)?
+        compat_slice_len = m_u32(mut r)?
         let pa_active_b: u8 = m_u8(mut r)?
         if pa_active_b > 1u8 {
             fail MachineDecodeError.Section { reason: "pair_aux active flag is not 0 or 1" }
@@ -1950,6 +2385,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
             head_insn_before: pb_head_insn_before,
         }
         compat_adc_noise = m_u32(mut r)?
+        ref_fetched = m_vec_u8(mut r, 65536u64)?
         compat_mode = true
     }
     let usb_midi_msgs = Vec.new<Vec<u8>>()
@@ -1994,6 +2430,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     bus.compat_c1_cnt_at = compat_c1_cnt_at
     bus.compat_c1_cnt_reads = compat_c1_cnt_reads
     bus.compat_c1_polls = false
+    bus.ref_fetched = ref_fetched
     let m: Machine = Machine {
         cpu: core_dec.cpu,
         cpu1: core1_dec.cpu,
@@ -2015,6 +2452,8 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
         core1_fault_kind: core1_fault_kind,
         slice_used: slice_used,
         slice_start_cycle: slice_start_cycle,
+        compat_chunk_done: compat_chunk_done,
+        compat_slice_len: compat_slice_len,
         irq_count1: irq_count1,
         last_irq1: last_irq1,
         compat_mode: compat_mode,

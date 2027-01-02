@@ -628,6 +628,7 @@ pub fn Chip.write_core(mut c: Chip, a: u32, v: u32) -> bool {
     }
     if a == 0x1EEE344u32 {
         let vv: u32 = if (v & (1u32 << 18u32)) != 0u32 {
+            c.pc_guard_spent = false
             v & (0xFFFFFFFFu32 ^ (1u32 << 18u32))
         } else {
             v
@@ -823,6 +824,8 @@ pub fn Chip.take_reset(mut c: Chip) -> Option<u8> {
     c.cpu1_release = false
     c.cpu1_released_once = false
     c.dbg_cause = 0u32
+    c.pc_out = false
+    c.pc_guard_spent = false
     c.emu_cause = 0u32
     c.emu_msg = 0u32
     c.emu_con_reg = 3u32
