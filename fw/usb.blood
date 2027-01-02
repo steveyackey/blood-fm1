@@ -1,0 +1,986 @@
+namespace fw.usb
+
+// AC791N full-speed USB device controller (MUSB FS byte map at 0x11800) used
+// as a composite USB-MIDI + USB Audio Class 1 device. Everything goes through
+// fw.mmio; no allocation, no floats in the USB path (audio PCM uses the same
+// f32 -> signed 24-bit conversion as fw.audio). Fixed RAM buffers live in the
+// free region below the lofi runtime stack:
+//
+//   0x01C57000  EP0 control buffer (512 B)
+//   0x01C57200  control staging buffer (512 B)
+//   0x01C57400  MIDI IN endpoint TX buffer (64 B)
+//   0x01C57440  MIDI OUT endpoint RX buffer (64 B)
+//   0x01C57600  audio IN endpoint TX buffer (1024 B, max iso packet 270 B)
+//   0x01C58000  audio PCM FIFO (12800 B = 1600 8-byte slots = 36 ms)
+//   0x01C5C000  raw MIDI receive ring (256 B)
+//
+// Descriptors (fixed): device VID 0x1209 PID 0x4C4F, product "FM-1 LOFI",
+// interfaces AudioControl(0) + AudioStreaming(1, alt0/alt1, iso IN 0x82,
+// 24-bit stereo 44100 Hz) + MIDIStreaming(2, bulk OUT 0x01, bulk IN 0x81).
+
+pub const USB_LO: u32 = 0x00011800u32
+pub const USB_CON0: u32 = 0x00011800u32
+pub const USB_CON1: u32 = 0x00011804u32
+pub const USB_EP_CNT: u32 = 0x00011808u32 // +4*n, n=0..3
+pub const USB_EP0_ADDR: u32 = 0x00011818u32
+pub const USB_EP1_IN_ADDR: u32 = 0x0001181Cu32
+pub const USB_EP1_OUT_ADDR: u32 = 0x00011820u32
+pub const USB_EP2_IN_ADDR: u32 = 0x00011824u32
+pub const USB_PINMUX: u32 = 0x00051000u32
+pub const USB_PULLUP: u32 = 0x40u32
+
+pub const CON0_ON: u32 = 1u32
+pub const CON0_SIE: u32 = 4u32
+pub const CON0_INIT: u32 = 5u32
+pub const CON0_SOF_PND: u32 = 1u32 << 13u32
+pub const CON0_CLR_SOF: u32 = 1u32 << 12u32
+
+// SIE register offsets (MUSB FS byte map).
+pub const S_FADDR: u32 = 0u32
+pub const S_POWER: u32 = 1u32
+pub const S_INTRTX1: u32 = 2u32
+pub const S_INTRTX2: u32 = 3u32
+pub const S_INTRRX1: u32 = 4u32
+pub const S_INTRRX2: u32 = 5u32
+pub const S_INTRUSB: u32 = 6u32
+pub const S_INTRTX1E: u32 = 7u32
+pub const S_INTRTX2E: u32 = 8u32
+pub const S_INTRRX1E: u32 = 9u32
+pub const S_INTRRX2E: u32 = 10u32
+pub const S_INTRUSBE: u32 = 11u32
+pub const S_FRAME1: u32 = 12u32
+pub const S_FRAME2: u32 = 13u32
+pub const S_INDEX: u32 = 14u32
+pub const S_TXMAXP: u32 = 16u32
+pub const S_CSR0: u32 = 17u32
+pub const S_TXCSR2: u32 = 18u32
+pub const S_RXMAXP: u32 = 19u32
+pub const S_RXCSR1: u32 = 20u32
+pub const S_RXCSR2: u32 = 21u32
+pub const S_COUNT0: u32 = 22u32
+pub const S_RXCOUNT2: u32 = 23u32
+
+pub const EP0_BUF: u32 = 0x01C57000u32
+pub const STAGE_BUF: u32 = 0x01C57200u32
+pub const MIDI_TX_BUF: u32 = 0x01C57400u32
+pub const MIDI_RX_BUF: u32 = 0x01C57440u32
+pub const AUDIO_TX_BUF: u32 = 0x01C57600u32
+pub const AUDIO_RING_BASE: u32 = 0x01C58000u32
+pub const AUDIO_RING_SLOT: u32 = 8u32 // 6 packed PCM bytes + 2 pad, 32-bit aligned
+pub const AUDIO_RING_FRAMES: u32 = 1600u32
+pub const AUDIO_RING_CAP: u32 = AUDIO_RING_FRAMES * AUDIO_RING_SLOT // 12800 bytes
+pub const MIDI_RING_BASE: u32 = 0x01C5C000u32
+pub const MIDI_RING_LEN: u32 = 256u32
+
+pub const USB_VID: u16 = 0x1209u16
+pub const USB_PID: u16 = 0x4C4Fu16
+pub const USB_AUDIO_IFACE: u8 = 1u8
+pub const USB_MIDI_IFACE: u8 = 2u8
+pub const USB_MIDI_IN_EP: u8 = 0x81u8
+pub const USB_MIDI_OUT_EP: u8 = 0x01u8
+pub const USB_AUDIO_EP: u8 = 0x82u8
+pub const USB_RATE_HZ: u32 = 44100u32
+pub const USB_AUDIO_CHANNELS: u8 = 2u8
+pub const USB_AUDIO_BYTES_PER_FRAME: u8 = 6u8
+// USB audio frames per 1 ms: 44117.6 / 1000 = 44.1176. The accumulator adds
+// 441176 in 1/10000-frame units each millisecond: 44 frames normally and 45
+// about every 8.5 ms (1176 extra frames per 10 s = exact 44117.6 Hz average).
+pub const SLIP_ADD: u32 = 441176u32
+pub const SLIP_SCALE: u32 = 10000u32
+
+pub const DEVICE_DESC: [u8; 18] = [
+    18u8, 1u8, 0x10u8, 0x01u8, 0u8, 0u8, 0u8, 64u8,
+    0x09u8, 0x12u8, 0x4Fu8, 0x4Cu8, 0x00u8, 0x01u8,
+    1u8, 2u8, 3u8, 1u8,
+]
+
+pub const CONFIG_DESC: [u8; 159] = [
+    9u8, 2u8, 159u8, 0u8, 3u8, 1u8, 0u8, 128u8, 50u8, 9u8, 4u8, 0u8,
+    0u8, 0u8, 1u8, 1u8, 0u8, 0u8, 9u8, 36u8, 1u8, 0u8, 1u8, 30u8,
+    0u8, 1u8, 1u8, 12u8, 36u8, 2u8, 1u8, 1u8, 1u8, 0u8, 2u8, 3u8,
+    0u8, 0u8, 0u8, 9u8, 36u8, 3u8, 2u8, 1u8, 3u8, 0u8, 1u8, 0u8,
+    9u8, 4u8, 1u8, 0u8, 0u8, 1u8, 2u8, 0u8, 0u8, 9u8, 4u8, 1u8,
+    1u8, 1u8, 1u8, 2u8, 0u8, 0u8, 7u8, 36u8, 1u8, 1u8, 1u8, 1u8,
+    0u8, 11u8, 36u8, 2u8, 1u8, 2u8, 3u8, 24u8, 1u8, 68u8, 172u8, 0u8,
+    9u8, 5u8, 130u8, 5u8, 14u8, 1u8, 1u8, 0u8, 0u8, 7u8, 37u8, 1u8,
+    0u8, 0u8, 0u8, 0u8, 9u8, 4u8, 2u8, 0u8, 2u8, 1u8, 3u8, 0u8,
+    0u8, 7u8, 36u8, 1u8, 0u8, 1u8, 32u8, 0u8, 6u8, 36u8, 2u8, 1u8,
+    1u8, 0u8, 9u8, 36u8, 3u8, 1u8, 2u8, 1u8, 1u8, 1u8, 0u8, 9u8,
+    5u8, 1u8, 2u8, 64u8, 0u8, 0u8, 0u8, 0u8, 5u8, 37u8, 1u8, 1u8,
+    1u8, 9u8, 5u8, 129u8, 2u8, 64u8, 0u8, 0u8, 0u8, 0u8, 5u8, 37u8,
+    1u8, 1u8, 2u8,
+]
+
+const STR_MANUFACTURER: [u8; 4] = [70u8, 77u8, 45u8, 49u8] // FM-1
+const STR_PRODUCT: [u8; 9] = [70u8, 77u8, 45u8, 49u8, 32u8, 76u8, 79u8, 70u8, 73u8] // FM-1 LOFI
+const STR_SERIAL: [u8; 9] = [76u8, 79u8, 70u8, 73u8, 45u8, 48u8, 48u8, 48u8, 49u8] // LOFI-0001
+
+// Control OUT data kinds.
+const OUT_NONE: u8 = 0u8
+const OUT_RATE: u8 = 1u8
+
+/// Compact USB status for UI / diagnostics (no hardware access).
+@derive(Copy)
+pub struct Status {
+    pub configured: bool
+    pub audio_active: bool
+    pub audio_armed: bool
+    pub sample_rate: u32
+    pub midi_rx_bytes: u32
+    pub midi_tx_bytes: u32
+    pub audio_frames: u32
+    pub slip_extra: u32
+    pub overruns: u32
+    pub underruns: u32
+    pub fifo_frames: u32
+    pub ctl_requests: u32
+}
+
+pub struct Usb {
+    pub initialized: bool
+    pub configured: bool
+    pub audio_armed: bool
+    pub audio_active: bool
+    pub sample_rate: u32
+    // Control endpoint state.
+    pub ctl_pos: u32
+    pub ctl_len: u32
+    pub ctl_in_sending: bool
+    pub ctl_wait_out: bool
+    pub ctl_out_kind: u8
+    pub ctl_out_len: u32
+    pub apply_addr: bool
+    pub new_addr: u8
+    // Audio streaming state.
+    pub slip_acc: u32
+    pub fifo_r: u32
+    pub fifo_w: u32
+    pub fifo_frames: u32
+    pub packets_sent: u32
+    pub frames_sent: u32
+    pub slip_extra: u32
+    pub overruns: u32
+    pub underruns: u32
+    pub audio_started: bool
+    // MIDI ring and counters.
+    pub midi_r: u32
+    pub midi_w: u32
+    pub midi_count: u32
+    pub midi_rx_packets: u32
+    pub midi_rx_bytes: u32
+    pub midi_tx_bytes: u32
+    pub midi_dropped: u32
+    // General counters.
+    pub sof_count: u32
+    pub ctl_requests: u32
+    pub ctl_errors: u32
+    pub bus_resets: u32
+}
+
+pub fn Usb.new() -> Usb {
+    Usb {
+        initialized: false
+        configured: false
+        audio_armed: false
+        audio_active: false
+        sample_rate: USB_RATE_HZ
+        ctl_pos: 0u32
+        ctl_len: 0u32
+        ctl_in_sending: false
+        ctl_wait_out: false
+        ctl_out_kind: OUT_NONE
+        ctl_out_len: 0u32
+        apply_addr: false
+        new_addr: 0u8
+        slip_acc: 0u32
+        fifo_r: 0u32
+        fifo_w: 0u32
+        fifo_frames: 0u32
+        packets_sent: 0u32
+        frames_sent: 0u32
+        slip_extra: 0u32
+        overruns: 0u32
+        underruns: 0u32
+        audio_started: false
+        midi_r: 0u32
+        midi_w: 0u32
+        midi_count: 0u32
+        midi_rx_packets: 0u32
+        midi_rx_bytes: 0u32
+        midi_tx_bytes: 0u32
+        midi_dropped: 0u32
+        sof_count: 0u32
+        ctl_requests: 0u32
+        ctl_errors: 0u32
+        bus_resets: 0u32
+    }
+}
+
+pub fn Usb.status(u: Usb) -> Status {
+    Status {
+        configured: u.configured
+        audio_active: u.audio_active
+        audio_armed: u.audio_armed
+        sample_rate: u.sample_rate
+        midi_rx_bytes: u.midi_rx_bytes
+        midi_tx_bytes: u.midi_tx_bytes
+        audio_frames: u.frames_sent
+        slip_extra: u.slip_extra
+        overruns: u.overruns
+        underruns: u.underruns
+        fifo_frames: u.fifo_frames
+        ctl_requests: u.ctl_requests
+    }
+}
+
+/// Pure slip accumulator step: returns (frames in this 1 ms packet, remainder).
+pub fn slip_step(acc: u32) -> (u32, u32) {
+    let total: u32 = acc + SLIP_ADD
+    (total / SLIP_SCALE, total % SLIP_SCALE)
+}
+
+/// Number of MIDI bytes a USB-MIDI event packet (by CIN) carries.
+pub fn midi_cin_bytes(cin: u8) -> u8 {
+    let c: u8 = cin & 0x0Fu8
+    if c >= 8u8 && c <= 11u8 {
+        3u8
+    } else if c == 12u8 || c == 13u8 {
+        2u8
+    } else if c == 14u8 {
+        3u8
+    } else if c == 15u8 || c == 5u8 {
+        1u8
+    } else if c == 2u8 {
+        2u8
+    } else if c == 3u8 {
+        3u8
+    } else {
+        0u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SIE access.
+
+@overflow(wrap)
+fn sie_write(r: u32, v: u8) needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(USB_CON1, (r << 8u32) | v.to_u32())
+}
+
+@overflow(wrap)
+fn sie_read(r: u32) -> u8 needs { fw.mmio.Mmio } {
+    fw.mmio.poke32(USB_CON1, (r << 8u32) | 0x4000u32)
+    let guard: u32 = 0u32
+    while guard < 200000u32 {
+        let v: u32 = fw.mmio.peek32(USB_CON1)
+        if (v & 0x8000u32) != 0u32 {
+            return (v & 0xFFu32).to_u8()
+        }
+        guard += 1u32
+    }
+    0u8
+}
+
+fn Usb.configure_endpoints(mut u: Usb) needs { fw.mmio.Mmio } {
+    let _ = u
+    // EP0 control, 64-byte packets (both directions share EP0_BUF).
+    sie_write(S_INDEX, 0u8)
+    sie_write(S_TXMAXP, 64u8)
+    // EP1: USB-MIDI bulk IN (0x81) and OUT (0x01), 64-byte packets.
+    sie_write(S_INDEX, 1u8)
+    sie_write(S_TXMAXP, 64u8)
+    sie_write(S_RXMAXP, 64u8)
+    sie_write(S_TXCSR2, 0u8)
+    sie_write(S_RXCSR1, 0u8)
+    // EP2: UAC1 isochronous IN (0x82), ISO bit in TXCSR2; maximum packet is
+    // carried by wMaxPacketSize (270 = 45 frames * 6 bytes).
+    sie_write(S_INDEX, 2u8)
+    sie_write(S_TXMAXP, 64u8)
+    sie_write(S_TXCSR2, 0x40u8)
+    sie_write(S_RXCSR1, 0u8)
+}
+
+@overflow(wrap)
+pub fn Usb.init(mut u: Usb) needs { fw.mmio.Mmio } {
+    let pm: u32 = fw.mmio.peek32(USB_PINMUX)
+    fw.mmio.poke32(USB_PINMUX, pm | USB_PULLUP)
+    fw.mmio.poke32(USB_EP0_ADDR, EP0_BUF)
+    fw.mmio.poke32(USB_EP1_IN_ADDR, MIDI_TX_BUF)
+    fw.mmio.poke32(USB_EP1_OUT_ADDR, MIDI_RX_BUF)
+    fw.mmio.poke32(USB_EP2_IN_ADDR, AUDIO_TX_BUF)
+    fw.mmio.poke32(USB_EP_CNT + 0u32, 0u32)
+    fw.mmio.poke32(USB_EP_CNT + 4u32, 0u32)
+    fw.mmio.poke32(USB_EP_CNT + 8u32, 0u32)
+    // Hold SIE reset, then enable controller and release SIE.
+    fw.mmio.poke32(USB_CON0, 0u32)
+    fw.mmio.poke32(USB_CON0, CON0_INIT)
+    u.configure_endpoints()
+    u.initialized = true
+    u.configured = false
+    u.audio_active = false
+    u.audio_armed = false
+    u.audio_started = false
+    u.ctl_in_sending = false
+    u.ctl_wait_out = false
+    u.ctl_out_kind = OUT_NONE
+    u.apply_addr = false
+    u.slip_acc = 0u32
+    u.fifo_r = 0u32
+    u.fifo_w = 0u32
+    u.fifo_frames = 0u32
+    u.midi_r = 0u32
+    u.midi_w = 0u32
+    u.midi_count = 0u32
+    fw.mmio.barrier()
+}
+
+// ---------------------------------------------------------------------------
+// Descriptor staging and control requests.
+
+@overflow(wrap)
+fn stage_clear() needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 512u32 {
+        fw.mmio.poke8(STAGE_BUF + i, 0u8)
+        i += 1u32
+    }
+}
+
+@overflow(wrap)
+fn copy_device_desc() -> u32 needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 18u32 {
+        fw.mmio.poke8(STAGE_BUF + i, DEVICE_DESC[i.to_u64()])
+        i += 1u32
+    }
+    18u32
+}
+
+@overflow(wrap)
+fn copy_config_desc() -> u32 needs { fw.mmio.Mmio } {
+    let i: u32 = 0u32
+    while i < 159u32 {
+        fw.mmio.poke8(STAGE_BUF + i, CONFIG_DESC[i.to_u64()])
+        i += 1u32
+    }
+    159u32
+}
+
+fn string_len(which: u8) -> u64 {
+    if which == 1u8 {
+        4u64
+    } else if which == 2u8 {
+        9u64
+    } else if which == 3u8 {
+        9u64
+    } else {
+        0u64
+    }
+}
+
+fn string_char(which: u8, i: u64) -> u8 {
+    if which == 1u8 {
+        STR_MANUFACTURER[i]
+    } else if which == 2u8 {
+        STR_PRODUCT[i]
+    } else {
+        STR_SERIAL[i]
+    }
+}
+
+@overflow(wrap)
+fn build_string_desc(which: u8) -> u32 needs { fw.mmio.Mmio } {
+    if which == 0u8 {
+        fw.mmio.poke8(STAGE_BUF, 4u8)
+        fw.mmio.poke8(STAGE_BUF + 1u32, 3u8)
+        fw.mmio.poke8(STAGE_BUF + 2u32, 0x09u8)
+        fw.mmio.poke8(STAGE_BUF + 3u32, 0x04u8)
+        return 4u32
+    }
+    let n: u64 = string_len(which)
+    let len: u32 = (2u64 + n * 2u64).to_u32()
+    fw.mmio.poke8(STAGE_BUF, len.to_u8())
+    fw.mmio.poke8(STAGE_BUF + 1u32, 3u8)
+    let i: u64 = 0u64
+    while i < n {
+        fw.mmio.poke8(STAGE_BUF + 2u32 + i.to_u32() * 2u32, string_char(which, i))
+        fw.mmio.poke8(STAGE_BUF + 3u32 + i.to_u32() * 2u32, 0u8)
+        i += 1u64
+    }
+    len
+}
+
+@overflow(wrap)
+fn Usb.send_ctl_chunk(mut u: Usb) needs { fw.mmio.Mmio } {
+    if !u.ctl_in_sending {
+        return
+    }
+    let remain: u32 = u.ctl_len - u.ctl_pos
+    let n: u32 = if remain > 64u32 { 64u32 } else { remain }
+    let i: u32 = 0u32
+    while i < n {
+        fw.mmio.poke8(EP0_BUF + i, fw.mmio.peek8(STAGE_BUF + u.ctl_pos + i))
+        i += 1u32
+    }
+    fw.mmio.poke32(USB_EP_CNT + 0u32, n)
+    sel_index(0u8)
+    let last: bool = u.ctl_pos + n >= u.ctl_len
+    let csr: u8 = if last { 0x40u8 | 0x02u8 | 0x08u8 } else { 0x40u8 | 0x02u8 }
+    sie_write(S_CSR0, csr)
+    u.ctl_pos += n
+    if last {
+        u.ctl_in_sending = false
+    }
+}
+
+fn sel_index(n: u8) needs { fw.mmio.Mmio } {
+    sie_write(S_INDEX, n)
+}
+
+fn Usb.respond_in(mut u: Usb, len: u32, wl: u16) needs { fw.mmio.Mmio } {
+    let want: u32 = wl.to_u32()
+    let n: u32 = if want < len { want } else { len }
+    if n == 0u32 {
+        u.stall_ep0()
+        return
+    }
+    u.ctl_len = n
+    u.ctl_pos = 0u32
+    u.ctl_in_sending = true
+    u.ctl_wait_out = false
+    u.ctl_out_kind = OUT_NONE
+    u.send_ctl_chunk()
+}
+
+@overflow(wrap)
+fn Usb.stall_ep0(mut u: Usb) needs { fw.mmio.Mmio } {
+    u.ctl_in_sending = false
+    u.ctl_wait_out = false
+    u.ctl_out_kind = OUT_NONE
+    u.ctl_errors += 1u32
+    sel_index(0u8)
+    sie_write(S_CSR0, 0x40u8 | 0x20u8)
+}
+
+fn Usb.complete_no_data(mut u: Usb) needs { fw.mmio.Mmio } {
+    let _ = u
+    sel_index(0u8)
+    sie_write(S_CSR0, 0x40u8 | 0x08u8)
+}
+
+@overflow(wrap)
+fn Usb.handle_setup(mut u: Usb) needs { fw.mmio.Mmio } {
+    let s: [u8; 8] = [0u8; 8]
+    let i: u32 = 0u32
+    while i < 8u32 {
+        s[i.to_u64()] = fw.mmio.peek8(EP0_BUF + i)
+        i += 1u32
+    }
+    let bm: u8 = s[0]
+    let req: u8 = s[1]
+    let wv: u16 = s[2].to_u16() | (s[3].to_u16() << 8u16)
+    let wi: u16 = s[4].to_u16() | (s[5].to_u16() << 8u16)
+    let wl: u16 = s[6].to_u16() | (s[7].to_u16() << 8u16)
+    u.ctl_requests += 1u32
+    u.ctl_in_sending = false
+    u.ctl_wait_out = false
+    u.ctl_out_kind = OUT_NONE
+    u.ctl_pos = 0u32
+    u.ctl_len = 0u32
+    let _ = wi
+    // Standard GET_DESCRIPTOR.
+    if bm == 0x80u8 && req == 6u8 {
+        let dtype: u8 = (wv >> 8u16).to_u8()
+        let idx: u8 = (wv & 0xFFu16).to_u8()
+        let len: u32 = if dtype == 1u8 {
+            copy_device_desc()
+        } else if dtype == 2u8 {
+            copy_config_desc()
+        } else if dtype == 3u8 {
+            build_string_desc(idx)
+        } else {
+            0u32
+        }
+        if len == 0u32 {
+            u.stall_ep0()
+        } else {
+            u.respond_in(len, wl)
+        }
+        return
+    }
+    // Standard SET_ADDRESS (applied after the status stage).
+    if bm == 0x00u8 && req == 5u8 {
+        u.new_addr = s[2] & 0x7Fu8
+        u.apply_addr = true
+        u.complete_no_data()
+        return
+    }
+    // Standard SET_CONFIGURATION.
+    if bm == 0x00u8 && req == 9u8 {
+        let cfg: u8 = s[2]
+        if cfg == 0u8 {
+            u.configured = false
+            u.audio_active = false
+            u.audio_armed = false
+        } else {
+            u.configured = true
+            u.audio_armed = true
+            u.audio_active = false
+            u.fifo_r = 0u32
+            u.fifo_w = 0u32
+            u.fifo_frames = 0u32
+            u.slip_acc = 0u32
+        }
+        u.complete_no_data()
+        return
+    }
+    if bm == 0x80u8 && req == 8u8 {
+        stage_clear()
+        fw.mmio.poke8(STAGE_BUF, if u.configured { 1u8 } else { 0u8 })
+        u.respond_in(1u32, wl)
+        return
+    }
+    if (bm == 0x80u8 || bm == 0x82u8) && req == 0u8 {
+        stage_clear()
+        u.respond_in(2u32, wl)
+        return
+    }
+    // Audio streaming SET_INTERFACE / GET_INTERFACE.
+    if bm == 0x01u8 && req == 0x0Bu8 {
+        let iface: u8 = (wi & 0xFFu16).to_u8()
+        let alt: u8 = (wv & 0xFFu16).to_u8()
+        if iface == USB_AUDIO_IFACE {
+            if alt == 0u8 {
+                u.audio_active = false
+            } else if alt == 1u8 && u.configured {
+                u.audio_active = true
+                u.audio_armed = true
+                u.audio_started = true
+                u.slip_acc = 0u32
+            }
+        }
+        u.complete_no_data()
+        return
+    }
+    if (bm == 0x81u8 || bm == 0xA1u8) && req == 0x0Au8 {
+        let iface: u8 = (wi & 0xFFu16).to_u8()
+        stage_clear()
+        let alt: u8 = if iface == USB_AUDIO_IFACE && u.audio_active { 1u8 } else { 0u8 }
+        fw.mmio.poke8(STAGE_BUF, alt)
+        u.respond_in(1u32, wl)
+        return
+    }
+    // UAC1 sampling frequency control: SET_CUR (data stage follows).
+    if bm == 0x22u8 && req == 0x01u8 && wv == 0x0100u16 {
+        u.ctl_wait_out = true
+        u.ctl_out_kind = OUT_RATE
+        u.ctl_out_len = wl.to_u32()
+        sel_index(0u8)
+        sie_write(S_CSR0, 0x40u8)
+        return
+    }
+    if bm == 0xA2u8 && req >= 0x81u8 && req <= 0x84u8 && wv == 0x0100u16 {
+        stage_clear()
+        let rate: u32 = u.sample_rate
+        fw.mmio.poke8(STAGE_BUF, (rate & 0xFFu32).to_u8())
+        fw.mmio.poke8(STAGE_BUF + 1u32, ((rate >> 8u32) & 0xFFu32).to_u8())
+        fw.mmio.poke8(STAGE_BUF + 2u32, ((rate >> 16u32) & 0xFFu32).to_u8())
+        u.respond_in(3u32, wl)
+        return
+    }
+    u.stall_ep0()
+}
+
+@overflow(wrap)
+fn Usb.handle_ctl_out_data(mut u: Usb) needs { fw.mmio.Mmio } {
+    sel_index(0u8)
+    let lo: u8 = sie_read(S_COUNT0)
+    let hi: u8 = sie_read(S_RXCOUNT2)
+    let n: u32 = lo.to_u32() | (hi.to_u32() << 8u32)
+    let _ = n
+    if u.ctl_out_kind == OUT_RATE {
+        let b0: u8 = fw.mmio.peek8(EP0_BUF)
+        let b1: u8 = fw.mmio.peek8(EP0_BUF + 1u32)
+        let b2: u8 = fw.mmio.peek8(EP0_BUF + 2u32)
+        let rate: u32 = b0.to_u32() | (b1.to_u32() << 8u32) | (b2.to_u32() << 16u32)
+        if rate == 44100u32 || rate == 48000u32 {
+            u.sample_rate = rate
+        }
+    }
+    u.ctl_wait_out = false
+    u.ctl_out_kind = OUT_NONE
+    sel_index(0u8)
+    sie_write(S_CSR0, 0x40u8 | 0x08u8)
+}
+
+fn Usb.service_ep0(mut u: Usb) needs { fw.mmio.Mmio } {
+    sel_index(0u8)
+    let csr: u8 = sie_read(S_CSR0)
+    if (csr & 1u8) != 0u8 {
+        if u.ctl_wait_out {
+            u.handle_ctl_out_data()
+        } else {
+            u.handle_setup()
+        }
+        return
+    }
+    if (csr & 2u8) != 0u8 {
+        return
+    }
+    if u.ctl_in_sending {
+        u.send_ctl_chunk()
+        return
+    }
+    if u.apply_addr {
+        sie_write(S_FADDR, u.new_addr)
+        u.apply_addr = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// USB-MIDI OUT -> raw MIDI ring.
+
+@overflow(wrap)
+fn midi_ring_push(mut u: Usb, b: u8) needs { fw.mmio.Mmio } {
+    if u.midi_count >= MIDI_RING_LEN {
+        u.midi_dropped += 1u32
+        return
+    }
+    fw.mmio.poke8(MIDI_RING_BASE + u.midi_w, b)
+    u.midi_w = (u.midi_w + 1u32) % MIDI_RING_LEN
+    u.midi_count += 1u32
+    u.midi_rx_bytes += 1u32
+}
+
+fn Usb.unpack_midi_packet(mut u: Usb, p0: u8, p1: u8, p2: u8, p3: u8) needs { fw.mmio.Mmio } {
+    let c: u8 = p0 & 0x0Fu8
+    if c >= 8u8 && c <= 11u8 {
+        midi_ring_push(mut u, p1)
+        midi_ring_push(mut u, p2)
+        midi_ring_push(mut u, p3)
+    } else if c == 12u8 || c == 13u8 {
+        midi_ring_push(mut u, p1)
+        midi_ring_push(mut u, p2)
+    } else if c == 14u8 {
+        midi_ring_push(mut u, p1)
+        midi_ring_push(mut u, p2)
+        midi_ring_push(mut u, p3)
+    } else if c == 15u8 || c == 5u8 {
+        midi_ring_push(mut u, p1)
+    } else if c == 2u8 {
+        midi_ring_push(mut u, p1)
+        if p2 != 0u8 {
+            midi_ring_push(mut u, p2)
+        }
+    } else if c == 3u8 {
+        midi_ring_push(mut u, p1)
+        midi_ring_push(mut u, p2)
+        midi_ring_push(mut u, p3)
+    }
+}
+
+@overflow(wrap)
+fn Usb.service_midi_out(mut u: Usb) needs { fw.mmio.Mmio } {
+    sel_index(1u8)
+    let lo: u8 = sie_read(S_COUNT0)
+    let hi: u8 = sie_read(S_RXCOUNT2)
+    let n: u32 = lo.to_u32() | (hi.to_u32() << 8u32)
+    let lim: u32 = if n > 64u32 { 64u32 } else { n }
+    let i: u32 = 0u32
+    while i + 4u32 <= lim {
+        let p0: u8 = fw.mmio.peek8(MIDI_RX_BUF + i)
+        let p1: u8 = fw.mmio.peek8(MIDI_RX_BUF + i + 1u32)
+        let p2: u8 = fw.mmio.peek8(MIDI_RX_BUF + i + 2u32)
+        let p3: u8 = fw.mmio.peek8(MIDI_RX_BUF + i + 3u32)
+        u.midi_rx_packets += 1u32
+        u.unpack_midi_packet(p0, p1, p2, p3)
+        i += 4u32
+    }
+    sie_write(S_RXCSR1, 0u8)
+}
+
+@overflow(wrap)
+pub fn Usb.pop_midi_byte(mut u: Usb) -> Option<u8> needs { fw.mmio.Mmio } {
+    if u.midi_count == 0u32 {
+        return .None
+    }
+    let b: u8 = fw.mmio.peek8(MIDI_RING_BASE + u.midi_r)
+    u.midi_r = (u.midi_r + 1u32) % MIDI_RING_LEN
+    u.midi_count -= 1u32
+    .Some(b)
+}
+
+/// Queue one 4-byte USB-MIDI event packet on bulk IN EP1 (device -> host).
+/// Returns false when the previous packet is still waiting for the host.
+@overflow(wrap)
+pub fn Usb.send_midi_packet(mut u: Usb, p: [u8; 4]) -> bool needs { fw.mmio.Mmio } {
+    if !u.configured {
+        return false
+    }
+    sel_index(1u8)
+    let csr: u8 = sie_read(S_CSR0)
+    if (csr & 1u8) != 0u8 {
+        return false
+    }
+    fw.mmio.poke8(MIDI_TX_BUF, p[0])
+    fw.mmio.poke8(MIDI_TX_BUF + 1u32, p[1])
+    fw.mmio.poke8(MIDI_TX_BUF + 2u32, p[2])
+    fw.mmio.poke8(MIDI_TX_BUF + 3u32, p[3])
+    fw.mmio.poke32(USB_EP_CNT + 4u32, 4u32)
+    sel_index(1u8)
+    sie_write(S_CSR0, 1u8)
+    u.midi_tx_bytes += 4u32
+    true
+}
+
+// ---------------------------------------------------------------------------
+// UAC1 audio FIFO and isochronous IN streaming.
+
+/// Reserve room for `n` frames. While not streaming (prefill) excess is
+/// silently ignored; while streaming dropped oldest frames count as overruns.
+@overflow(wrap)
+pub fn Usb.audio_push_begin(mut u: Usb, n: u32) -> bool {
+    if !u.initialized || !u.configured || !u.audio_armed {
+        return false
+    }
+    let room: u32 = AUDIO_RING_FRAMES - u.fifo_frames
+    if n > room {
+        if !u.audio_active {
+            return false
+        }
+        let drop: u32 = n - room
+        u.fifo_r = (u.fifo_r + drop) % AUDIO_RING_FRAMES
+        u.fifo_frames -= drop
+        u.overruns += drop
+    }
+    true
+}
+
+// Each FIFO slot is 8 bytes: 4-byte word (L24 + R low byte) followed by
+// 16-bit word (R high 16 bits), so pushing takes two wide MMIO stores.
+@overflow(wrap)
+pub fn Usb.push_pcm_frame(mut u: Usb, lw: u32, rw: u32) needs { fw.mmio.Mmio } {
+    let at: u32 = AUDIO_RING_BASE + u.fifo_w * AUDIO_RING_SLOT
+    let w: u32 = (lw & 0x00FFFFFFu32) | ((rw & 0xFFu32) << 24u32)
+    let h: u32 = (rw >> 8u32) & 0xFFFFu32
+    fw.mmio.poke32(at, w)
+    fw.mmio.poke16(at + 4u32, h.to_u16())
+    u.fifo_w = (u.fifo_w + 1u32) % AUDIO_RING_FRAMES
+    u.fifo_frames += 1u32
+}
+
+@overflow(wrap)
+pub fn Usb.push_audio_block(mut u: Usb, left: [f32], right: [f32]) needs { fw.mmio.Mmio } {
+    let n: u64 = left.len()
+    if right.len() < n {
+        n = right.len()
+    }
+    if n > 128u64 {
+        n = 128u64
+    }
+    if !u.audio_push_begin(n.to_u32()) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let lw: u32 = fw.audio.f32_to_pcm24(left[i])
+        let rw: u32 = fw.audio.f32_to_pcm24(right[i])
+        u.push_pcm_frame(lw, rw)
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+fn Usb.service_audio(mut u: Usb) needs { fw.mmio.Mmio } {
+    if !u.initialized || !u.configured || !u.audio_active {
+        return
+    }
+    sel_index(2u8)
+    let csr: u8 = sie_read(S_CSR0)
+    if (csr & 1u8) != 0u8 {
+        return
+    }
+    let step: (u32, u32) = slip_step(u.slip_acc)
+    let frames: u32 = step.0
+    u.slip_acc = step.1
+    let missing: u32 = if u.fifo_frames < frames { frames - u.fifo_frames } else { 0u32 }
+    if missing > 0u32 {
+        u.underruns += missing
+    }
+    let avail: u32 = frames - missing
+    let off: u32 = 0u32
+    let i: u32 = 0u32
+    while i < avail {
+        let at: u32 = AUDIO_RING_BASE + u.fifo_r * AUDIO_RING_SLOT
+        let w: u32 = fw.mmio.peek32(at)
+        let h: u16 = fw.mmio.peek16(at + 4u32)
+        fw.mmio.poke16(AUDIO_TX_BUF + off, (w & 0xFFFFu32).to_u16())
+        fw.mmio.poke16(AUDIO_TX_BUF + off + 2u32, ((w >> 16u32) & 0xFFFFu32).to_u16())
+        fw.mmio.poke16(AUDIO_TX_BUF + off + 4u32, h)
+        u.fifo_r = (u.fifo_r + 1u32) % AUDIO_RING_FRAMES
+        u.fifo_frames -= 1u32
+        off += 6u32
+        i += 1u32
+    }
+    while i < frames {
+        fw.mmio.poke16(AUDIO_TX_BUF + off, 0u16)
+        fw.mmio.poke16(AUDIO_TX_BUF + off + 2u32, 0u16)
+        fw.mmio.poke16(AUDIO_TX_BUF + off + 4u32, 0u16)
+        off += 6u32
+        i += 1u32
+    }
+    let bytes: u32 = frames * 6u32
+    fw.mmio.poke32(USB_EP_CNT + 8u32, bytes)
+    sel_index(2u8)
+    sie_write(S_CSR0, 1u8)
+    u.packets_sent += 1u32
+    u.frames_sent += frames
+    if frames > 44u32 {
+        u.slip_extra += frames - 44u32
+    }
+    u.audio_started = true
+}
+
+// ---------------------------------------------------------------------------
+// Main service hook: called often from the main loop; does work only on a
+// USB frame (SOF pending), so it is cheap between frames.
+
+@overflow(wrap)
+pub fn Usb.poll(mut u: Usb) needs { fw.mmio.Mmio } {
+    if !u.initialized {
+        return
+    }
+    let con0: u32 = fw.mmio.peek32(USB_CON0)
+    if (con0 & CON0_SOF_PND) == 0u32 {
+        return
+    }
+    fw.mmio.poke32(USB_CON0, CON0_INIT | CON0_CLR_SOF)
+    u.sof_count += 1u32
+    let iusb: u8 = sie_read(S_INTRUSB)
+    if (iusb & 4u8) != 0u8 {
+        u.bus_resets += 1u32
+        u.configure_endpoints()
+        u.configured = false
+        u.audio_active = false
+        u.audio_armed = false
+        u.audio_started = false
+        u.ctl_in_sending = false
+        u.ctl_wait_out = false
+        u.ctl_out_kind = OUT_NONE
+        u.apply_addr = false
+        u.fifo_frames = 0u32
+        u.fifo_r = 0u32
+        u.fifo_w = 0u32
+        u.slip_acc = 0u32
+    }
+    let itx: u8 = sie_read(S_INTRTX1)
+    let irx: u8 = sie_read(S_INTRRX1)
+    if (itx & 1u8) != 0u8 {
+        u.service_ep0()
+    }
+    if (irx & 2u8) != 0u8 {
+        u.service_midi_out()
+    }
+    u.service_audio()
+}
+
+// ---------------------------------------------------------------------------
+// Pure host tests for descriptor tables and packet/slip helpers.
+
+test "usb descriptors are a consistent composite device" {
+    assert DEVICE_DESC.len() == 18u64
+    assert DEVICE_DESC[1] == 1u8
+    assert (DEVICE_DESC[8].to_u16() | (DEVICE_DESC[9].to_u16() << 8u16)) == USB_VID
+    assert (DEVICE_DESC[10].to_u16() | (DEVICE_DESC[11].to_u16() << 8u16)) == USB_PID
+    assert DEVICE_DESC[14] == 1u8 && DEVICE_DESC[15] == 2u8 && DEVICE_DESC[16] == 3u8
+    assert DEVICE_DESC[17] == 1u8
+    assert CONFIG_DESC.len() == 159u64
+    assert CONFIG_DESC[1] == 2u8
+    assert (CONFIG_DESC[2].to_u16() | (CONFIG_DESC[3].to_u16() << 8u16)) == 159u16
+    assert CONFIG_DESC[4] == 3u8 // AC, AS, MS interfaces
+    assert CONFIG_DESC[5] == 1u8
+    // Find audio streaming alt 1 endpoint 0x82 (iso) and MIDI endpoints.
+    let i: u64 = 0u64
+    let audio_ep: u8 = 0u8
+    let midi_in: u8 = 0u8
+    let midi_out: u8 = 0u8
+    let iface_class: u8 = 0u8
+    let iface_sub: u8 = 0u8
+    let iface_alt: u8 = 0u8
+    while i + 2u64 <= CONFIG_DESC.len() {
+        let len: u64 = CONFIG_DESC[i].to_u64()
+        if len < 2u64 {
+            break
+        }
+        let ty: u8 = CONFIG_DESC[i + 1u64]
+        if ty == 4u8 {
+            iface_alt = CONFIG_DESC[i + 3u64]
+            iface_class = CONFIG_DESC[i + 5u64]
+            iface_sub = CONFIG_DESC[i + 6u64]
+        } else if ty == 5u8 {
+            let ep: u8 = CONFIG_DESC[i + 2u64]
+            let attr: u8 = CONFIG_DESC[i + 3u64]
+            if iface_class == 1u8 && iface_sub == 2u8 && iface_alt == 1u8 && (attr & 3u8) == 1u8 {
+                audio_ep = ep
+            }
+            if iface_class == 1u8 && iface_sub == 3u8 && (attr & 3u8) == 2u8 {
+                if (ep & 0x80u8) != 0u8 {
+                    midi_in = ep
+                } else {
+                    midi_out = ep
+                }
+            }
+        }
+        i += len
+    }
+    assert audio_ep == USB_AUDIO_EP
+    assert midi_in == USB_MIDI_IN_EP
+    assert midi_out == USB_MIDI_OUT_EP
+    assert USB_AUDIO_CHANNELS == 2u8 && USB_AUDIO_BYTES_PER_FRAME == 6u8
+}
+
+test "usb midi cin lengths and packet unpack rules" {
+    assert midi_cin_bytes(0x09u8) == 3u8
+    assert midi_cin_bytes(0x08u8) == 3u8
+    assert midi_cin_bytes(0x0Bu8) == 3u8
+    assert midi_cin_bytes(0x0Cu8) == 2u8
+    assert midi_cin_bytes(0x0Du8) == 2u8
+    assert midi_cin_bytes(0x0Eu8) == 3u8
+    assert midi_cin_bytes(0x0Fu8) == 1u8
+    assert midi_cin_bytes(0x05u8) == 1u8
+    assert midi_cin_bytes(0x04u8) == 0u8
+    assert midi_cin_bytes(0x00u8) == 0u8
+}
+
+test "usb audio slip cadence is 44117.6 Hz with 45 frame packets" {
+    let acc: u32 = 0u32
+    let frames: u32 = 0u32
+    let extras: u32 = 0u32
+    let i: u32 = 0u32
+    while i < 10000u32 {
+        let st: (u32, u32) = slip_step(acc)
+        let n: u32 = st.0
+        acc = st.1
+        assert n == 44u32 || n == 45u32
+        frames += n
+        if n == 45u32 {
+            extras += 1u32
+        }
+        i += 1u32
+    }
+    assert frames == 441176u32 // 44117.6 frames/s over 10 s
+    assert extras == 1176u32
+    // The extra frame appears every ~8.5 ms.
+    let a2: u32 = 0u32
+    let first_extra: u32 = 0u32
+    let k: u32 = 0u32
+    while k < 20u32 {
+        let st2: (u32, u32) = slip_step(a2)
+        a2 = st2.1
+        if st2.0 == 45u32 && first_extra == 0u32 {
+            first_extra = k + 1u32
+        }
+        k += 1u32
+    }
+    assert first_extra == 9u32
+}

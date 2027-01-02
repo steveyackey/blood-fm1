@@ -1,0 +1,106 @@
+namespace lofi.step9_tests
+
+// Step 9 host tests: USB status snapshot, split block rendering identity and
+// shared MIDI parser behavior for USB-MIDI bytes.
+
+test "usb status defaults and set" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    assert !c.usb.configured && !c.usb.audio_active && !c.usb.audio_armed
+    assert c.usb.sample_rate == 44100u32
+    assert c.usb.midi_rx_bytes == 0u32 && c.usb.midi_tx_bytes == 0u32
+    assert c.usb.audio_frames == 0u32 && c.usb.slip_extra == 0u32
+    assert c.usb.overruns == 0u32 && c.usb.underruns == 0u32
+    let s: lofi.core.UsbStatus = lofi.core.UsbStatus {
+        configured: true
+        audio_active: true
+        audio_armed: true
+        sample_rate: 44100u32
+        midi_rx_bytes: 3u32
+        midi_tx_bytes: 4u32
+        audio_frames: 441176u32
+        slip_extra: 1176u32
+        overruns: 0u32
+        underruns: 0u32
+        fifo_frames: 1057u32
+        ctl_requests: 13u32
+    }
+    c.set_usb_status(s)
+    assert c.usb.configured && c.usb.audio_active && c.usb.audio_armed
+    assert c.usb.midi_rx_bytes == 3u32 && c.usb.midi_tx_bytes == 4u32
+    assert c.usb.audio_frames == 441176u32 && c.usb.slip_extra == 1176u32
+    assert c.usb.fifo_frames == 1057u32 && c.usb.ctl_requests == 13u32
+    // Core.init resets the snapshot for a fresh boot/host render.
+    c.init(lofi.core.firmware_config())
+    assert !c.usb.configured && c.usb.midi_rx_bytes == 0u32
+}
+
+test "split render equals one-shot block render bit for bit" {
+    let a = lofi.core.Core.new()
+    a.init(lofi.core.firmware_config())
+    let b = lofi.core.Core.new()
+    b.init(lofi.core.firmware_config())
+    let _ = a.note_on(60u8)
+    let _ = b.note_on(60u8)
+    // Same MIDI bytes through the same parser (USB-MIDI unpacked bytes).
+    let mb: [u8; 5] = [0xB0u8, 1u8, 64u8, 0xF8u8, 0xF8u8]
+    for i in 0..5u64 {
+        a.midi_byte(mb[i])
+        b.midi_byte(mb[i])
+    }
+    let la: [f32; 128] = [0.0f32; 128]
+    let ra: [f32; 128] = [0.0f32; 128]
+    let lb: [f32; 128] = [0.0f32; 128]
+    let rb: [f32; 128] = [0.0f32; 128]
+    for block in 0..6u64 {
+        let na: u64 = a.render_block(mut la, mut ra)
+        b.render_block_front(mut lb, mut rb)
+        b.render_block_back(mut lb, mut rb)
+        assert na == 128u64
+        for i in 0..128u64 {
+            assert la[i] == lb[i]
+            assert ra[i] == rb[i]
+        }
+        assert a.blocks == b.blocks
+        assert a.peak == b.peak
+        assert a.level == b.level
+        assert a.engine.sample_time == b.engine.sample_time
+        assert a.engine.beat == b.engine.beat
+        assert a.engine.bar == b.engine.bar
+        assert a.scope_at(0u32) == b.scope_at(0u32)
+    }
+    assert a.midi_bytes == 5u32 && b.midi_bytes == 5u32
+    assert a.held_count() == 1u64 && b.held_count() == 1u64
+}
+
+test "usb midi bytes use the same channel/clock handling as trs" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    let _ = c.note_on(60u8)
+    let _ = c.note_off(60u8)
+    let held0: u64 = c.held_count()
+    assert held0 == 0u64
+    // Note on C4, CC1 -> Movement macro, clock pulses update tempo.
+    let msg: [u8; 11] = [0x90u8, 60u8, 100u8, 0xB0u8, 1u8, 127u8, 0xFAu8, 0xF8u8, 0xF8u8, 0xF8u8, 0xF8u8]
+    for i in 0..11u64 {
+        c.midi_byte(msg[i])
+    }
+    assert c.held_count() == 1u64
+    assert c.midi_bytes == 11u32
+    assert c.macro_value(1u8) == 1.0f32
+    // Channel filter in GLO applies to USB MIDI bytes exactly like TRS.
+    c.set_midi_channel(2u8)
+    c.midi_byte(0x90u8) // channel 1, filtered out
+    c.midi_byte(62u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 1u64
+    c.midi_byte(0x91u8) // channel 2, accepted
+    c.midi_byte(62u8)
+    c.midi_byte(100u8)
+    assert c.held_count() == 2u64
+    // Panic via CC123 on channel 2 releases everything.
+    c.midi_byte(0xB1u8)
+    c.midi_byte(123u8)
+    c.midi_byte(0u8)
+    assert c.held_count() == 0u64
+}

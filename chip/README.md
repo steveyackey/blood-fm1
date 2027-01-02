@@ -15,10 +15,10 @@ threads, random source or filesystem.
 | `periph.blood` | SPI1 (screen stream + IRQ 16), SPI2 (key scan stream + IRQ 37), UART1 (MIDI RX DMA/timeout + IRQ 20), ALNK0 (audio halves + IRQ 11), SARADC (conversion timing + IRQ 24) |
 | `flash.blood` | SPI0 flash controller, 1 MiB SPI NOR chip image, JEDEC/read/erase/program command state machine, SFCENC XIP unscrambling, power-cut injection |
 | `p33.blood` | P33 byte-serial port, watchdog control, soft reset, reset cause |
-| `usb.blood` | USB device controller (Mentor MUSB FS byte map at 0x11800) + deterministic host: attach/detach, 1 ms frames/SOF, bus reset, descriptor-driven enumeration, control EP0, USB-MIDI bulk endpoints, packet conversion, snapshot serialization |
+| `usb.blood` | USB device controller (Mentor MUSB FS byte map at 0x11800) + deterministic host: attach/detach, 1 ms frames/SOF, bus reset, descriptor-driven enumeration (device/config/manufacturer/product/serial strings), control EP0, composite USB-MIDI bulk endpoints + UAC1 isochronous audio endpoint, class sample-rate SET_CUR/GET_CUR and SET_INTERFACE, audio capture ring/counters/peaks, packet conversion, snapshot serialization |
 | `accel.blood` | Calculating hardware: FFT/vector engine (`0x01EE0400`), hardware EQ (`0x01E000` registers + `0x01E800` RAM) and sample-rate converter (`0x14300`) |
 | `chip_tests.blood` | Unit tests for all of the above |
-| `usb_tests.blood` | USB SOF/IRQ, enumeration, bulk MIDI both ways, sysex packets, reset retention |
+| `usb_tests.blood` | USB SOF/IRQ, enumeration, bulk MIDI both ways, sysex packets, reset retention, composite audio enumeration/class requests/iso capture/peaks/ring |
 | `accel_tests.blood` | Tests for SRAM2/overlay RAM, stub windows, FFT/vector jobs, EQ impulse response and state words, resampler phase/done, complete chip-state round trip |
 
 Device bases are the real AC791N/fm1-emu bases (`hardware.md`): the SFR window
@@ -61,6 +61,20 @@ Constructors / setup:
   packet count, `Chip.usb_midi_take()` / `Chip.usb_midi_recv()` drain complete
   messages received on bulk IN. Offline helper `usb_midi_packets(msg)` returns
   flattened 4-byte USB-MIDI event packets.
+  Composite host state is on `Chip.usb` (`manufacturer`, `serial`, `product`,
+  `midi_in_ep`, `midi_out_ep`, `audio_present`, `audio_iface`, `audio_ep`,
+  `audio_maxp`, `audio_channels`, `audio_subframe`, `audio_bits`,
+  `audio_frame_bytes`, `audio_declared_rate`, `audio_rate`, `audio_active`,
+  `audio_polls`, `audio_packets`, `audio_frames`, `audio_bytes`,
+  `audio_underruns`, `audio_errors`, `audio_peak_l`, `audio_peak_r`,
+  `audio_ring`, `audio_ring_head`, `midi_in_bytes`, `midi_out_bytes`).
+  `usb_audio_frame` polls the isochronous IN endpoint once per 1 ms frame when
+  `audio_active`; packets are captured into a bounded 65,520-byte ring
+  (10,920 stereo 24-bit frames, multiple of 6 bytes), with 24-bit per-channel
+  peaks and empty/NAK polls counted as underruns. The host issues UAC1
+  SET_CUR sampling frequency (44100), GET_CUR (checks rate), then
+  SET_INTERFACE alt 1 after SET_CONFIGURATION; old MIDI-only descriptors keep
+  the original enumeration flow.
 - Flash configuration: `Chip.set_flash_part(jedec)` / `Chip.flash_part()`
   with `FLASH_JEDEC_PUYA` (0x856014, default) and `FLASH_JEDEC_UC25HQ80`
   (0xB36014); `Chip.set_flash_cut(op)` / `Chip.flash_cut_reached()`;
@@ -294,11 +308,17 @@ Reset:
   (`usb_period = hz / 1000`): SOF pending, bus reset after 100 ms debounce +
   20 ms, enumeration from the firmware's own descriptors (device,
   configuration, strings, SET_ADDRESS at its status stage,
-  SET_CONFIGURATION, MIDI bulk endpoint discovery), then one bulk OUT packet
-  and one bulk IN poll per frame. IRQs: SOF 8 and SIE/control 9, selected in
-  the shared priority order per core bank; acknowledged through CON0 bit 12
-  (SOF) and SIE register reads/writes. Chip reset replaces the controller
-  (keeping the cable plugged). USB audio recording is not modeled yet.
+  SET_CONFIGURATION, string descriptors 1/2/3, MIDI bulk endpoint discovery,
+  composite UAC1 audio interface/format/endpoint parsing), then one bulk OUT
+  packet, one bulk IN poll and (when streaming) one isochronous IN audio poll
+  per frame. IRQs: SOF 8 and SIE/control 9, selected in the shared priority
+  order per core bank; acknowledged through CON0 bit 12 (SOF) and SIE register
+  reads/writes. Isochronous device endpoints use TXCSR2 bit `0x40`; when the
+  firmware has no ready packet the host receives an empty packet and the
+  endpoint underrun flag is set. Device audio capture/state is serialized in
+  the snapshot (strings, audio counters, peak values and ring bytes). Chip
+  reset replaces the controller (keeping the cable plugged). USB audio is
+  now modeled; real-hardware scheduling is still the remaining validation.
 - Bluetooth region returns 0 except the `0x2FC44` window word. The WiFi
   window, second USB PHY and high-speed peripheral storage window are mapped
   as benign read-0/write-drop stubs (see the device notes above).

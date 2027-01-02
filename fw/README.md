@@ -1,6 +1,6 @@
-# `fw`: FM-1 hardware library, Steps 2 and 5
+# `fw`: FM-1 hardware library, Steps 2, 5 and 9
 
-Steps 2 and 5 of the custom firmware plan
+Steps 2, 5 and 9 of the custom firmware plan
 ([`docs/firmware/README.md`](../docs/firmware/README.md)). This package is the
 only layer that touches hardware. It is a Blood workspace member (`caps: []`,
 `deps: [sound]`, FFI symbols matching the generated platform shim:
@@ -24,6 +24,7 @@ output without changes.
 | `flash.blood` | `spi0_init`, `read_jedec`, `flash_supported`, `read_bytes`, `erase_sector`, `program_chunk`, `write_bytes`, `erase_and_write`, `read_byte`, `is_supported_jedec`, `sector_base`, `page_room`, `jedec_name` | SPI0 `0x11C00/08`, CS PD0 `0x500C0` |
 | `store.blood` | `Preset`, `Bank`, `Header`, `Loaded`, `SaveStatus`, `quantize_macro`, `dequantize_macro`, `encode/decode_header`, `encode/decode_payload`, `encode/decode_copy`, `select_copy`, `next_sequence`, `write_allowed`, `load_bank`, `save_bank` | preset sectors `0x93000`/`0x94000` through `fw.flash` |
 | `safe.blood` | `State`, `Plan`, `Action`, `encode/decode_state`, `plan_boot`, `mark_success_state`, `with_crash_state`, `arm_watchdog`, `feed_watchdog`, `stop_watchdog`, `maybe_feed`, `soft_reset`, `request_download_mode`, `read_reset_cause`, `begin`, `mark_success`, `save_crash`, `load/save/clear_state`, `is_download_combo` | P33 `0x13E08/C`, WDT `0x80`, PR_PWR `0xA0`, RST_SRC `0x12`, retained RAM `0x1C1F000`, trap mailbox `0x1C6FFF0`, download marker `0x1C7FD80` |
+| `usb.blood` | `Usb.new/init/poll/status`, `push_audio_block`, `audio_push_begin/push_pcm_frame`, `pop_midi_byte`, `send_midi_packet`, `slip_step`, `midi_cin_bytes`, fixed `DEVICE_DESC`/`CONFIG_DESC` tables | MUSB FS controller `0x11800..3F`, SIE registers, D+ pull-up pinmux `0x51000` bit 6 |
 
 `store` and `safe` are separate on purpose: `safe` uses only `fw.crc` and
 `fw.mmio`, never `fw.store`, so safety runs before any flash write is
@@ -62,8 +63,14 @@ fixed buffer starts at `0x01C50000` and is 2,048 bytes:
 | --- | --- |
 | `0x01C50000..0x01C50800` | audio two-half DMA buffer (2,048 B) |
 | `0x01C50800..0x01C55300` | screen 240×40 strip buffer (19,200 B) |
-| `0x01C55400..0x01C55458` | lofi diagnostics (22 u32 words) |
+| `0x01C55400..0x01C554C0` | lofi diagnostics (48 u32 words; 36 base + 12 USB) |
 | `0x01C56000..0x01C56100` | MIDI UART ring (256 B) |
+| `0x01C57000..0x01C57200` | USB EP0 control buffer (512 B) |
+| `0x01C57200..0x01C57400` | USB control staging buffer (512 B) |
+| `0x01C57400..0x01C57480` | USB-MIDI IN/OUT endpoint buffers (64 B each) |
+| `0x01C57600..0x01C57A00` | USB audio isochronous IN packet buffer (1,024 B; max packet 270 B) |
+| `0x01C58000..0x01C5B200` | USB audio PCM FIFO (1,600 x 8-byte slots, 36 ms at 44.1 kHz) |
+| `0x01C5C000..0x01C5C100` | USB-MIDI OUT raw byte ring (256 B) |
 | `0x01C6F000..` | status words used by demos (legacy locations) |
 | `0x01C6FFF0..0x01C6FFFF` | Blood trap mailbox |
 
@@ -111,6 +118,80 @@ allocation. `Parser.feed(byte)` handles running status, note on/off (velocity
 system real-time bytes (`F8/FA/FB/FC/FE/FF`) without disturbing running
 status or partial messages, system common clearing running status, and
 ignores SysEx payload until `F7`.
+
+## USB device (`fw.usb`, Step 9)
+
+`fw.usb` drives the MUSB FS device controller through `fw.mmio` only. It
+publishes a composite device: VID `0x1209`, PID `0x4C4F`, manufacturer
+`FM-1`, product `FM-1 LOFI`, serial `LOFI-0001`; configuration 1 has three
+interfaces (159-byte fixed descriptor table):
+
+- interface 0 AudioControl (UAC1, speaker output terminal, 2 channels, 24-bit
+  PCM 44100 Hz);
+- interface 1 AudioStreaming, alternate setting 0 idle and alternate 1 with
+  isochronous IN endpoint `0x82` (`wMaxPacketSize=270` = 45 frames x 6 bytes,
+  `bInterval=1`);
+- interface 2 MIDIStreaming with embedded MIDI jacks, bulk OUT endpoint `0x01`
+  (host -> device) and bulk IN endpoint `0x81` (device -> host), 64-byte packets.
+
+Fixed RAM buffers are listed above. Nothing allocates; all arithmetic is
+integer/f32 and the descriptor/string tables are `const`.
+
+### Control endpoint
+
+`Usb.poll()` checks `CON0` SOF pending and, once per 1 ms frame, reads the SIE
+interrupt registers (USB reset, INTRTX1, INTRRX1), services EP0, drains
+MIDI OUT and queues the next isochronous audio packet. EP0 services:
+
+- `GET_DESCRIPTOR` device/configuration/string 0..3 (multi-packet control IN
+  through the 64-byte EP0 buffer and staging table);
+- `SET_ADDRESS` (FADDR applied after the status stage), `SET_CONFIGURATION`,
+  `GET_CONFIGURATION`, `GET_STATUS`;
+- `SET_INTERFACE` / `GET_INTERFACE` for AudioStreaming alternate 0/1;
+- UAC1 sampling frequency `SET_CUR` (class OUT data stage, 3-byte rate) and
+  `GET_CUR`/`GET_MIN`/`GET_MAX`/`GET_RES` (3-byte rate, 44100 Hz);
+- unknown requests stall EP0. USB bus reset reconfigures endpoint registers
+  and clears streaming state.
+
+### USB-MIDI and audio
+
+MIDI OUT packets are unpacked from 4-byte USB-MIDI event packets by CIN into a
+fixed 256-byte ring (`Usb.pop_midi_byte`); lofi drains the ring at the same
+128-frame block boundaries as the TRS UART and feeds the same `Core.midi_byte`
+parser. `Usb.send_midi_packet` can queue a 4-byte event packet on EP1 IN.
+
+Audio is pushed from the same 128-frame block write that fills the ALNK0 DMA
+halves (`write_half` calls `audio_push_begin`/`push_pcm_frame` with the words
+already computed for line out, so there is no extra float conversion). Each
+frame is stored as an 8-byte slot holding 6 packed signed 24-bit stereo little
+endian bytes (L/R). The FIFO holds 1600 frames (36 ms); excess frames before
+streaming starts are ignored, while streaming overruns drop the oldest frames
+and increment the overrun counter. `service_audio` sends 44 or 45 frames per
+1 ms packet from the slip accumulator: add `441176` in 1/10000-frame units per
+frame (`44.1176` frames/ms), take `total / 10000` and keep `total % 10000`.
+That is 44 frames normally and 45 about every 8.5 ms (1176 extra frames per
+10 s = exact 44,117.6 Hz average); missing FIFO frames are replaced by silence
+and counted as underruns. Packets are written to EP2 IN with the ISO bit in
+TXCSR2 set. EP0 and endpoint register reads poll the SIE done bit (the model
+adds `hz / 1 MHz` cycles per access).
+
+To avoid missing a 1 ms host poll while a heavy 128-frame engine block is
+computing, lofi renders a block in two 64-frame halves
+(`Core.render_block_front/back`, bit-identical to `render_block`) and calls
+`Usb.poll()` between them; the service loop also polls USB between screen
+chunks. Worst-case 12-voice blocks under active USB audio show 0 host
+underruns and 0 FIFO overruns.
+
+`Usb.status` exposes configured/streaming state, sample rate, MIDI bytes,
+audio frames, extra 45-frame packets, overruns, underruns, FIFO depth and
+control request count; lofi mirrors this into `lofi.core.UsbStatus` for the
+GLO screen line and diagnostics words. Host tests in `fw/usb.blood` cover the
+fixed descriptors (endpoints/interfaces/strings), CIN byte lengths and the
+44/45 slip cadence (441,176 frames per 10,000 ms, first extra packet at
+index 9). Emulator tests in `chip/usb_tests.blood` exercise enumeration,
+strings, UAC1 SET_CUR/GET_CUR/SET_INTERFACE, isochronous audio capture and
+USB-MIDI both ways; device behavior from the real firmware is checked by
+`lofi/emulator_step9_check.sh`.
 
 ## Flash preset store (`fw.store`, `fw.flash`)
 

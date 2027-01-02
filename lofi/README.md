@@ -1,6 +1,6 @@
-# `lofi`: FM-1 firmware (pad, keys, grain, MIDI, chord, hold, drone, bed)
+# `lofi`: FM-1 firmware (pad, keys, grain, MIDI, chord, hold, drone, bed, USB)
 
-Steps 5, 7 and 8 of the custom firmware plan
+Steps 5, 7, 8 and 9 of the custom firmware plan
 ([`docs/firmware/README.md`](../docs/firmware/README.md)).
 This workspace member joins `sound` and `fw` into a playable instrument: 27
 note keys, seven encoders, panel buttons, main + GLO pages, three engines
@@ -31,6 +31,8 @@ startup, and runs the same code on the host and the FM-1.
 | `step8_tests.blood` | Host tests for 24 presets, engine switch buttons/API, user preset engine/variant switching, keys/grain rendering, pitch/tuning/macros/release, 12 voices, scripted determinism |
 | `step8_parity_check.sh` | Step 8 device/host parity scripts for keys and grain (181 blocks each) |
 | `emulator_step8_check.sh` | Step 8 emulator verification: engine/UI controls, all keys/grain variants, sonic checks, user preset save, worst blocks, sizes, RAM, ELF symbols, parity |
+| `step9_tests.blood` | Step 9 host tests: USB status snapshot, front/back split-render bit identity with `render_block`, shared MIDI parser/channel/clock/panic rules |
+| `emulator_step9_check.sh` | Step 9 emulator verification: composite USB enumeration/strings/endpoints, GLO USB status, USB-MIDI note on/off, TRS coexistence, long USB audio capture with 0 dropouts/overruns/underruns and exact 44/45 cadence, worst block, budgets, parity |
 
 `lofi_render/` is a separate host-only workspace member that renders a block
 script with the same `lofi.core.Core` and writes a WAV byte-compatible with
@@ -58,6 +60,8 @@ script with the same `lofi.core.Core` and writes a WAV byte-compatible with
 | SEQ (control 11) | Cycle drone loop 1 / 2 / 4 / 8 bars (realigns to bar 0) |
 | REC (control 13) | Arm one-shot pad-note MIDI learn (next MIDI note captures root/chord snapshot) |
 | MIDI in (UART1) | Notes/CC/clock/start/stop; see docs/firmware/lofi.md for CC map and channel filter |
+| USB-MIDI in (bulk OUT 0x01) | Same parser/channel filter/CC/clock/panic as TRS MIDI; bytes drained at 128-frame block boundaries. USB-MIDI OUT from the device is API-only (`Usb.send_midi_packet`) and not used by lofi |
+| USB audio out (iso IN 0x82) | UAC1 24-bit stereo 44,100 Hz; same rendered 128-frame blocks as line out, 44/45 frames per 1 ms with an extra 45th frame about every 8.5 ms (44,117.6 Hz average) |
 | Other buttons (OCT-/OCT+) | Ignored |
 
 Controls are sampled by `fw.panel.Panel.scan` and applied **only at 128-frame
@@ -203,8 +207,22 @@ buffer, before the MIDI ring):
 | `0x58..0x84` | Step 7 mode flags, chord/drone/MIDI/tune/bed/page/bar/beat |
 | `0x88` | engine kind (0 pad, 1 keys, 2 grain) |
 | `0x8C` | engine variant (keys 0..2, grain 0..3) |
+| `0x90` | USB flags: bit0 configured, bit1 audio streaming alt 1, bit2 audio armed/prefill, bit3 audio started |
+| `0x94` | USB audio frames sent by firmware (44/45 per 1 ms packet) |
+| `0x98` | USB audio packets sent |
+| `0x9C` | USB audio FIFO overruns (frames dropped while streaming) |
+| `0xA0` | USB audio FIFO underruns (silence frames inserted) |
+| `0xA4` | USB-MIDI raw bytes received from host |
+| `0xA8` | USB-MIDI raw bytes sent to host |
+| `0xAC` | USB audio extra 45-frame packets (slip count, about one per 8.5 ms) |
+| `0xB0` | USB sample rate (44100) |
+| `0xB4` | USB control requests handled |
+| `0xB8` | USB audio FIFO depth in frames |
+| `0xBC` | USB-MIDI IN event packets received |
 
-Read with `fm1 memory --session S --addr 0x01C55400 --len 144 --json`.
+Read with `fm1 memory --session S --addr 0x01C55400 --len 192 --json`
+(48 words). The GLO page footer draws `USB ON/OFF A Fnnnnnn RXnnnn TXnnn
+OVnn SLnn` from the same mirrored `Core.usb` status snapshot.
 
 Retained safe state is at `0x01C1F000` (48 bytes, magic `SAFE`), separate
 from the diagnostics and DMA window.
@@ -473,3 +491,154 @@ lofi_render fw` -> 91 passed; full workspace `blood test` -> 356 passed;
   banks containing engine/variant bits by treating them as invalid/empty.
 - Step 8 does not add a sequencer, drums, per-voice layers/splits, or a
   separate sample-import path; the baked loops live in source/flash.
+
+
+## Step 9: USB MIDI + USB audio (`fw.usb`, `fm1 usb`)
+
+### Device descriptors and endpoints
+
+`fw/usb.blood` is a hardware library module using only `fw.mmio` and fixed
+RAM buffers (no allocation, integer/f32 only, const descriptor tables). It
+implements a composite full-speed device:
+
+- Device: VID `0x1209` (pid.codes), PID `0x4C4F`, bcdUSB 1.10, bcdDevice
+  1.00, strings: manufacturer `FM-1`, product `FM-1 LOFI`, serial `LOFI-0001`.
+- Configuration 1 (159 bytes, 3 interfaces):
+  - interface 0 AudioControl (UAC1): AC header (1 streaming interface),
+    input terminal USB streaming 2 ch (L/R), output terminal speaker;
+  - interface 1 AudioStreaming: alt 0 idle; alt 1 (1 endpoint) with CS AS
+    general (PCM), Format Type I (2 channels, 3-byte subframe, 24-bit,
+    44,100 Hz), standard isochronous IN endpoint `0x82`
+    (`bmAttributes=0x05` asynchronous iso data, `wMaxPacketSize=270`,
+    `bInterval=1`) and CS endpoint;
+  - interface 2 MIDIStreaming: MS header, embedded MIDI IN jack ID 1 and
+    MIDI OUT jack ID 2, bulk OUT endpoint `0x01` (host -> device, 64 B) with
+    endpoint CS, bulk IN endpoint `0x81` (device -> host, 64 B) with endpoint
+    CS.
+
+Standard requests handled: `GET_DESCRIPTOR` (device, configuration, strings
+0..3 with multi-packet control IN), `SET_ADDRESS` (FADDR applied after status
+stage), `SET_CONFIGURATION`, `GET_CONFIGURATION`, `GET_STATUS`,
+`SET_INTERFACE`/`GET_INTERFACE` (audio alt 0/1), plus UAC1 sampling-frequency
+`SET_CUR` (class OUT 3-byte data stage) and `GET_CUR`/`GET_MIN`/`GET_MAX`/
+`GET_RES` returning 44,100. Unknown requests stall EP0. Bus reset
+reconfigures endpoints and clears streaming state.
+
+### Audio path and 44/45 packet slip
+
+Line out and USB share the same rendered block: `write_half` writes the
+24-bit words to the ALNK DAC buffer and, when USB audio is armed, packs the
+same words into 8-byte FIFO slots (6 packed little-endian 24-bit stereo
+bytes each, no extra float conversion). The FIFO holds 1,600 frames (36 ms)
+at `0x01C58000`. On each 1 ms USB frame `service_audio` sends 44 or 45 frames
+from the slip accumulator (`acc += 441176` in 1/10000-frame units; frames =
+`acc / 10000`, remainder kept). That gives 44 frames normally and 45 about
+every 8.5 ms (1,176 extra frames per 10 s = 44,117.6 Hz average). Missing
+frames are replaced with silence and counted as underruns; streaming overflow
+drops oldest frames and counts overruns. The host waits 15 ms after
+SET_CONFIGURATION before class requests and alt 1 so the FIFO prefills ~20 ms
+of audio; the FIFO level stays ~1,050 frames while streaming.
+
+`lofi.core` splits a 128-frame block into two 64-frame ranges
+(`render_block_front`/`render_block_back`, bit-identical to `render_block`
+and covered by a host test) and calls `Usb.poll()` between them. That keeps
+USB service intervals below 1 ms even on a 12-voice worst block, avoiding
+isochronous underruns while preserving line-out/host render parity.
+
+### USB-MIDI in
+
+Host bulk OUT packets are unpacked by USB-MIDI CIN into a fixed 256-byte
+ring; `poll_midi` drains it at the same 128-frame block boundaries as TRS
+UART1 and feeds `Core.midi_byte`, so notes, CC1/74/64/120/123, clock and
+GLO channel filter behave identically to TRS. `Usb.send_midi_packet` queues
+one 4-byte event packet on bulk IN EP `0x81` and increments TX counts (lofi
+does not transmit MIDI; available for tests/future).
+
+### Diagnostics, UI and emulator surface
+
+- Diagnostics: 12 new words at `0x01C55490..0x01C554BC` (48 words total, see
+  the table above). `usb_flags=15` means configured + audio alt 1 + armed +
+  started.
+- UI: GLO footer line shows `USB ON/OFF A Fnnnnnn RXnnnn TXnnn OVnn SLnn`
+  (configured, audio active, audio frames, MIDI RX/TX bytes, overruns,
+  slip/extra-frame count; OV turns red if overruns or underruns are nonzero).
+  Main page, controls, SAVE/safe/download screens and engine/GLO layouts are
+  unchanged.
+- Emulator state JSON (`fm1 state --json`) adds `usb_manufacturer`,
+  `usb_serial`, `usb_midi_in_ep/out_ep/bytes`, `usb_audio_present/iface/ep/
+  alt/rate/channels/bits/polls/packets/frames/bytes/underruns/errors/
+  peak_l/peak_r/ring_bytes`.
+- `fm1 usb [--session S] [--wav PATH] [--json]` reports the full USB host
+  view: enumeration strings, endpoints, MIDI in/out packets/bytes and captured
+  device->host MIDI hex (`midi_captured_hex`), UAC1 polls/packets/frames/
+  bytes/underruns/errors/peaks, ring frames and optionally writes the bounded
+  audio capture ring (last ~0.247 s = 10,920 stereo 24-bit frames converted
+  to 16-bit stereo 44.1 kHz WAV). Host-side counters cover the whole run;
+  the capture ring is bounded at 65,520 bytes (multiple of 6-byte frames).
+
+### Step 9 verification
+
+Commands:
+
+```sh
+nix develop -c blood build emulator.main --release -o /tmp/fm1-usb
+nix develop -c /tmp/fm1-usb fw build lofi.main.entry --out build/lofi/fw --fwsc
+nix develop -c env FM1=/tmp/fm1-usb sh lofi/emulator_step9_check.sh
+```
+
+The script builds lofi `.fwsc`, runs the emulator checks and (unless
+`SKIP_PARITY=1`) the Step 5/7/8 parity scripts. Measured with the final build:
+
+| Check | Result |
+| --- | --- |
+| Enumeration (`s9_enum`, 280 ms) | `attached=true configured=true failed=false`, VID `0x1209`, PID `0x4C4F`, manufacturer `FM-1`, product `FM-1 LOFI`, serial `LOFI-0001`; MIDI IN/OUT `0x81`/`0x01`; audio iface 1 alt 1 EP `0x82` maxp 270, 2 ch 24-bit 44,100 Hz; 112 polls, 4,941 frames (44.116 avg), 0 underruns/errors; GLO screen saved `step9_glo_usb.png` |
+| USB-MIDI note C4 (`s9_usb_midi`) | host packet `[09 90 3C 64]` -> `last_note=60`, `held=1`, `voices=1`, `midi_bytes=3`, USB RX `3 B`/1 packet, host out 1 packet/4 B; USB WAV and line-out WAV both C4 dominant (line-out peak L `0.2326` / R `0.1907`, stereo `0.163`, C4 `0.0879` vs E4 `0.0002`/A3 `0.0004`); note-off `[08 80 3C 00]` -> `held=0`, RX `6 B`/2 packets, out 2 packets/8 B, 0 underruns |
+| TRS MIDI coexistence (`s9_trs`) | UART1 note C4 still sets `last_note=60 held=1 voices=1 midi_bytes=3`; line-out WAV C4 dominant (peak `0.2071/0.2120`, stereo `0.187`, C4 `0.1047`); USB audio simultaneously streaming (`30,088` frames, 0 underruns/errors) |
+| 10 s USB audio (`s9_usb_audio`, 10x1000 ms) | 9,832 polls / 9,832 packets, **433,764 frames** = floor(441176*9832/10000) exact, 44.1176 frames/ms average (1,156 extra frames contained in 45-frame packets; firmware slip count 1,155 with one packet queued); host underruns `0`, errors `0`, peak L `1,951,309` / R `1,689,705` (raw 24-bit); firmware diag `usb_frames=433,631`, `usb_packets=9,829`, `usb_slip=1,155`, `usb_overruns=0`, `usb_underruns=0`, `usb_flags=15`, `usb_ctrl=13`, `usb_fifo=1,057`; line-out `dropouts=0`, halves 3,445, peak `0.2326`; USB WAV last 10,920 frames: peak L `0.1774`/R `0.1831`, rms `0.0641/0.0706`, stereo `0.137`, Goertzel C4 `0.0856` vs E4 `0.0001`/A3 `0.0003`, SHA-256 `478b92e5e982aa53c58052953d4856c241f58de84a35a42d1acbba485067088b`; wall time **137 s** for 10 s guest (emulator compat-240; effective rate 44,117.575 Hz from the exact floor over 9,832 polls) |
+| Worst block + USB (`s9_worst`) | grain Movement 1 + 12 voices + bed 1 + effects: `peak_voices=12`, `worst_refill=321,704` cycles = **34.65%** of 928,428 at 320 MHz (limit 324,950), `worst_engine=300,835`, USB 932 polls/packets, 0 underruns/errors/overruns; pad 12-key drone+bed worst was 315,426 cycles (33.97%) |
+| Sizes / RAM / symbols | `.bin` `220,340 B`, `.fwsc` `238,612 B` (limit 400 KiB); ELF no double/soft-float or allocator symbols; stack entry `92,380 B` + `Core.new` `98,356 B` + ~28 KiB fixed = ~`219,408 B` (limit 400 KB) |
+| Host/device parity | Step 5 105 blocks `79fff44f24bb39d7c128ff3435b6693f8967e363eb30f7d00dc2a96b8b41eb02`; Step 7 226 blocks `3bed1a6915a66df0e9db04b5fa28030527843c9eb695dd50562636ac7d6af8fb`; Step 8 keys 181 blocks `cff751b590c1f227823c6aca08a69d982962d7170285a1bc8f6d7752b52fab1e` and grain 181 blocks `c97f160c756b5599176ef57f5dd1b1df05d19d0ac4187030c9363058e4943e3c` — all byte-identical and unchanged |
+| Tests | `fw/usb.blood` 3 tests (descriptor consistency, CIN lengths, slip cadence), `chip/usb_tests.blood` composite enumeration/audio/MIDI, `emulator/usb_tests.blood` state JSON + `fm1 usb` WAV/capture, `lofi/step9_tests.blood` 3 tests (status, split render equality, MIDI parser); existing chip/emulator/lofi/fw/sound tests and `blood check` pass; `blood lint fw lofi chip emulator` 0 findings |
+
+Artifacts under `build/lofi/`: `step9_enum_usb.json/wav`,
+`step9_enum_state.json`, `step9_glo_usb.png`, `step9_usb_midi*.json/wav`,
+`step9_usb_midi_audio.wav`, `step9_trs_*`, `step9_usb_audio.json/wav`,
+`step9_usb_audio_out.wav`, `step9_usb_audio_state.json`,
+`step9_worst_usb.*`, `step9_syms.txt`.
+
+### Step 9 gaps and choices
+
+- Real Mac exposure is untested: descriptors follow USB MIDI 1.0 and UAC1
+  (device class 0, 3 interfaces, no IAD, no explicit feedback endpoint,
+  asynchronous iso IN with 44/45 frames). A real Mac may accept this
+  directly, or may want a UAC2 descriptor/feedback endpoint/Windows-style
+  MIDI jack naming; that needs a hardware/laptop session. UAC1 24-bit stereo
+  44.1 kHz was chosen because it matches the plan and the MPC's 24-bit/44.1k
+  recording format, with adaptive 44/45 sample slip for the 44,117.6 Hz
+  clock rather than resampling (the 0.000047 Hz residual is absorbed by the
+  36 ms FIFO).
+- No 10-minute Mac recording was possible without hardware; the emulator
+  verified 10 s with 0 dropouts/underruns/overruns (433,764 frames exact).
+- The emulator models the MUSB FS register window at the byte-map level, not
+  real FIFO/DMA timing: SIE register accesses consume `hz/1MHz` cycles,
+  isochronous endpoint polling is one packet per 1 ms host frame, and USB
+  bus reset/pull-up behavior is simplified. Endpoint TXMAXP is treated as
+  8-bit in the model while the descriptor carries `wMaxPacketSize=270`;
+  firmware sets the ISO TXCSR2 bit and relies on the model's 1023-byte iso
+  path. Real hardware endpoint FIFO sizing/double-buffering and D+ pull-up
+  timing need validation (and maybe a hardware ISR/priority split if the main
+  loop cannot service USB in time at 360 MHz; the split 64-frame render keeps
+  service intervals under 1 ms in the emulator).
+- The emulator host delays audio alt setting 15 ms after SET_CONFIGURATION
+  to let firmware prefill its FIFO. A real Mac may open the stream faster; the
+  firmware primes one packet immediately on SET_INTERFACE and fills the FIFO
+  from the first rendered blocks, but a real-laptop enumeration/streaming
+  test could reveal startup underruns.
+- USB-MIDI TX from lofi is API-only (no MIDI-out jack/monitor path yet);
+  USB audio is playback only (device -> host); no USB host mode on the FM-1
+  is modeled. USB capture ring is bounded (~0.25 s) and the CLI WAV is 16-bit
+  (the device stream itself is 24-bit); host counters cover whole runs.
+- Audio sample-rate class requests accept 44,100 (and store 48,000 without
+  changing the actual engine rate); only 44,100 is advertised in the format
+  descriptor. USB audio is not available in safe/download screens (main
+  returns before USB init), matching audio off there.

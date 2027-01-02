@@ -599,3 +599,102 @@ test "session two core boot keeps both cores running" {
         assert st.usb_attached
     }
 }
+
+test "usb state json and usb command expose audio and midi capture" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1usbcap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = std.path.join(t.path(), ".fm1")
+        let bin: str = std.path.join(t.path(), "loop.bin")
+        ut_write_hex(bin, "191cf05e")?
+        let _o: OpenResult = op_open(root, ut_open_opts(bin, "uc", 0x02000000u32))?
+        let data: SessionData = load_session_data(root, "uc")?
+        let prof: u8 = data.state.profile
+        let hcode: u8 = data.state.halt_code
+        let hpc: u32 = data.state.halt_pc
+        let m: Machine = data.state.machine
+        m.bus.chip.usb.host = 4u8
+        m.bus.chip.usb.configured_vid = 0x1209u16
+        m.bus.chip.usb.configured_pid = 0x4C4Fu16
+        m.bus.chip.usb.product = b"FM-1 LOFI".to_vec()
+        m.bus.chip.usb.manufacturer = b"FM-1".to_vec()
+        m.bus.chip.usb.serial = b"LOFI-0001".to_vec()
+        m.bus.chip.usb.midi_in_ep = 0x81u8
+        m.bus.chip.usb.midi_out_ep = 0x01u8
+        m.bus.chip.usb.midi_in_bytes = 4u64
+        m.bus.chip.usb.midi_out_bytes = 4u64
+        m.bus.chip.usb.in_packets = 1u64
+        m.bus.chip.usb.out_packets = 1u64
+        m.bus.chip.usb.in_q.push(0x08u8)
+        m.bus.chip.usb.in_q.push(0x80u8)
+        m.bus.chip.usb.in_q.push(60u8)
+        m.bus.chip.usb.in_q.push(0u8)
+        m.bus.chip.usb.audio_present = true
+        m.bus.chip.usb.audio_iface = 1u8
+        m.bus.chip.usb.audio_ep = 0x82u8
+        m.bus.chip.usb.audio_maxp = 270u16
+        m.bus.chip.usb.audio_channels = 2u8
+        m.bus.chip.usb.audio_subframe = 3u8
+        m.bus.chip.usb.audio_bits = 24u8
+        m.bus.chip.usb.audio_frame_bytes = 6u8
+        m.bus.chip.usb.audio_declared_rate = 44100u32
+        m.bus.chip.usb.audio_rate = 44100u32
+        m.bus.chip.usb.audio_active = true
+        m.bus.chip.usb.audio_polls = 1u64
+        m.bus.chip.usb.audio_packets = 1u64
+        m.bus.chip.usb.audio_frames = 2u64
+        m.bus.chip.usb.audio_bytes = 12u64
+        m.bus.chip.usb.audio_peak_l = 256u32
+        m.bus.chip.usb.audio_peak_r = 512u32
+        // Two 24-bit stereo frames: L +256/R -512, then silence.
+        let pcm: [u8; 12] = [0u8, 1u8, 0u8, 0u8, 0xFEu8, 0xFFu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        for i in 0..12u64 {
+            m.bus.chip.usb.audio_ring.push(pcm[i])
+        }
+        ut_save_machine(root, "uc", m, prof, hcode, hpc)?
+
+        let st: StateOpResult = op_state(root, ut_simple_opts("uc"))?
+        assert st.usb_configured && !st.usb_failed
+        assert st.usb_manufacturer == "FM-1"
+        assert st.usb_product == "FM-1 LOFI"
+        assert st.usb_serial == "LOFI-0001"
+        assert st.usb_midi_in_ep == 0x81u64 && st.usb_midi_out_ep == 1u64
+        assert st.usb_midi_in_bytes == 4u64 && st.usb_midi_out_bytes == 4u64
+        assert st.usb_audio_present && st.usb_audio_alt
+        assert st.usb_audio_ep == 0x82u64 && st.usb_audio_iface == 1u64
+        assert st.usb_audio_rate == 44100u64
+        assert st.usb_audio_frames == 2u64 && st.usb_audio_bytes == 12u64
+        assert st.usb_audio_peak_l == 256u64 && st.usb_audio_peak_r == 512u64
+        assert st.usb_audio_ring_bytes == 12u64
+
+        let wav_path: str = std.path.join(t.path(), "usb.wav")
+        let ur: UsbOpResult = op_usb(root, UsbOptions {
+            session: .Some("uc"),
+            json: true,
+            wav: .Some(wav_path.clone()),
+        })?
+        assert ur.configured && ur.host == "configured"
+        assert ur.vid == 0x1209u64 && ur.pid == 0x4C4Fu64
+        assert ur.manufacturer == "FM-1" && ur.product == "FM-1 LOFI" && ur.serial == "LOFI-0001"
+        assert ur.midi_out_packets == 1u64 && ur.midi_in_bytes == 4u64
+        assert ur.midi_captured_hex.contains("08")
+        assert ur.audio_frames == 2u64 && ur.audio_packets == 1u64
+        assert ur.audio_peak_l == 256u64 && ur.audio_peak_r == 512u64
+        assert ur.wav_bytes == 52u64 && ur.wav_frames == 2u64
+        let wb: Vec<u8> = std.sys.Fs.read(wav_path)?
+        assert wb.len() == 52u64
+        assert wb[0] == 82u8 && wb[1] == 73u8 && wb[2] == 70u8 && wb[3] == 70u8 // RIFF
+        // L +256>>8=1 => 0x0001; R -512>>8=-2 => 0xFFFE.
+        assert wb[44] == 0x01u8 && wb[45] == 0x00u8
+        assert wb[46] == 0xFEu8 && wb[47] == 0xFFu8
+
+        // MCP state tool uses the same StateOpResult fields.
+        let sr: UsbOpResult = op_usb(root, UsbOptions {
+            session: .Some("uc"),
+            json: true,
+            wav: .None,
+        })?
+        assert sr.wav_bytes == 0u64
+        assert sr.audio_ring_bytes == 12u64
+    }
+}

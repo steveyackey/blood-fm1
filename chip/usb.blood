@@ -90,6 +90,12 @@ const ENUM_CONF: u8 = 4u8
 const ENUM_LANG: u8 = 5u8
 const ENUM_PRODUCT: u8 = 6u8
 const ENUM_SET_CONFIG: u8 = 7u8
+const ENUM_MANUFACTURER: u8 = 8u8
+const ENUM_SERIAL: u8 = 10u8
+const ENUM_AUDIO_WAIT: u8 = 11u8
+const ENUM_AUDIO_SET_RATE: u8 = 12u8
+const ENUM_AUDIO_GET_RATE: u8 = 13u8
+const ENUM_AUDIO_SET_ALT: u8 = 14u8
 
 // Host error codes (deterministic, stored in the snapshot).
 const USB_ERR_NONE: u8 = 0u8
@@ -97,6 +103,9 @@ const USB_ERR_NO_ANSWER: u8 = 1u8
 const USB_ERR_STALL: u8 = 2u8
 const USB_ERR_DEV_DESC: u8 = 3u8
 const USB_ERR_CONF_DESC: u8 = 4u8
+const USB_ERR_AUDIO: u8 = 5u8
+
+pub const AUDIO_RING_CAP: u64 = 65520u64 // multiple of 6-byte stereo 24-bit frames
 
 /// One endpoint's SIE state.
 @derive(Copy)
@@ -179,12 +188,42 @@ pub struct Usb {
     pub configured_vid: u16
     pub configured_pid: u16
     pub last_error: u8
+    // Strings fetched during enumeration.
+    pub manufacturer: Vec<u8>
+    pub serial: Vec<u8>
+    // UAC1 audio streaming (interface, alt setting, isochronous IN endpoint).
+    pub audio_present: bool
+    pub audio_iface: u8
+    pub audio_alt_setting: u8
+    pub audio_ep: u8
+    pub audio_maxp: u16
+    pub audio_interval: u8
+    pub audio_channels: u8
+    pub audio_subframe: u8
+    pub audio_bits: u8
+    pub audio_frame_bytes: u8
+    pub audio_declared_rate: u32
+    pub audio_rate: u32
+    pub audio_active: bool
+    pub audio_polls: u64
+    pub audio_packets: u64
+    pub audio_frames: u64
+    pub audio_bytes: u64
+    pub audio_underruns: u64
+    pub audio_errors: u64
+    pub audio_peak_l: u32
+    pub audio_peak_r: u32
+    pub audio_ring: Vec<u8>
+    pub audio_ring_head: u64
+    pub audio_start_frame: u64
     // Counters.
     pub out_packets: u64
     pub in_packets: u64
     pub detached_count: u64
     pub failed_count: u64
     pub sie_accesses: u64
+    pub midi_in_bytes: u64
+    pub midi_out_bytes: u64
 }
 
 pub fn Usb.new() -> Usb {
@@ -236,11 +275,39 @@ pub fn Usb.new() -> Usb {
         configured_vid: 0u16,
         configured_pid: 0u16,
         last_error: USB_ERR_NONE,
+        manufacturer: Vec.new<u8>(),
+        serial: Vec.new<u8>(),
+        audio_present: false,
+        audio_iface: 0u8,
+        audio_alt_setting: 0u8,
+        audio_ep: 0u8,
+        audio_maxp: 0u16,
+        audio_interval: 0u8,
+        audio_channels: 0u8,
+        audio_subframe: 0u8,
+        audio_bits: 0u8,
+        audio_frame_bytes: 0u8,
+        audio_declared_rate: 0u32,
+        audio_rate: 0u32,
+        audio_active: false,
+        audio_polls: 0u64,
+        audio_packets: 0u64,
+        audio_frames: 0u64,
+        audio_bytes: 0u64,
+        audio_underruns: 0u64,
+        audio_errors: 0u64,
+        audio_peak_l: 0u32,
+        audio_peak_r: 0u32,
+        audio_ring: Vec.new<u8>(),
+        audio_ring_head: 0u64,
+        audio_start_frame: 0u64,
         out_packets: 0u64,
         in_packets: 0u64,
         detached_count: 0u64,
         failed_count: 0u64,
         sie_accesses: 0u64,
+        midi_in_bytes: 0u64,
+        midi_out_bytes: 0u64,
     }
 }
 
@@ -956,12 +1023,26 @@ fn usb_fail(mut c: Chip, code: u8) {
     c.usb.ctl_active = false
 }
 
+@overflow(wrap)
+fn usb_start_control_setup(mut c: Chip, pkt: [u8; 8], out_data: Vec<u8>) {
+    c.usb.ctl_setup = pkt
+    c.usb.ctl_active = true
+    c.usb.ctl_stage = STAGE_SETUP
+    let want: u16 = pkt[6].to_u16() | (pkt[7].to_u16() << 8u16)
+    c.usb.ctl_want = want.to_u32()
+    c.usb.ctl_got.clear()
+    c.usb.ctl_out = out_data.clone()
+    c.usb.ctl_naks = 0u32
+}
+
+@overflow(wrap)
 fn usb_host_start_step(mut c: Chip, step: u8) {
     let req: u16 = if step == ENUM_DEV_DESC8 || step == ENUM_DEV_DESC {
         0x8006u16
     } else if step == ENUM_SET_ADDRESS {
         0x0005u16
-    } else if step == ENUM_CONF_HEAD || step == ENUM_CONF || step == ENUM_LANG || step == ENUM_PRODUCT {
+    } else if step == ENUM_CONF_HEAD || step == ENUM_CONF || step == ENUM_LANG
+        || step == ENUM_MANUFACTURER || step == ENUM_PRODUCT || step == ENUM_SERIAL {
         0x8006u16
     } else {
         0x0009u16
@@ -974,14 +1055,20 @@ fn usb_host_start_step(mut c: Chip, step: u8) {
         0x0200u16
     } else if step == ENUM_LANG {
         0x0300u16
+    } else if step == ENUM_MANUFACTURER {
+        let idx: u16 = if c.usb.dev_desc.len() > 14u64 { c.usb.dev_desc[14].to_u16() } else { 0u16 }
+        0x0300u16 | idx
     } else if step == ENUM_PRODUCT {
         let idx: u16 = if c.usb.dev_desc.len() > 15u64 { c.usb.dev_desc[15].to_u16() } else { 0u16 }
+        0x0300u16 | idx
+    } else if step == ENUM_SERIAL {
+        let idx: u16 = if c.usb.dev_desc.len() > 16u64 { c.usb.dev_desc[16].to_u16() } else { 0u16 }
         0x0300u16 | idx
     } else {
         let cfg: u16 = if c.usb.conf.len() > 5u64 { c.usb.conf[5].to_u16() } else { 0u16 }
         cfg
     }
-    let wi: u16 = if step == ENUM_PRODUCT {
+    let wi: u16 = if step == ENUM_MANUFACTURER || step == ENUM_PRODUCT || step == ENUM_SERIAL {
         c.usb.lang
     } else {
         0u16
@@ -998,12 +1085,12 @@ fn usb_host_start_step(mut c: Chip, step: u8) {
         } else {
             0u16
         }
-    } else if step == ENUM_LANG || step == ENUM_PRODUCT {
+    } else if step == ENUM_LANG || step == ENUM_MANUFACTURER || step == ENUM_PRODUCT || step == ENUM_SERIAL {
         255u16
     } else {
         0u16
     }
-    c.usb.ctl_setup = [
+    let pkt: [u8; 8] = [
         (req >> 8u16).to_u8(),
         (req & 0xFFu16).to_u8(),
         (wv & 0xFFu16).to_u8(),
@@ -1013,12 +1100,30 @@ fn usb_host_start_step(mut c: Chip, step: u8) {
         (len & 0xFFu16).to_u8(),
         (len >> 8u16).to_u8(),
     ]
-    c.usb.ctl_active = true
-    c.usb.ctl_stage = STAGE_SETUP
-    c.usb.ctl_want = len.to_u32()
-    c.usb.ctl_got.clear()
-    c.usb.ctl_out.clear()
-    c.usb.ctl_naks = 0u32
+    usb_start_control_setup(mut c, pkt, Vec.new<u8>())
+}
+
+fn usb_audio_start_rate_set(mut c: Chip) {
+    let ep: u8 = c.usb.audio_ep
+    let pkt: [u8; 8] = [0x22u8, 0x01u8, 0x00u8, 0x01u8, ep, 0u8, 3u8, 0u8]
+    let d = Vec.new<u8>()
+    d.push(0x44u8)
+    d.push(0xACu8)
+    d.push(0x00u8)
+    usb_start_control_setup(mut c, pkt, d)
+}
+
+fn usb_audio_start_rate_get(mut c: Chip) {
+    let ep: u8 = c.usb.audio_ep
+    let pkt: [u8; 8] = [0xA2u8, 0x81u8, 0x00u8, 0x01u8, ep, 0u8, 3u8, 0u8]
+    usb_start_control_setup(mut c, pkt, Vec.new<u8>())
+}
+
+fn usb_audio_start_set_alt(mut c: Chip) {
+    let iface: u8 = c.usb.audio_iface
+    let alt: u8 = if c.usb.audio_alt_setting == 0u8 { 1u8 } else { c.usb.audio_alt_setting }
+    let pkt: [u8; 8] = [0x01u8, 0x0Bu8, alt, 0u8, iface, 0u8, 0u8, 0u8]
+    usb_start_control_setup(mut c, pkt, Vec.new<u8>())
 }
 
 struct CtlResult {
@@ -1121,34 +1226,154 @@ fn usb_control(mut c: Chip) -> CtlResult {
     usb_ctl_pending()
 }
 
+@overflow(wrap)
 fn usb_find_midi(mut c: Chip) {
     let i: u64 = 0u64
     let midi: bool = false
+    let iface_class: u8 = 0u8
+    let iface_sub: u8 = 0u8
+    let iface_alt: u8 = 0u8
     c.usb.midi_in_ep = 0u8
     c.usb.midi_out_ep = 0u8
+    c.usb.audio_present = false
+    c.usb.audio_iface = 0u8
+    c.usb.audio_alt_setting = 0u8
+    c.usb.audio_ep = 0u8
+    c.usb.audio_maxp = 0u16
+    c.usb.audio_interval = 0u8
+    c.usb.audio_channels = 0u8
+    c.usb.audio_subframe = 0u8
+    c.usb.audio_bits = 0u8
+    c.usb.audio_frame_bytes = 0u8
+    c.usb.audio_declared_rate = 0u32
+    c.usb.audio_rate = 0u32
     while i + 2u64 <= c.usb.conf.len() {
         let len: u64 = c.usb.conf[i].to_u64()
         let ty: u8 = c.usb.conf[i + 1u64]
-        if len < 2u64 {
+        if len < 2u64 || i + len > c.usb.conf.len() {
             break
         }
-        if ty == 4u8 && i + 7u64 <= c.usb.conf.len() {
-            if c.usb.conf[i + 5u64] == 1u8 && c.usb.conf[i + 6u64] == 3u8 {
+        if ty == 4u8 && len >= 9u64 {
+            iface_alt = c.usb.conf[i + 3u64]
+            iface_class = c.usb.conf[i + 5u64]
+            iface_sub = c.usb.conf[i + 6u64]
+            if iface_class == 1u8 && iface_sub == 3u8 {
                 midi = true
             } else {
                 midi = false
             }
-        } else if ty == 5u8 && midi && i + 4u64 <= c.usb.conf.len()
-            && (c.usb.conf[i + 3u64] & 3u8) == 2u8 {
+            if iface_class == 1u8 && iface_sub == 2u8 && iface_alt != 0u8 {
+                c.usb.audio_iface = c.usb.conf[i + 2u64]
+                c.usb.audio_alt_setting = iface_alt
+            }
+        } else if ty == 5u8 && len >= 7u64 {
             let ep: u8 = c.usb.conf[i + 2u64]
-            if (ep & 0x80u8) != 0u8 && c.usb.midi_in_ep == 0u8 {
-                c.usb.midi_in_ep = ep
-            } else if (ep & 0x80u8) == 0u8 && c.usb.midi_out_ep == 0u8 {
-                c.usb.midi_out_ep = ep
+            let attr: u8 = c.usb.conf[i + 3u64]
+            let maxp: u16 = c.usb.conf[i + 4u64].to_u16() | (c.usb.conf[i + 5u64].to_u16() << 8u16)
+            let xfer: u8 = attr & 3u8
+            if midi && xfer == 2u8 {
+                if (ep & 0x80u8) != 0u8 && c.usb.midi_in_ep == 0u8 {
+                    c.usb.midi_in_ep = ep
+                } else if (ep & 0x80u8) == 0u8 && c.usb.midi_out_ep == 0u8 {
+                    c.usb.midi_out_ep = ep
+                }
+            } else if iface_class == 1u8 && iface_sub == 2u8 && iface_alt != 0u8
+                && (ep & 0x80u8) != 0u8 && (xfer == 1u8 || xfer == 2u8) && c.usb.audio_ep == 0u8 {
+                c.usb.audio_ep = ep
+                c.usb.audio_maxp = maxp
+                c.usb.audio_interval = c.usb.conf[i + 6u64]
+            }
+        } else if ty == 0x24u8 && len >= 8u64 && iface_class == 1u8 && iface_sub == 2u8 && iface_alt != 0u8 {
+            let sub: u8 = c.usb.conf[i + 2u64]
+            if sub == 2u8 && c.usb.conf[i + 3u64] == 1u8 {
+                c.usb.audio_channels = c.usb.conf[i + 4u64]
+                c.usb.audio_subframe = c.usb.conf[i + 5u64]
+                c.usb.audio_bits = c.usb.conf[i + 6u64]
+                c.usb.audio_frame_bytes = c.usb.audio_channels * c.usb.audio_subframe
+                if c.usb.conf[i + 7u64] != 0u8 && len >= 11u64 {
+                    c.usb.audio_declared_rate = c.usb.conf[i + 8u64].to_u32()
+                        | (c.usb.conf[i + 9u64].to_u32() << 8u32)
+                        | (c.usb.conf[i + 10u64].to_u32() << 16u32)
+                }
             }
         }
         i += len
     }
+    c.usb.audio_present = c.usb.audio_ep != 0u8 && c.usb.audio_frame_bytes != 0u8
+    if c.usb.audio_present && c.usb.audio_rate == 0u32 {
+        c.usb.audio_rate = c.usb.audio_declared_rate
+    }
+}
+
+fn usb_after_string(c: Chip, current: u8) -> u8 {
+    let has_manuf: bool = c.usb.dev_desc.len() > 14u64 && c.usb.dev_desc[14] != 0u8
+    let has_product: bool = c.usb.dev_desc.len() > 15u64 && c.usb.dev_desc[15] != 0u8
+    let has_serial: bool = c.usb.dev_desc.len() > 16u64 && c.usb.dev_desc[16] != 0u8
+    if current == ENUM_MANUFACTURER {
+        if has_product {
+            ENUM_PRODUCT
+        } else if has_serial {
+            ENUM_SERIAL
+        } else {
+            ENUM_SET_CONFIG
+        }
+    } else if current == ENUM_PRODUCT {
+        if has_serial {
+            ENUM_SERIAL
+        } else {
+            ENUM_SET_CONFIG
+        }
+    } else if current == ENUM_SERIAL {
+        ENUM_SET_CONFIG
+    } else if has_manuf {
+        ENUM_MANUFACTURER
+    } else if has_product {
+        ENUM_PRODUCT
+    } else if has_serial {
+        ENUM_SERIAL
+    } else {
+        ENUM_SET_CONFIG
+    }
+}
+
+fn usb_store_string(mut dst: Vec<u8>, got: Vec<u8>) {
+    dst.clear()
+    let i: u64 = 2u64
+    while i < got.len() {
+        dst.push(got[i])
+        i += 2u64
+    }
+}
+
+fn usb_reset_audio_capture(mut c: Chip) {
+    c.usb.audio_polls = 0u64
+    c.usb.audio_packets = 0u64
+    c.usb.audio_frames = 0u64
+    c.usb.audio_bytes = 0u64
+    c.usb.audio_underruns = 0u64
+    c.usb.audio_errors = 0u64
+    c.usb.audio_peak_l = 0u32
+    c.usb.audio_peak_r = 0u32
+    c.usb.audio_ring.clear()
+    c.usb.audio_ring_head = 0u64
+    c.usb.audio_start_frame = c.usb.frames
+}
+
+fn usb_finalize_config(mut c: Chip) {
+    let vid: u16 = if c.usb.dev_desc.len() >= 10u64 {
+        c.usb.dev_desc[8].to_u16() | (c.usb.dev_desc[9].to_u16() << 8u16)
+    } else {
+        0u16
+    }
+    let pid: u16 = if c.usb.dev_desc.len() >= 12u64 {
+        c.usb.dev_desc[10].to_u16() | (c.usb.dev_desc[11].to_u16() << 8u16)
+    } else {
+        0u16
+    }
+    c.usb.configured_vid = vid
+    c.usb.configured_pid = pid
+    c.usb.host = HOST_CONFIGURED
+    c.usb.ctl_active = false
 }
 
 @overflow(wrap)
@@ -1207,7 +1432,11 @@ fn usb_enumerate(mut c: Chip, step: u8) {
             return
         }
         c.usb.conf = got
-        let next: u8 = if c.usb.dev_desc.len() > 15u64 && c.usb.dev_desc[15] != 0u8 {
+        usb_find_midi(mut c)
+        let has_manuf: bool = c.usb.dev_desc.len() > 14u64 && c.usb.dev_desc[14] != 0u8
+        let has_product: bool = c.usb.dev_desc.len() > 15u64 && c.usb.dev_desc[15] != 0u8
+        let has_serial: bool = c.usb.dev_desc.len() > 16u64 && c.usb.dev_desc[16] != 0u8
+        let next: u8 = if has_manuf || has_product || has_serial {
             ENUM_LANG
         } else {
             ENUM_SET_CONFIG
@@ -1223,21 +1452,64 @@ fn usb_enumerate(mut c: Chip, step: u8) {
         } else {
             c.usb.lang = 0x0409u16
         }
-        c.usb.enum_step = ENUM_PRODUCT
+        let next: u8 = usb_after_string(c, ENUM_LANG)
+        c.usb.enum_step = next
         c.usb.host = HOST_ENUM
-        usb_host_start_step(mut c, ENUM_PRODUCT)
+        usb_host_start_step(mut c, next)
+        return
+    }
+    if step == ENUM_MANUFACTURER {
+        usb_store_string(mut c.usb.manufacturer, got)
+        let next: u8 = usb_after_string(c, ENUM_MANUFACTURER)
+        c.usb.enum_step = next
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, next)
         return
     }
     if step == ENUM_PRODUCT {
-        c.usb.product.clear()
-        let i: u64 = 2u64
-        while i < got.len() {
-            c.usb.product.push(got[i])
-            i += 2u64
-        }
-        c.usb.enum_step = ENUM_SET_CONFIG
+        usb_store_string(mut c.usb.product, got)
+        let next: u8 = usb_after_string(c, ENUM_PRODUCT)
+        c.usb.enum_step = next
         c.usb.host = HOST_ENUM
-        usb_host_start_step(mut c, ENUM_SET_CONFIG)
+        usb_host_start_step(mut c, next)
+        return
+    }
+    if step == ENUM_SERIAL {
+        usb_store_string(mut c.usb.serial, got)
+        let next: u8 = usb_after_string(c, ENUM_SERIAL)
+        c.usb.enum_step = next
+        c.usb.host = HOST_ENUM
+        usb_host_start_step(mut c, next)
+        return
+    }
+    if step == ENUM_AUDIO_WAIT {
+        return
+    }
+    if step == ENUM_AUDIO_SET_RATE {
+        if !c.usb.audio_present {
+            usb_fail(mut c, USB_ERR_AUDIO)
+            return
+        }
+        c.usb.enum_step = ENUM_AUDIO_GET_RATE
+        c.usb.host = HOST_ENUM
+        usb_audio_start_rate_get(mut c)
+        return
+    }
+    if step == ENUM_AUDIO_GET_RATE {
+        if got.len() >= 3u64 {
+            let rate: u32 = got[0].to_u32() | (got[1].to_u32() << 8u32) | (got[2].to_u32() << 16u32)
+            c.usb.audio_rate = rate
+        }
+        c.usb.enum_step = ENUM_AUDIO_SET_ALT
+        c.usb.host = HOST_ENUM
+        usb_audio_start_set_alt(mut c)
+        return
+    }
+    if step == ENUM_AUDIO_SET_ALT {
+        usb_reset_audio_capture(mut c)
+        c.usb.audio_active = true
+        c.usb.enum_step = ENUM_SET_CONFIG
+        usb_finalize_config(mut c)
         return
     }
     // SET_CONFIGURATION done.
@@ -1254,8 +1526,90 @@ fn usb_enumerate(mut c: Chip, step: u8) {
     }
     c.usb.configured_vid = vid
     c.usb.configured_pid = pid
-    c.usb.host = HOST_CONFIGURED
-    c.usb.ctl_active = false
+    if c.usb.audio_present {
+        c.usb.enum_step = ENUM_AUDIO_WAIT
+        c.usb.host = HOST_ENUM
+        c.usb.host_at = c.usb.frames + 15u64
+        c.usb.ctl_active = false
+        return
+    }
+    usb_finalize_config(mut c)
+}
+
+@overflow(wrap)
+fn usb_audio_pcm24_at(d: [u8], off: u64) -> i32 {
+    let v: u32 = d[off].to_u32()
+        | (d[off + 1u64].to_u32() << 8u32)
+        | (d[off + 2u64].to_u32() << 16u32)
+    if (v & 0x00800000u32) != 0u32 {
+        (v | 0xFF000000u32).to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+@overflow(wrap)
+fn usb_audio_capture(mut c: Chip, data: Vec<u8>) {
+    let fb: u64 = if c.usb.audio_frame_bytes == 0u8 { 6u64 } else { c.usb.audio_frame_bytes.to_u64() }
+    let n: u64 = data.len()
+    if n == 0u64 {
+        return
+    }
+    c.usb.audio_bytes += n
+    c.usb.audio_frames += n / fb
+    if (n % fb) != 0u64 {
+        c.usb.audio_errors += 1u64
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if c.usb.audio_ring.len() < AUDIO_RING_CAP {
+            c.usb.audio_ring.push(data[i])
+        } else {
+            c.usb.audio_ring[c.usb.audio_ring_head] = data[i]
+            c.usb.audio_ring_head = (c.usb.audio_ring_head + 1u64) % AUDIO_RING_CAP
+        }
+        i += 1u64
+    }
+    let f: u64 = 0u64
+    while f + fb <= n {
+        if fb >= 3u64 {
+            let l: i32 = usb_audio_pcm24_at(data, f)
+            let al: u32 = if l < 0i32 { (0i32 - l).to_u32() } else { l.to_u32() }
+            if al > c.usb.audio_peak_l {
+                c.usb.audio_peak_l = al
+            }
+        }
+        if fb >= 6u64 {
+            let r: i32 = usb_audio_pcm24_at(data, f + 3u64)
+            let ar: u32 = if r < 0i32 { (0i32 - r).to_u32() } else { r.to_u32() }
+            if ar > c.usb.audio_peak_r {
+                c.usb.audio_peak_r = ar
+            }
+        }
+        f += fb
+    }
+}
+
+@overflow(wrap)
+fn usb_audio_frame(mut c: Chip) {
+    if !c.usb.audio_active || c.usb.audio_ep == 0u8 {
+        return
+    }
+    let ep: u64 = (c.usb.audio_ep & 0x0Fu8).to_u64()
+    let r: Reply = usb_dev_in(mut c, c.usb.addr, ep, false)
+    c.usb.audio_polls += 1u64
+    if r.kind == REPLY_DATA {
+        if r.data.len() == 0u64 {
+            c.usb.audio_underruns += 1u64
+        } else {
+            c.usb.audio_packets += 1u64
+            usb_audio_capture(mut c, r.data)
+        }
+    } else if r.kind == REPLY_NAK {
+        c.usb.audio_underruns += 1u64
+    } else {
+        c.usb.audio_errors += 1u64
+    }
 }
 
 @overflow(wrap)
@@ -1282,6 +1636,7 @@ fn usb_midi_frame(mut c: Chip) {
             }
             c.usb.out_q = rest
             c.usb.out_packets += 1u64
+            c.usb.midi_out_bytes += n * 4u64
         }
     }
     if c.usb.midi_in_ep != 0u8 {
@@ -1289,6 +1644,7 @@ fn usb_midi_frame(mut c: Chip) {
         let r: Reply = usb_dev_in(mut c, addr, ep, false)
         if r.kind == REPLY_DATA {
             c.usb.in_packets += 1u64
+            c.usb.midi_in_bytes += r.data.len()
             let i: u64 = 0u64
             while i + 4u64 <= r.data.len() {
                 c.usb.in_q.push(r.data[i])
@@ -1357,11 +1713,19 @@ fn usb_frame(mut c: Chip) {
     }
     if host == HOST_ENUM {
         let step: u8 = c.usb.enum_step
+        if step == ENUM_AUDIO_WAIT {
+            if c.usb.frames >= c.usb.host_at {
+                c.usb.enum_step = ENUM_AUDIO_SET_RATE
+                usb_audio_start_rate_set(mut c)
+            }
+            return
+        }
         usb_enumerate(mut c, step)
         return
     }
     if host == HOST_CONFIGURED {
         usb_midi_frame(mut c)
+        usb_audio_frame(mut c)
     }
 }
 
@@ -1444,6 +1808,34 @@ pub fn usb_append_state(u: Usb, mut out: std.bytes.Bytes) {
     out.push_u64_le(u.detached_count)
     out.push_u64_le(u.failed_count)
     out.push_u64_le(u.sie_accesses)
+    uwvec(mut out, u.manufacturer.view_of())
+    uwvec(mut out, u.serial.view_of())
+    uwb(mut out, u.audio_present)
+    out.push_byte(u.audio_iface)
+    out.push_byte(u.audio_alt_setting)
+    out.push_byte(u.audio_ep)
+    out.push_u16_le(u.audio_maxp)
+    out.push_byte(u.audio_interval)
+    out.push_byte(u.audio_channels)
+    out.push_byte(u.audio_subframe)
+    out.push_byte(u.audio_bits)
+    out.push_byte(u.audio_frame_bytes)
+    out.push_u32_le(u.audio_declared_rate)
+    out.push_u32_le(u.audio_rate)
+    uwb(mut out, u.audio_active)
+    out.push_u64_le(u.audio_polls)
+    out.push_u64_le(u.audio_packets)
+    out.push_u64_le(u.audio_frames)
+    out.push_u64_le(u.audio_bytes)
+    out.push_u64_le(u.audio_underruns)
+    out.push_u64_le(u.audio_errors)
+    out.push_u32_le(u.audio_peak_l)
+    out.push_u32_le(u.audio_peak_r)
+    uwvec(mut out, u.audio_ring.view_of())
+    out.push_u64_le(u.audio_ring_head)
+    out.push_u64_le(u.audio_start_frame)
+    out.push_u64_le(u.midi_in_bytes)
+    out.push_u64_le(u.midi_out_bytes)
 }
 
 @overflow(wrap)
@@ -1533,6 +1925,34 @@ pub fn usb_decode_state(mut r: StateReader) -> Usb fails { StateError } {
     let detached_count: u64 = r.u64()?
     let failed_count: u64 = r.u64()?
     let sie_accesses: u64 = r.u64()?
+    let manufacturer: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let serial: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let audio_present: bool = r.bool("usb.audio_present")?
+    let audio_iface: u8 = r.u8()?
+    let audio_alt_setting: u8 = r.u8()?
+    let audio_ep: u8 = r.u8()?
+    let audio_maxp: u16 = r.u16()?
+    let audio_interval: u8 = r.u8()?
+    let audio_channels: u8 = r.u8()?
+    let audio_subframe: u8 = r.u8()?
+    let audio_bits: u8 = r.u8()?
+    let audio_frame_bytes: u8 = r.u8()?
+    let audio_declared_rate: u32 = r.u32()?
+    let audio_rate: u32 = r.u32()?
+    let audio_active: bool = r.bool("usb.audio_active")?
+    let audio_polls: u64 = r.u64()?
+    let audio_packets: u64 = r.u64()?
+    let audio_frames: u64 = r.u64()?
+    let audio_bytes: u64 = r.u64()?
+    let audio_underruns: u64 = r.u64()?
+    let audio_errors: u64 = r.u64()?
+    let audio_peak_l: u32 = r.u32()?
+    let audio_peak_r: u32 = r.u32()?
+    let audio_ring: Vec<u8> = r.vec_u8(STATE_VEC_LIMIT)?
+    let audio_ring_head: u64 = r.u64()?
+    let audio_start_frame: u64 = r.u64()?
+    let midi_in_bytes: u64 = r.u64()?
+    let midi_out_bytes: u64 = r.u64()?
     Usb {
         cable: cable,
         sie_cycles: sie_cycles,
@@ -1580,5 +2000,33 @@ pub fn usb_decode_state(mut r: StateReader) -> Usb fails { StateError } {
         detached_count: detached_count,
         failed_count: failed_count,
         sie_accesses: sie_accesses,
+        manufacturer: manufacturer,
+        serial: serial,
+        audio_present: audio_present,
+        audio_iface: audio_iface,
+        audio_alt_setting: audio_alt_setting,
+        audio_ep: audio_ep,
+        audio_maxp: audio_maxp,
+        audio_interval: audio_interval,
+        audio_channels: audio_channels,
+        audio_subframe: audio_subframe,
+        audio_bits: audio_bits,
+        audio_frame_bytes: audio_frame_bytes,
+        audio_declared_rate: audio_declared_rate,
+        audio_rate: audio_rate,
+        audio_active: audio_active,
+        audio_polls: audio_polls,
+        audio_packets: audio_packets,
+        audio_frames: audio_frames,
+        audio_bytes: audio_bytes,
+        audio_underruns: audio_underruns,
+        audio_errors: audio_errors,
+        audio_peak_l: audio_peak_l,
+        audio_peak_r: audio_peak_r,
+        audio_ring: audio_ring,
+        audio_ring_head: audio_ring_head,
+        audio_start_frame: audio_start_frame,
+        midi_in_bytes: midi_in_bytes,
+        midi_out_bytes: midi_out_bytes,
     }
 }

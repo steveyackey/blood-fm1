@@ -341,6 +341,31 @@ fn draw_glo_row(addr: u32, top: u32, i: u32, c: lofi.core.Core) needs { fw.mmio.
     }
 }
 
+fn draw_usb_line(addr: u32, top: u32, y: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
+    draw_text(addr, top, 8u32, y, "USB", 1u32, DIM)
+    if c.usb.configured {
+        draw_text(addr, top, 30u32, y, "ON", 1u32, GOOD)
+    } else {
+        draw_text(addr, top, 30u32, y, "OFF", 1u32, DIM)
+    }
+    if c.usb.audio_active {
+        draw_text(addr, top, 52u32, y, "A", 1u32, ACCENT)
+    } else {
+        draw_text(addr, top, 52u32, y, "-", 1u32, DIM)
+    }
+    draw_text(addr, top, 60u32, y, "F", 1u32, DIM)
+    draw_number(addr, top, 66u32, y, c.usb.audio_frames, 6u32, 1u32, TEXT)
+    draw_text(addr, top, 106u32, y, "RX", 1u32, DIM)
+    draw_number(addr, top, 120u32, y, c.usb.midi_rx_bytes, 4u32, 1u32, TEXT)
+    draw_text(addr, top, 148u32, y, "TX", 1u32, DIM)
+    draw_number(addr, top, 162u32, y, c.usb.midi_tx_bytes, 3u32, 1u32, TEXT)
+    let err_color: u32 = if c.usb.overruns != 0u32 || c.usb.underruns != 0u32 { WARN } else { TEXT }
+    draw_text(addr, top, 184u32, y, "OV", 1u32, DIM)
+    draw_number(addr, top, 198u32, y, c.usb.overruns, 2u32, 1u32, err_color)
+    draw_text(addr, top, 214u32, y, "SL", 1u32, DIM)
+    draw_number(addr, top, 228u32, y, c.usb.slip_extra, 2u32, 1u32, ACCENT)
+}
+
 fn draw_flags(addr: u32, top: u32, y: u32, c: lofi.core.Core) needs { fw.mmio.Mmio } {
     let cx: u32 = 8u32
     if c.hold {
@@ -450,7 +475,7 @@ pub fn render_chunk(addr: u32, top: u32, c: lofi.core.Core) needs { fw.mmio.Mmio
         let st: str = c.status_text()
         let color: u32 = if c.status == lofi.core.STATUS_SAVE_WAIT || c.status == lofi.core.STATUS_SAVE_FAIL || c.status == lofi.core.STATUS_SAVE_FULL { WARN } else { TEXT }
         draw_text(addr, top, 8u32, 222u32, st, 1u32, color)
-        draw_text(addr, top, 8u32, 232u32, "ENCODER 0-6", 1u32, DIM)
+        draw_usb_line(addr, top, 232u32, c)
         return
     }
     draw_text(addr, top, 8u32, 7u32, c.preset_name(), 2u32, ACCENT)

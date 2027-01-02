@@ -447,7 +447,29 @@ pub struct StateOpResult {
     pub usb_vid: u64,
     pub usb_pid: u64,
     pub usb_product: str,
+    pub usb_manufacturer: str,
+    pub usb_serial: str,
     pub usb_midi_pending: u64,
+    pub usb_midi_in_ep: u64,
+    pub usb_midi_out_ep: u64,
+    pub usb_midi_in_bytes: u64,
+    pub usb_midi_out_bytes: u64,
+    pub usb_audio_present: bool,
+    pub usb_audio_iface: u64,
+    pub usb_audio_ep: u64,
+    pub usb_audio_alt: bool,
+    pub usb_audio_rate: u64,
+    pub usb_audio_channels: u64,
+    pub usb_audio_bits: u64,
+    pub usb_audio_polls: u64,
+    pub usb_audio_packets: u64,
+    pub usb_audio_frames: u64,
+    pub usb_audio_bytes: u64,
+    pub usb_audio_underruns: u64,
+    pub usb_audio_errors: u64,
+    pub usb_audio_peak_l: u64,
+    pub usb_audio_peak_r: u64,
+    pub usb_audio_ring_bytes: u64,
     @std.Json(omit_empty) pub source: str,
     pub state_hash: str,
     pub next: Vec<str>,
@@ -581,6 +603,57 @@ pub struct AudioResult {
     pub wav_limited: bool,
     @std.Json(omit_empty) pub note: str,
     pub rate_hz: u64,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub next: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct UsbOpResult {
+    pub session: str,
+    pub attached: bool,
+    pub configured: bool,
+    pub failed: bool,
+    pub host: str,
+    pub error: u64,
+    pub vid: u64,
+    pub pid: u64,
+    pub product: str,
+    pub manufacturer: str,
+    pub serial: str,
+    pub midi_in_ep: u64,
+    pub midi_out_ep: u64,
+    pub midi_pending: u64,
+    pub midi_out_packets: u64,
+    pub midi_out_bytes: u64,
+    pub midi_in_packets: u64,
+    pub midi_in_bytes: u64,
+    pub midi_captured_hex: str,
+    pub audio_present: bool,
+    pub audio_iface: u64,
+    pub audio_ep: u64,
+    pub audio_maxp: u64,
+    pub audio_frame_bytes: u64,
+    pub audio_alt: bool,
+    pub audio_rate: u64,
+    pub audio_declared_rate: u64,
+    pub audio_polls: u64,
+    pub audio_packets: u64,
+    pub audio_frames: u64,
+    pub audio_bytes: u64,
+    pub audio_underruns: u64,
+    pub audio_errors: u64,
+    pub audio_peak_l: u64,
+    pub audio_peak_r: u64,
+    pub audio_ring_bytes: u64,
+    pub audio_ring_frames: u64,
+    @std.Json(omit_empty) pub wav: str,
+    pub wav_bytes: u64,
+    pub wav_frames: u64,
+    pub wav_limited: bool,
+    @std.Json(omit_empty) pub note: str,
     pub cycle: u64,
     pub ms: f64,
     pub profile: str,
@@ -1773,6 +1846,67 @@ fn parse_audio_args(args: [str]) -> AudioParse {
             }
         },
     }
+}
+
+pub struct UsbOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub wav: Option<str>
+}
+
+pub enum UsbParse {
+    Help
+    Usage { message: str }
+    Go { options: UsbOptions }
+}
+
+pub fn parse_usb_args(args: [str]) -> UsbParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let wav: Option<str> = .None
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return UsbParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--wav" || a.starts_with("--wav=") {
+            let v: str = ""
+            if a == "--wav" {
+                if i + 1u64 >= n {
+                    return UsbParse.Usage { message: "--wav needs a file path such as out/usb.wav" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[6..a.len()]
+            }
+            if v.is_empty() {
+                return UsbParse.Usage { message: "--wav needs a non-empty file path such as out/usb.wav" }
+            }
+            wav = .Some(v.clone())
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return UsbParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a.starts_with("-") {
+            return UsbParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return UsbParse.Usage { message: "unexpected argument '$a' (usb takes no positional arguments)" }
+        }
+        i += 1u64
+    }
+    UsbParse.Go { options: UsbOptions { session: session, json: json, wav: wav } }
 }
 
 pub fn parse_explain_args(args: [str]) -> SimpleParse {
@@ -3563,6 +3697,29 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
         "detached"
     }
     let usb_error_v: u64 = m.bus.chip.usb.last_error.to_u64()
+    let usb_manufacturer: str = m.bus.chip.usb.manufacturer.to_str() ?? ""
+    let usb_serial: str = m.bus.chip.usb.serial.to_str() ?? ""
+    let us = m.bus.chip.usb
+    let usb_midi_in_ep: u64 = us.midi_in_ep.to_u64()
+    let usb_midi_out_ep: u64 = us.midi_out_ep.to_u64()
+    let usb_midi_in_bytes: u64 = us.midi_in_bytes
+    let usb_midi_out_bytes: u64 = us.midi_out_bytes
+    let usb_audio_present: bool = us.audio_present
+    let usb_audio_iface: u64 = us.audio_iface.to_u64()
+    let usb_audio_ep: u64 = us.audio_ep.to_u64()
+    let usb_audio_alt: bool = us.audio_active
+    let usb_audio_rate: u64 = us.audio_rate.to_u64()
+    let usb_audio_channels: u64 = us.audio_channels.to_u64()
+    let usb_audio_bits: u64 = us.audio_bits.to_u64()
+    let usb_audio_polls: u64 = us.audio_polls
+    let usb_audio_packets: u64 = us.audio_packets
+    let usb_audio_frames: u64 = us.audio_frames
+    let usb_audio_bytes: u64 = us.audio_bytes
+    let usb_audio_underruns: u64 = us.audio_underruns
+    let usb_audio_errors: u64 = us.audio_errors
+    let usb_audio_peak_l: u64 = us.audio_peak_l.to_u64()
+    let usb_audio_peak_r: u64 = us.audio_peak_r.to_u64()
+    let usb_audio_ring_bytes: u64 = us.audio_ring.len()
 
     save_state(root, name, raw.view_of())?
     save_meta(root, name, meta)?
@@ -3650,7 +3807,29 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
         usb_vid: usb_vid,
         usb_pid: usb_pid,
         usb_product: usb_product,
+        usb_manufacturer: usb_manufacturer,
+        usb_serial: usb_serial,
         usb_midi_pending: usb_midi_pending,
+        usb_midi_in_ep: usb_midi_in_ep,
+        usb_midi_out_ep: usb_midi_out_ep,
+        usb_midi_in_bytes: usb_midi_in_bytes,
+        usb_midi_out_bytes: usb_midi_out_bytes,
+        usb_audio_present: usb_audio_present,
+        usb_audio_iface: usb_audio_iface,
+        usb_audio_ep: usb_audio_ep,
+        usb_audio_alt: usb_audio_alt,
+        usb_audio_rate: usb_audio_rate,
+        usb_audio_channels: usb_audio_channels,
+        usb_audio_bits: usb_audio_bits,
+        usb_audio_polls: usb_audio_polls,
+        usb_audio_packets: usb_audio_packets,
+        usb_audio_frames: usb_audio_frames,
+        usb_audio_bytes: usb_audio_bytes,
+        usb_audio_underruns: usb_audio_underruns,
+        usb_audio_errors: usb_audio_errors,
+        usb_audio_peak_l: usb_audio_peak_l,
+        usb_audio_peak_r: usb_audio_peak_r,
+        usb_audio_ring_bytes: usb_audio_ring_bytes,
         source: format_source_line(meta.lines, core.pc),
     }
 }
@@ -4838,6 +5017,162 @@ pub fn op_audio_wav(root: str, opts: AudioOptions, wav: Option<str>) -> AudioRes
     }
 }
 
+fn usb_host_name(raw: u8) -> str {
+    if raw == 1u8 {
+        "attached"
+    } else if raw == 2u8 {
+        "reset"
+    } else if raw == 3u8 {
+        "enum"
+    } else if raw == 4u8 {
+        "configured"
+    } else if raw == 5u8 {
+        "failed"
+    } else {
+        "detached"
+    }
+}
+
+@overflow(wrap)
+fn usb_pcm24_at(d: [u8], off: u64) -> i32 {
+    let v: u32 = d[off].to_u32()
+        | (d[off + 1u64].to_u32() << 8u32)
+        | (d[off + 2u64].to_u32() << 16u32)
+    if (v & 0x00800000u32) != 0u32 {
+        (v | 0xFF000000u32).to_i32()
+    } else {
+        v.to_i32()
+    }
+}
+
+fn usb_ring_to_pcm16(ring: [u8], head: u64, frame_bytes: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let fb: u64 = if frame_bytes == 0u64 { 6u64 } else { frame_bytes }
+    let n: u64 = ring.len()
+    if n == 0u64 || fb < 6u64 {
+        return out
+    }
+    let start: u64 = if n >= chip.AUDIO_RING_CAP { head % n } else { 0u64 }
+    let frames: u64 = n / fb
+    let f: u64 = 0u64
+    while f < frames {
+        let base: u64 = (start + f * fb) % n
+        let l: i32 = usb_pcm24_at(ring, (base) % n)
+        let r_idx: u64 = (start + f * fb + 3u64) % n
+        let r: i32 = usb_pcm24_at(ring, r_idx)
+        let ls: i32 = l >> 8i32
+        let rs: i32 = r >> 8i32
+        let lc: i32 = if ls > 32767i32 { 32767i32 } else if ls < -32768i32 { -32768i32 } else { ls }
+        let rc: i32 = if rs > 32767i32 { 32767i32 } else if rs < -32768i32 { -32768i32 } else { rs }
+        let lu: u32 = lc.to_u32() & 0xFFFFu32
+        let ru: u32 = rc.to_u32() & 0xFFFFu32
+        out.push((lu & 0xFFu32).to_u8())
+        out.push(((lu >> 8u32) & 0xFFu32).to_u8())
+        out.push((ru & 0xFFu32).to_u8())
+        out.push(((ru >> 8u32) & 0xFFu32).to_u8())
+        f += 1u64
+    }
+    out
+}
+
+pub fn op_usb(root: str, opts: UsbOptions) -> UsbOpResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let m: Machine = data.state.machine
+    let raw: Vec<u8> = data.state_raw
+    let cycle: u64 = m.cycle()
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let us = m.bus.chip.usb
+    let wav_path: str = ""
+    let wav_bytes: u64 = 0u64
+    let wav_frames: u64 = 0u64
+    let wav_limited: bool = false
+    let note: str = ""
+    let ring_frames: u64 = us.audio_ring.len() / (if us.audio_frame_bytes == 0u8 { 6u64 } else { us.audio_frame_bytes.to_u64() })
+    if opts.wav is .Some(path) {
+        let pcm: Vec<u8> = usb_ring_to_pcm16(us.audio_ring.view_of(), us.audio_ring_head, us.audio_frame_bytes.to_u64())
+        let wdata: Vec<u8> = wav_from_pcm(pcm.view_of(), WAV_SAMPLE_RATE_HZ)
+        fs_write_atomic(path, wdata.view_of(), "USB audio WAV")?
+        wav_path = path.clone()
+        wav_bytes = wdata.len()
+        wav_frames = pcm.len() / 4u64
+        wav_limited = us.audio_bytes > us.audio_ring.len()
+        if wav_limited {
+            note = "USB audio capture ring is bounded (${chip.AUDIO_RING_CAP} bytes = ${ring_frames} stereo 24-bit frames); WAV holds the last ${wav_frames} frames as 16-bit stereo 44.1 kHz".clone()
+        }
+    }
+    let hex: str = ""
+    if us.in_q.len() > 0u64 {
+        let cap: u64 = if us.in_q.len() > 1024u64 { 1024u64 } else { us.in_q.len() }
+        let tmp = Vec.with_capacity<u8>(cap)
+        let i: u64 = 0u64
+        while i < cap {
+            tmp.push(us.in_q[i])
+            i += 1u64
+        }
+        hex = hex_bytes(tmp.view_of())
+    }
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let profile_s: str = if data.state.profile == 1u8 { PROFILE_DEVICE.clone() } else { PROFILE_COMPAT_240.clone() }
+    let mut_next = Vec.new<str>()
+    mut_next.push("state")
+    mut_next.push("run --ms 1000")
+    UsbOpResult {
+        session: name.clone(),
+        attached: m.bus.chip.usb_attached(),
+        configured: m.bus.chip.usb_configured(),
+        failed: m.bus.chip.usb_failed(),
+        host: usb_host_name(us.host),
+        error: us.last_error.to_u64(),
+        vid: us.configured_vid.to_u64(),
+        pid: us.configured_pid.to_u64(),
+        product: m.bus.chip.usb_product(),
+        manufacturer: us.manufacturer.to_str() ?? "",
+        serial: us.serial.to_str() ?? "",
+        midi_in_ep: us.midi_in_ep.to_u64(),
+        midi_out_ep: us.midi_out_ep.to_u64(),
+        midi_pending: m.bus.chip.usb_midi_pending(),
+        midi_out_packets: us.out_packets,
+        midi_out_bytes: us.midi_out_bytes,
+        midi_in_packets: us.in_packets,
+        midi_in_bytes: us.midi_in_bytes,
+        midi_captured_hex: hex,
+        audio_present: us.audio_present,
+        audio_iface: us.audio_iface.to_u64(),
+        audio_ep: us.audio_ep.to_u64(),
+        audio_maxp: us.audio_maxp.to_u64(),
+        audio_frame_bytes: us.audio_frame_bytes.to_u64(),
+        audio_alt: us.audio_active,
+        audio_rate: us.audio_rate.to_u64(),
+        audio_declared_rate: us.audio_declared_rate.to_u64(),
+        audio_polls: us.audio_polls,
+        audio_packets: us.audio_packets,
+        audio_frames: us.audio_frames,
+        audio_bytes: us.audio_bytes,
+        audio_underruns: us.audio_underruns,
+        audio_errors: us.audio_errors,
+        audio_peak_l: us.audio_peak_l.to_u64(),
+        audio_peak_r: us.audio_peak_r.to_u64(),
+        audio_ring_bytes: us.audio_ring.len(),
+        audio_ring_frames: ring_frames,
+        wav: wav_path,
+        wav_bytes: wav_bytes,
+        wav_frames: wav_frames,
+        wav_limited: wav_limited,
+        note: note,
+        cycle: cycle,
+        ms: ms,
+        profile: profile_s,
+        state_hash: state_bytes_hash(raw.view_of()),
+        next: mut_next,
+    }
+}
+
 pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.sys.Fs } fails { OpError } {
     let name: str = resolve_session(root, opts.session)?
     let dir: str = session_dir(root, name)
@@ -5380,7 +5715,8 @@ pub fn human_state(r: StateOpResult) -> str {
     s.push("r12=${r.r12} r13=${r.r13} r14=${r.r14} r15=${r.r15}\n")
     s.push("cycle: ${r.cycle} (${r.ms} ms), insn_count: ${r.insn_count}, profile: ${r.profile}\n")
     s.push("core1: active=${r.core1_active} idle=${r.core1_idle} pc=${r.core1_pc} insn_count=${r.core1_insn_count} user=${r.core1_user} faulted=${r.core1_faulted} fault_pc=${r.core1_fault_pc} fault_kind=${r.core1_fault_kind} lock_owner=${r.lock_owner} irq_count1=${r.irq_count1} last_irq1=${r.last_irq1}\n")
-    s.push("usb: attached=${r.usb_attached} configured=${r.usb_configured} failed=${r.usb_failed} host=${r.usb_host} error=${r.usb_error} vid=0x${hex_width(r.usb_vid, 4u64)} pid=0x${hex_width(r.usb_pid, 4u64)} product=${r.usb_product} midi_pending=${r.usb_midi_pending}\n")
+    s.push("usb: attached=${r.usb_attached} configured=${r.usb_configured} failed=${r.usb_failed} host=${r.usb_host} error=${r.usb_error} vid=0x${hex_width(r.usb_vid, 4u64)} pid=0x${hex_width(r.usb_pid, 4u64)} product=${r.usb_product} manufacturer=${r.usb_manufacturer} serial=${r.usb_serial} midi_pending=${r.usb_midi_pending}\n")
+    s.push("usb audio: present=${r.usb_audio_present} alt=${r.usb_audio_alt} ep=0x${hex_width(r.usb_audio_ep, 2u64)} rate=${r.usb_audio_rate} polled=${r.usb_audio_polls} packets=${r.usb_audio_packets} frames=${r.usb_audio_frames} underruns=${r.usb_audio_underruns} errors=${r.usb_audio_errors}\n")
     s.push("firmware: ${r.firmware.path} (${r.firmware.kind}, ${r.firmware.entry}, sha256 ${r.firmware.hash})\n")
     s.push("breakpoints: ${r.breakpoints.len()}, pending_exceptions: ${r.pending_exceptions.len()}\n")
     let i: u64 = 0u64
@@ -5911,6 +6247,47 @@ pub fn audio_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 emit_json<AudioResult>(res)
             } else {
                 let _ = say(human_audio(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub fn human_usb(r: UsbOpResult) -> str {
+    let s: str = "session ${r.session} usb host=${r.host} attached=${r.attached} configured=${r.configured} failed=${r.failed} error=${r.error}\n"
+    s.push("device: vid=0x${hex_width(r.vid, 4u64)} pid=0x${hex_width(r.pid, 4u64)} product=${r.product} manufacturer=${r.manufacturer} serial=${r.serial}\n")
+    s.push("midi: in_ep=0x${hex_width(r.midi_in_ep, 2u64)} out_ep=0x${hex_width(r.midi_out_ep, 2u64)} pending=${r.midi_pending} out_packets=${r.midi_out_packets} out_bytes=${r.midi_out_bytes} in_packets=${r.midi_in_packets} in_bytes=${r.midi_in_bytes}\n")
+    s.push("audio: present=${r.audio_present} iface=${r.audio_iface} alt=${r.audio_alt} ep=0x${hex_width(r.audio_ep, 2u64)} rate=${r.audio_rate} frame_bytes=${r.audio_frame_bytes} polls=${r.audio_polls} packets=${r.audio_packets} frames=${r.audio_frames} bytes=${r.audio_bytes} underruns=${r.audio_underruns} errors=${r.audio_errors} peak_l=${r.audio_peak_l} peak_r=${r.audio_peak_r} ring=${r.audio_ring_frames} frames\n")
+    if !r.wav.is_empty() {
+        s.push("wav: ${r.wav} (${r.wav_bytes} bytes, ${r.wav_frames} frames, limited=${r.wav_limited})\n")
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub const USB_USAGE: str = "usage: fm1 usb [--session S] [--wav PATH] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --wav PATH           write the captured USB audio ring as a 44.1 kHz 16-bit stereo WAV\n  --json               print one JSON object\n  --help, -h           show this help\nReports USB device enumeration (VID/PID/product/strings), USB-MIDI endpoints/counters/captured device->host packets, and UAC1 audio stream counters/capture ring.\nThe capture ring is bounded (65536 bytes ~ 0.247 s of 24-bit stereo); counters cover the whole run.\n"
+
+pub fn usb_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_usb_args(args) {
+        UsbParse.Help => {
+            let _ = say(USB_USAGE)
+            0u8
+        }
+        UsbParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 usb: $message")
+            std.sys.Stdio.eprintln(USB_USAGE)
+            2u8
+        }
+        UsbParse.Go { options } => {
+            let json: bool = options.json
+            let res: UsbOpResult = try { op_usb(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 usb: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<UsbOpResult>(res)
+            } else {
+                let _ = say(human_usb(res))
             }
             0u8
         }

@@ -85,6 +85,41 @@ const SCALE_PENT: [u8; 5] = [0u8, 2u8, 7u8, 9u8, 12u8]
 pub const BLOCK_FRAMES: u64 = 128u64
 pub const FIRMWARE_SEED: u64 = 20270102u64
 
+/// USB device/diagnostics snapshot published by the firmware main loop from
+/// fw.usb (the host renderer leaves it empty). Pure data for UI and tests.
+@derive(Copy)
+pub struct UsbStatus {
+    pub configured: bool
+    pub audio_active: bool
+    pub audio_armed: bool
+    pub sample_rate: u32
+    pub midi_rx_bytes: u32
+    pub midi_tx_bytes: u32
+    pub audio_frames: u32
+    pub slip_extra: u32
+    pub overruns: u32
+    pub underruns: u32
+    pub fifo_frames: u32
+    pub ctl_requests: u32
+}
+
+pub fn UsbStatus.empty() -> UsbStatus {
+    UsbStatus {
+        configured: false
+        audio_active: false
+        audio_armed: false
+        sample_rate: 44100u32
+        midi_rx_bytes: 0u32
+        midi_tx_bytes: 0u32
+        audio_frames: 0u32
+        slip_extra: 0u32
+        overruns: 0u32
+        underruns: 0u32
+        fifo_frames: 0u32
+        ctl_requests: 0u32
+    }
+}
+
 @derive(Copy)
 pub struct PadEntry {
     pub used: bool
@@ -176,6 +211,8 @@ pub struct Core {
     pub clock_delta_count: u32
     pub clock_running: bool
     pub clock_pulse_pos: u32
+    // USB device status mirrored from fw.usb for the UI/diagnostics.
+    pub usb: UsbStatus
 }
 
 @inline(never)
@@ -245,6 +282,7 @@ pub fn Core.new() -> Core {
         clock_delta_count: 0u32
         clock_running: false
         clock_pulse_pos: 0u32
+        usb: UsbStatus.empty()
     }
 }
 
@@ -375,6 +413,11 @@ pub fn Core.init(mut c: Core, cfg: sound.Config) {
     c.clock_delta_count = 0u32
     c.clock_running = false
     c.clock_pulse_pos = 0u32
+    c.usb = UsbStatus.empty()
+}
+
+pub fn Core.set_usb_status(mut c: Core, s: UsbStatus) {
+    c.usb = s
 }
 
 const CORE_TAU: f32 = 6.2831853f32
@@ -1822,17 +1865,21 @@ pub fn Core.midi_byte(mut c: Core, byte: u8) {
     midi_message(mut c, st, d0, d1)
 }
 
-/// Render one audio block into stereo f32 slices (128 frames from the
-/// firmware and host renderer). Updates scope/peak/level and block count.
-pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 {
-    let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+fn render_range(
+    mut c: Core,
+    mut left: [f32],
+    mut right: [f32],
+    start: u64,
+    count: u64,
+) {
     let bed_on: bool = c.engine.bed.level > 0.0f32
     let dry_mode: bool = c.engine.dry
     let drone_on: bool = c.drone
     let bars: f32 = if c.drone_bars == 0u32 { 1.0f32 } else { c.drone_bars.to_f32() }
     let beat_inc: f32 = c.engine.bpm / (60.0f32 * c.engine.rate)
     let drone_inc: f32 = beat_inc / (4.0f32 * bars)
-    for i in 0..n {
+    let i: u64 = 0u64
+    while i < count {
         while c.engine.event_len > 0u64 && c.engine.events[0].sample <= c.engine.sample_time {
             let ev: sound.Event = c.engine.events[0]
             let m: u64 = c.engine.event_len - 1u64
@@ -1867,8 +1914,9 @@ pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 
             out_l = tp.0 + rv.0 * mix
             out_r = tp.1 + rv.1 * mix
         }
-        left[i] = sound.soft_limit(out_l)
-        right[i] = sound.soft_limit(out_r)
+        let idx: u64 = start + i
+        left[idx] = sound.soft_limit(out_l)
+        right[idx] = sound.soft_limit(out_r)
         c.engine.frames_rendered += 1u64
         c.engine.sample_time += 1u64
         c.engine.beat += beat_inc
@@ -1888,7 +1936,12 @@ pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 
                 c.drone_phase = np
             }
         }
+        i += 1u64
     }
+}
+
+fn render_finish(mut c: Core, left: [f32], right: [f32], n: u64) {
+    let _ = right
     let peak: f32 = 0.0f32
     let scoped: u64 = if n < 128u64 { n } else { 128u64 }
     for i in 0..scoped {
@@ -1902,7 +1955,27 @@ pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 
     c.peak = peak
     c.level = peak
     c.blocks += 1u64
+}
+
+/// Render one audio block into stereo f32 slices (128 frames from the
+/// firmware and host renderer). Updates scope/peak/level and block count.
+pub fn Core.render_block(mut c: Core, mut left: [f32], mut right: [f32]) -> u64 {
+    let n: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    render_range(mut c, mut left, mut right, 0u64, n)
+    render_finish(mut c, left, right, n)
     n
+}
+
+/// Render the first 64 frames of a 128-frame block (firmware splits the block
+/// so USB service runs between halves and never misses a 1 ms host frame).
+pub fn Core.render_block_front(mut c: Core, mut left: [f32], mut right: [f32]) {
+    render_range(mut c, mut left, mut right, 0u64, 64u64)
+}
+
+/// Render frames 64..127 and publish scope/peak/level/block count.
+pub fn Core.render_block_back(mut c: Core, mut left: [f32], mut right: [f32]) {
+    render_range(mut c, mut left, mut right, 64u64, 64u64)
+    render_finish(mut c, left, right, 128u64)
 }
 
 pub fn Core.scope_at(c: Core, i: u32) -> f32 {

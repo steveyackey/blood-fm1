@@ -33,8 +33,16 @@ namespace lofi.main
 //   deterministic host/device parity; ALNK0 runs two 128-frame halves from
 //   fw.audio and UI frames are drawn in 240x8-pixel chunks with audio polled
 //   between chunks.
+// - USB (`fw.usb`, Step 9): composite USB-MIDI + UAC1 24-bit stereo 44.1 kHz
+//   device. USB-MIDI bytes join the TRS parser at block boundaries; the same
+//   rendered 128-frame blocks feed the ALNK0 DAC and the USB audio FIFO
+//   (44/45 frames per 1 ms packet, 44,117.6 Hz average). Blocks render in two
+//   64-frame halves with Usb.poll() between them so USB never misses a 1 ms
+//   host frame. The GLO footer shows USB state/counters; safe/download modes
+//   do not initialize USB.
 // - Diagnostics at 0x01C55400: original 19 words plus store/status/seq,
-//   preset count and Step 7 mode/MIDI/clock/bar fields (34 words total).
+//   preset count, Step 7 mode/MIDI/clock/bar, engine/variant and Step 9 USB
+//   status/counters (48 words total, read with --len 192).
 
 const DIAG_BASE: u32 = 0x01C55400u32
 const DIAG_BLOCKS: u32 = 0x01C55400u32
@@ -67,7 +75,20 @@ const DIAG_BAR: u32 = 0x01C55480u32
 const DIAG_BEAT100: u32 = 0x01C55484u32
 const DIAG_ENGINE: u32 = 0x01C55488u32
 const DIAG_VARIANT: u32 = 0x01C5548Cu32
-const DIAG_WORDS: u32 = 36u32
+// USB device diagnostics (Step 9): flags, audio stream counters, MIDI counts.
+const DIAG_USB_FLAGS: u32 = 0x01C55490u32
+const DIAG_USB_FRAMES: u32 = 0x01C55494u32
+const DIAG_USB_PACKETS: u32 = 0x01C55498u32
+const DIAG_USB_OVERRUNS: u32 = 0x01C5549Cu32
+const DIAG_USB_UNDERRUNS: u32 = 0x01C554A0u32
+const DIAG_USB_MIDI_RX: u32 = 0x01C554A4u32
+const DIAG_USB_MIDI_TX: u32 = 0x01C554A8u32
+const DIAG_USB_SLIP: u32 = 0x01C554ACu32
+const DIAG_USB_RATE: u32 = 0x01C554B0u32
+const DIAG_USB_CTRL: u32 = 0x01C554B4u32
+const DIAG_USB_FIFO: u32 = 0x01C554B8u32
+const DIAG_USB_MIDI_PKTS: u32 = 0x01C554BCu32
+const DIAG_WORDS: u32 = 48u32
 
 // Store status codes in DIAG_STORE_STATUS.
 const STORE_STATUS_NONE: u32 = 0u32
@@ -91,6 +112,7 @@ fn clear_diag() needs { fw.mmio.Mmio } {
 
 fn write_diag(
     core: lofi.core.Core,
+    usb: fw.usb.Usb,
     worst_refill: u32,
     worst_engine: u32,
     last_refill: u32,
@@ -146,16 +168,37 @@ fn write_diag(
     fw.mmio.poke32(DIAG_BEAT100, b100)
     fw.mmio.poke32(DIAG_ENGINE, core.engine_kind_index().to_u32())
     fw.mmio.poke32(DIAG_VARIANT, core.variant.to_u32())
+    let mut_flags: u32 = 0u32
+    if usb.configured { mut_flags = mut_flags | 1u32 }
+    if usb.audio_active { mut_flags = mut_flags | 2u32 }
+    if usb.audio_armed { mut_flags = mut_flags | 4u32 }
+    if usb.audio_started { mut_flags = mut_flags | 8u32 }
+    fw.mmio.poke32(DIAG_USB_FLAGS, mut_flags)
+    fw.mmio.poke32(DIAG_USB_FRAMES, usb.frames_sent)
+    fw.mmio.poke32(DIAG_USB_PACKETS, usb.packets_sent)
+    fw.mmio.poke32(DIAG_USB_OVERRUNS, usb.overruns)
+    fw.mmio.poke32(DIAG_USB_UNDERRUNS, usb.underruns)
+    fw.mmio.poke32(DIAG_USB_MIDI_RX, usb.midi_rx_bytes)
+    fw.mmio.poke32(DIAG_USB_MIDI_TX, usb.midi_tx_bytes)
+    fw.mmio.poke32(DIAG_USB_SLIP, usb.slip_extra)
+    fw.mmio.poke32(DIAG_USB_RATE, usb.sample_rate)
+    fw.mmio.poke32(DIAG_USB_CTRL, usb.ctl_requests)
+    fw.mmio.poke32(DIAG_USB_FIFO, usb.fifo_frames)
+    fw.mmio.poke32(DIAG_USB_MIDI_PKTS, usb.midi_rx_packets)
 }
 
 @overflow(wrap)
-fn write_half(addr: u32, left: [f32], right: [f32]) needs { fw.mmio.Mmio } {
+fn write_half(mut usb: fw.usb.Usb, addr: u32, left: [f32], right: [f32]) needs { fw.mmio.Mmio } {
+    let push: bool = usb.audio_push_begin(128u32)
     let i: u32 = 0u32
     while i < fw.audio.AUDIO_FRAMES {
         let li: u64 = i.to_u64()
         let lw: u32 = lofi.pcm.pcm24_word(left[li])
         let rw: u32 = lofi.pcm.pcm24_word(right[li])
         fw.audio.write_frame(addr, i, lw, rw)
+        if push {
+            usb.push_pcm_frame(lw, rw)
+        }
         i += 1u32
     }
 }
@@ -163,14 +206,17 @@ fn write_half(addr: u32, left: [f32], right: [f32]) needs { fw.mmio.Mmio } {
 /// Render and write one 128-frame half. Returns (engine cycles, refill cycles).
 fn render_half(
     mut core: lofi.core.Core,
+    mut usb: fw.usb.Usb,
     addr: u32,
     mut left: [f32],
     mut right: [f32],
 ) -> (u32, u32) needs { fw.mmio.Mmio } {
     let t0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
-    let _ = core.render_block(mut left, mut right)
+    core.render_block_front(mut left, mut right)
+    usb.poll()
+    core.render_block_back(mut left, mut right)
     let t1: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
-    write_half(addr, left, right)
+    write_half(mut usb, addr, left, right)
     let t2: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
     (t1.wrapping_sub(t0), t2.wrapping_sub(t0))
 }
@@ -207,7 +253,7 @@ fn apply_controls(mut core: lofi.core.Core, mut p: fw.panel.Panel, applied: u64)
     p.keys
 }
 
-fn poll_midi(mut core: lofi.core.Core, mut midi: fw.midi.Midi) needs { fw.mmio.Mmio } {
+fn poll_midi(mut core: lofi.core.Core, mut midi: fw.midi.Midi, mut usb: fw.usb.Usb) needs { fw.mmio.Mmio } {
     let guard: u32 = 0u32
     while guard < 128u32 {
         if midi.poll_byte() is .Some(b) {
@@ -217,6 +263,32 @@ fn poll_midi(mut core: lofi.core.Core, mut midi: fw.midi.Midi) needs { fw.mmio.M
         }
         guard += 1u32
     }
+    let ug: u32 = 0u32
+    while ug < 128u32 {
+        if usb.pop_midi_byte() is .Some(b) {
+            core.midi_byte(b)
+        } else {
+            break
+        }
+        ug += 1u32
+    }
+}
+
+fn sync_usb_status(mut core: lofi.core.Core, usb: fw.usb.Usb) {
+    core.set_usb_status(lofi.core.UsbStatus {
+        configured: usb.configured
+        audio_active: usb.audio_active
+        audio_armed: usb.audio_armed
+        sample_rate: usb.sample_rate
+        midi_rx_bytes: usb.midi_rx_bytes
+        midi_tx_bytes: usb.midi_tx_bytes
+        audio_frames: usb.frames_sent
+        slip_extra: usb.slip_extra
+        overruns: usb.overruns
+        underruns: usb.underruns
+        fifo_frames: usb.fifo_frames
+        ctl_requests: usb.ctl_requests
+    })
 }
 
 fn load_stored_bank(mut core: lofi.core.Core) -> (bool, u32) needs { fw.mmio.Mmio } {
@@ -400,7 +472,9 @@ pub fn entry() -> u8 {
         fw.screen.backlight(true)
         let midi: fw.midi.Midi = fw.midi.Midi.new()
         midi.init()
-        poll_midi(mut core, mut midi)
+        let usb: fw.usb.Usb = fw.usb.Usb.new()
+        usb.init()
+        poll_midi(mut core, mut midi, mut usb)
 
         p.scan(0u32)
         let applied: u64 = apply_controls(mut core, mut p, 0u64)
@@ -410,18 +484,19 @@ pub fn entry() -> u8 {
         let last_refill: u32 = 0u32
         let peak_voices: u32 = 0u32
 
-        let r0: (u32, u32) = render_half(mut core, audio.base, mut left, mut right)
+        let r0: (u32, u32) = render_half(mut core, mut usb, audio.base, mut left, mut right)
         if r0.0 > worst_engine { worst_engine = r0.0 }
         if r0.1 > worst_refill { worst_refill = r0.1 }
         last_refill = r0.1
-        let r1: (u32, u32) = render_half(mut core, audio.base + audio.half_bytes(), mut left, mut right)
+        let r1: (u32, u32) = render_half(mut core, mut usb, audio.base + audio.half_bytes(), mut left, mut right)
         if r1.0 > worst_engine { worst_engine = r1.0 }
         if r1.1 > worst_refill { worst_refill = r1.1 }
         last_refill = r1.1
         audio.setup()
         let enable_cycle: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
         audio.enable()
-        write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
+        sync_usb_status(mut core, usb)
+        write_diag(core, usb, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
 
         let drawing: bool = false
         let chunk: u32 = 0u32
@@ -430,6 +505,8 @@ pub fn entry() -> u8 {
         let last_feed: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
 
         while true {
+            usb.poll()
+            sync_usb_status(mut core, usb)
             p.scan(0u32)
             if (p.scans & POT_SCAN_MASK) == 0u32 {
                 let pot: u16 = fw.panel.read_pot()
@@ -438,10 +515,11 @@ pub fn entry() -> u8 {
             last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(CORE_CYCLES_LO))
             if audio.next_half() is .Some(addr) {
                 let tref0: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
-                poll_midi(mut core, mut midi)
+                usb.poll()
+                poll_midi(mut core, mut midi, mut usb)
                 let applied_now: u64 = apply_controls(mut core, mut p, applied)
                 applied = applied_now
-                let res: (u32, u32) = render_half(mut core, addr, mut left, mut right)
+                let res: (u32, u32) = render_half(mut core, mut usb, addr, mut left, mut right)
                 let tref1: u32 = fw.mmio.peek32(CORE_CYCLES_LO)
                 let full_refill: u32 = tref1.wrapping_sub(tref0)
                 last_refill = full_refill
@@ -449,7 +527,8 @@ pub fn entry() -> u8 {
                 if full_refill > worst_refill { worst_refill = full_refill }
                 let vc: u32 = core.voice_count().to_u32()
                 if vc > peak_voices { peak_voices = vc }
-                write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
+                sync_usb_status(mut core, usb)
+                write_diag(core, usb, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
             } else if drawing {
                 let top: u32 = chunk * lofi.ui.CHUNK_ROWS
                 lofi.ui.render_chunk(fw.screen.STRIP_BASE, top, core)
@@ -476,7 +555,8 @@ pub fn entry() -> u8 {
                 audio.setup()
                 audio.enable()
                 last_feed = fw.safe.maybe_feed(last_feed, fw.mmio.peek32(CORE_CYCLES_LO))
-                write_diag(core, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
+                sync_usb_status(mut core, usb)
+                write_diag(core, usb, worst_refill, worst_engine, last_refill, enable_cycle, peak_voices, mut_store_status, mut_store_seq)
             } else if core.blocks >= next_frame_block {
                 fw.screen.begin_frame()
                 chunk = 0u32
@@ -493,6 +573,10 @@ test "main constants stay inside the free RAM gap" {
     assert DIAG_PRESET_COUNT + 4u32 <= 0x01C56000u32
     assert DIAG_BEAT100 + 4u32 <= 0x01C56000u32
     assert DIAG_VARIANT + 4u32 <= 0x01C56000u32
+    assert DIAG_USB_FLAGS == 0x01C55490u32
+    assert DIAG_USB_MIDI_PKTS + 4u32 <= 0x01C56000u32
+    assert fw.usb.EP0_BUF >= fw.safe.STATE_ADDR + 48u32
+    assert fw.usb.MIDI_RING_BASE + fw.usb.MIDI_RING_LEN <= 0x01C66558u32
     assert DIAG_BASE > fw.screen.STRIP_END
     assert fw.safe.STATE_ADDR >= 0x01C0A800u32
     assert fw.safe.STATE_ADDR + 48u32 <= 0x01C20000u32

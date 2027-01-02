@@ -274,3 +274,298 @@ test "usb reset clears the controller but keeps the cable" {
     assert c.read32(USB_LO + 0x18u32) == 0u32
     assert c.read32(USB_LO) == 0u32
 }
+
+// ---------------------------------------------------------------------------
+// Composite USB-MIDI + UAC1 audio host tests.
+
+struct AudioFw {
+    pub conf: Vec<u8>
+    pub addr: u8
+    pub has_addr: bool
+    pub got: Vec<u8>
+    pub rest: Vec<u8>
+    pub expect_out: bool
+    pub rate: u32
+    pub alt: u8
+    pub audio: bool
+    pub audio_count: u32
+}
+
+fn AudioFw.new(conf: Vec<u8>) -> AudioFw {
+    AudioFw {
+        conf: conf.clone(),
+        addr: 0u8,
+        has_addr: false,
+        got: Vec.new<u8>(),
+        rest: Vec.new<u8>(),
+        expect_out: false,
+        rate: 44100u32,
+        alt: 0u8,
+        audio: false,
+        audio_count: 0u32,
+    }
+}
+
+fn au_str(s: [u8]) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    d.push((2u64 + s.len() * 2u64).to_u8())
+    d.push(3u8)
+    let i: u64 = 0u64
+    while i < s.len() {
+        d.push(s[i])
+        d.push(0u8)
+        i += 1u64
+    }
+    d
+}
+
+fn au_send_rest(mut c: Chip, mut f: AudioFw, serviced: u8) {
+    let n: u64 = if f.rest.len() < 64u64 { f.rest.len() } else { 64u64 }
+    let i: u64 = 0u64
+    while i < n {
+        c.write8(T_USB_EP0_BUF + i.to_u32(), f.rest[i])
+        i += 1u64
+    }
+    let rest = Vec.new<u8>()
+    let k: u64 = n
+    while k < f.rest.len() {
+        rest.push(f.rest[k])
+        k += 1u64
+    }
+    f.rest = rest
+    c.write32(USB_LO + 8u32, n.to_u32())
+    let end: u8 = if f.rest.len() == 0u64 { 0x08u8 } else { 0u8 }
+    t_usb_w(mut c, T_USB_SIE_CSR0, serviced | end | 0x02u8)
+}
+
+fn au_ep0_in(mut c: Chip, mut f: AudioFw, d: Vec<u8>) {
+    f.rest = d.clone()
+    au_send_rest(mut c, mut f, 0x40u8)
+}
+
+fn au_desc(f: AudioFw, wv: u16) -> Vec<u8> {
+    let d = Vec.new<u8>()
+    if wv == 0x0100u16 {
+        let b: [u8; 18] = [
+            18u8, 1u8, 0x10u8, 1u8, 0u8, 0u8, 0u8, 64u8,
+            0x09u8, 0x12u8, 0x4Fu8, 0x4Cu8, 0x00u8, 0x01u8, 1u8, 2u8, 3u8, 1u8,
+        ]
+        for i in 0..18u64 { d.push(b[i]) }
+    } else if wv == 0x0200u16 {
+        for i in 0..f.conf.len() { d.push(f.conf[i]) }
+    } else if wv == 0x0300u16 {
+        let b: [u8; 4] = [4u8, 3u8, 0x09u8, 0x04u8]
+        for i in 0..4u64 { d.push(b[i]) }
+    } else if wv == 0x0301u16 {
+        let s: [u8; 4] = [70u8, 77u8, 45u8, 49u8] // FM-1
+        for i in 0..4u64 { d.push(s[i]) }
+        return au_str(s)
+    } else if wv == 0x0302u16 {
+        let s: [u8; 9] = [70u8, 77u8, 45u8, 49u8, 32u8, 76u8, 79u8, 70u8, 73u8] // FM-1 LOFI
+        return au_str(s)
+    } else if wv == 0x0303u16 {
+        let s: [u8; 9] = [76u8, 79u8, 70u8, 73u8, 45u8, 48u8, 48u8, 48u8, 49u8] // LOFI-0001
+        return au_str(s)
+    }
+    d
+}
+
+fn au_send_audio(mut c: Chip) {
+    // Two 24-bit stereo frames: L=+256 R=-512, then L=0 R=0.
+    let pkt: [u8; 12] = [
+        0x00u8, 0x01u8, 0x00u8, 0x00u8, 0xFEu8, 0xFFu8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let i: u64 = 0u64
+    while i < 12u64 {
+        c.write8(T_USB_EP1_TX + 64u32 + i.to_u32(), pkt[i])
+        i += 1u64
+    }
+    c.write32(USB_LO + 0x10u32, 12u32)
+    t_usb_w(mut c, T_USB_SIE_INDEX, 2u8)
+    t_usb_w(mut c, T_USB_SIE_TXCSR2, 0x40u8)
+    t_usb_w(mut c, T_USB_SIE_CSR0, 1u8)
+}
+
+fn au_poll(mut c: Chip, mut f: AudioFw) {
+    let tx: u8 = t_usb_r(mut c, 2u32)
+    if (tx & 1u8) != 0u8 {
+        t_usb_w(mut c, T_USB_SIE_INDEX, 0u8)
+        let csr: u8 = t_usb_r(mut c, T_USB_SIE_CSR0)
+        if (csr & 1u8) != 0u8 {
+            if f.expect_out {
+                f.expect_out = false
+                let rate: u32 = c.peek8(T_USB_EP0_BUF).to_u32()
+                    | (c.peek8(T_USB_EP0_BUF + 1u32).to_u32() << 8u32)
+                    | (c.peek8(T_USB_EP0_BUF + 2u32).to_u32() << 16u32)
+                f.rate = rate
+                t_usb_w(mut c, T_USB_SIE_CSR0, 0x40u8 | 0x08u8)
+            } else {
+                let s: [u8; 8] = [0u8; 8]
+                for i in 0..8u64 { s[i] = c.peek8(T_USB_EP0_BUF + i.to_u32()) }
+                let wv: u16 = s[2].to_u16() | (s[3].to_u16() << 8u16)
+                let wi: u16 = s[4].to_u16() | (s[5].to_u16() << 8u16)
+                let wl: u16 = s[6].to_u16() | (s[7].to_u16() << 8u16)
+                if s[0] == 0x80u8 && s[1] == 6u8 {
+                    let d: Vec<u8> = au_desc(f, wv)
+                    let n: u64 = if d.len() < wl.to_u64() { d.len() } else { wl.to_u64() }
+                    let part = Vec.with_capacity<u8>(n)
+                    let i: u64 = 0u64
+                    while i < n { part.push(d[i]); i += 1u64 }
+                    au_ep0_in(mut c, mut f, part)
+                } else if s[0] == 0x00u8 && s[1] == 5u8 {
+                    f.addr = s[2]
+                    f.has_addr = true
+                    t_usb_w(mut c, T_USB_SIE_CSR0, 0x40u8 | 0x08u8)
+                } else if s[0] == 0x22u8 && s[1] == 1u8 && wv == 0x0100u16 {
+                    f.expect_out = true
+                    t_usb_w(mut c, T_USB_SIE_CSR0, 0x40u8)
+                } else if s[0] == 0xA2u8 && s[1] == 0x81u8 && wv == 0x0100u16 {
+                    let d = Vec.new<u8>()
+                    d.push((f.rate & 0xFFu32).to_u8())
+                    d.push(((f.rate >> 8u32) & 0xFFu32).to_u8())
+                    d.push(((f.rate >> 16u32) & 0xFFu32).to_u8())
+                    let n: u64 = if d.len() < wl.to_u64() { d.len() } else { wl.to_u64() }
+                    let part = Vec.with_capacity<u8>(n)
+                    let i: u64 = 0u64
+                    while i < n { part.push(d[i]); i += 1u64 }
+                    au_ep0_in(mut c, mut f, part)
+                } else if s[0] == 0x01u8 && s[1] == 0x0Bu8 {
+                    if wi == 0x0001u16 {
+                        f.alt = wv.to_u8()
+                        if f.alt == 1u8 {
+                            f.audio = true
+                        }
+                    }
+                    t_usb_w(mut c, T_USB_SIE_CSR0, 0x40u8 | 0x08u8)
+                } else {
+                    t_usb_w(mut c, T_USB_SIE_CSR0, 0x40u8 | 0x08u8)
+                }
+            }
+        } else if f.rest.len() > 0u64 {
+            au_send_rest(mut c, mut f, 0u8)
+        } else if f.has_addr {
+            t_usb_w(mut c, 0u32, f.addr)
+            f.has_addr = false
+        }
+    }
+    if (t_usb_r(mut c, 4u32) & 2u8) != 0u8 {
+        t_usb_w(mut c, T_USB_SIE_INDEX, 1u8)
+        let n: u32 = t_usb_r(mut c, T_USB_SIE_COUNT0).to_u32()
+        let i: u32 = 0u32
+        while i < n {
+            f.got.push(c.peek8(T_USB_EP1_RX + i))
+            i += 1u32
+        }
+        t_usb_w(mut c, T_USB_SIE_RXCSR1, 0u8)
+    }
+    if f.audio {
+        t_usb_w(mut c, T_USB_SIE_INDEX, 2u8)
+        let csr2: u8 = t_usb_r(mut c, T_USB_SIE_CSR0)
+        if (csr2 & 1u8) == 0u8 {
+            au_send_audio(mut c)
+            f.audio_count += 1u32
+        }
+    }
+}
+
+fn au_conf() -> Vec<u8> {
+    let b: [u8; 159] = [
+        9u8, 2u8, 159u8, 0u8, 3u8, 1u8, 0u8, 0x80u8, 50u8,
+        9u8, 4u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8, 0u8,
+        9u8, 0x24u8, 0x01u8, 0x00u8, 0x01u8, 30u8, 0u8, 1u8, 1u8,
+        12u8, 0x24u8, 0x02u8, 1u8, 0x01u8, 0x01u8, 0u8, 2u8, 3u8, 0u8, 0u8, 0u8,
+        9u8, 0x24u8, 0x03u8, 2u8, 0x01u8, 0x03u8, 0u8, 1u8, 0u8,
+        9u8, 4u8, 1u8, 0u8, 0u8, 1u8, 2u8, 0u8, 0u8,
+        9u8, 4u8, 1u8, 1u8, 1u8, 1u8, 2u8, 0u8, 0u8,
+        7u8, 0x24u8, 0x01u8, 1u8, 1u8, 1u8, 0u8,
+        11u8, 0x24u8, 0x02u8, 1u8, 2u8, 3u8, 24u8, 1u8, 0x44u8, 0xACu8, 0x00u8,
+        9u8, 5u8, 0x82u8, 0x05u8, 0x0Eu8, 0x01u8, 1u8, 0u8, 0u8,
+        7u8, 0x25u8, 0x01u8, 0u8, 0u8, 0u8, 0u8,
+        9u8, 4u8, 2u8, 0u8, 2u8, 1u8, 3u8, 0u8, 0u8,
+        7u8, 0x24u8, 0x01u8, 0x00u8, 0x01u8, 32u8, 0u8,
+        6u8, 0x24u8, 0x02u8, 1u8, 1u8, 0u8,
+        9u8, 0x24u8, 0x03u8, 1u8, 2u8, 1u8, 1u8, 1u8, 0u8,
+        9u8, 5u8, 0x01u8, 2u8, 64u8, 0u8, 0u8, 0u8, 0u8,
+        5u8, 0x25u8, 0x01u8, 1u8, 1u8,
+        9u8, 5u8, 0x81u8, 2u8, 64u8, 0u8, 0u8, 0u8, 0u8,
+        5u8, 0x25u8, 0x01u8, 1u8, 2u8,
+    ]
+    let c = Vec.new<u8>()
+    for i in 0..159u64 { c.push(b[i]) }
+    c
+}
+
+fn au_run(mut c: Chip, mut f: AudioFw, frames: u64) {
+    let i: u64 = 0u64
+    while i < frames * 2u64 {
+        c.tick(1000u64)
+        au_poll(mut c, mut f)
+        i += 1u64
+    }
+}
+
+fn au_setup() -> (Chip, AudioFw) {
+    let c: Chip = Chip.new()
+    c.set_hz(2_000_000u64)
+    c.usb_attach()
+    c.write32(0x51000u32, 0x40u32)
+    c.write32(USB_LO, 1u32 | 4u32)
+    c.write32(USB_LO + 0x18u32, T_USB_EP0_BUF)
+    c.write32(USB_LO + 0x1Cu32, T_USB_EP1_TX)
+    c.write32(USB_LO + 0x20u32, T_USB_EP1_RX)
+    c.write32(USB_LO + 0x24u32, T_USB_EP1_TX + 64u32)
+    (c, AudioFw.new(au_conf()))
+}
+
+test "audio lower-case helper compiles" {
+    let d: [u8; 3] = [1u8, 2u8, 3u8]
+    let v: Vec<u8> = au_str(d)
+    assert v.len() == 8u64
+    assert v[0] == 8u8 && v[1] == 3u8 && v[2] == 1u8 && v[3] == 0u8
+}
+
+test "usb composite enumeration audio capture and midi" {
+    let pair: (Chip, AudioFw) = au_setup()
+    let c: Chip = pair.0
+    let f: AudioFw = pair.1
+    au_run(mut c, mut f, 400u64)
+    assert c.usb_configured()
+    assert !c.usb_failed()
+    assert c.usb_vid() == 0x1209u16
+    assert c.usb_pid() == 0x4C4Fu16
+    assert c.usb_product() == "FM-1 LOFI"
+    assert (c.usb.manufacturer.to_str() ?? "") == "FM-1"
+    assert (c.usb.serial.to_str() ?? "") == "LOFI-0001"
+    assert c.usb.midi_in_ep == 0x81u8 && c.usb.midi_out_ep == 0x01u8
+    assert c.usb.audio_present
+    assert c.usb.audio_iface == 1u8
+    assert c.usb.audio_ep == 0x82u8
+    assert c.usb.audio_maxp == 270u16
+    assert c.usb.audio_interval == 1u8
+    assert c.usb.audio_channels == 2u8
+    assert c.usb.audio_subframe == 3u8
+    assert c.usb.audio_bits == 24u8
+    assert c.usb.audio_frame_bytes == 6u8
+    assert c.usb.audio_declared_rate == 44100u32
+    assert c.usb.audio_rate == 44100u32
+    assert c.usb.audio_active
+    assert c.usb.audio_packets > 0u64
+    assert c.usb.audio_frames == c.usb.audio_packets * 2u64
+    assert c.usb.audio_bytes == c.usb.audio_frames * 6u64
+    assert c.usb.audio_underruns == 0u64
+    assert c.usb.audio_errors == 0u64
+    assert c.usb.audio_peak_l == 256u32
+    assert c.usb.audio_peak_r == 512u32
+    assert c.usb.audio_ring.len() > 0u64
+    // Host -> device USB-MIDI on bulk OUT EP1.
+    c.usb_midi_send(b"\x90\x3C\x64")
+    au_run(mut c, mut f, 2u64)
+    assert f.got.len() == 4u64
+    assert f.got[0] == 0x09u8 && f.got[1] == 0x90u8 && f.got[2] == 0x3Cu8 && f.got[3] == 0x64u8
+    // Device -> host USB-MIDI on bulk IN EP0x81.
+    t_usb_fw_send_packet(mut c, [0x08u8, 0x80u8, 60u8, 0u8])
+    au_run(mut c, mut f, 2u64)
+    let msgs: Vec<Vec<u8>> = c.usb_midi_take()
+    assert msgs.len() == 1u64 && msgs[0][1] == 60u8
+}
