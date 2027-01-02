@@ -370,8 +370,7 @@ test "check catalog audio hash match mismatch short partial updated two-core" {
     assert updated.reason.contains("differs from cataloged")
 
     let two: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, true)
-    assert two.status == "unchecked"
-    assert two.reason.contains("two-core")
+    assert two.status == "match"
 
     let unlisted: CheckAudioInfo = evaluate_check_audio(no_check_catalog_info(), "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, false)
     assert unlisted.status == "unchecked"

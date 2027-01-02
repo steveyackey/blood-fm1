@@ -6,7 +6,7 @@
 
 namespace emulator
 
-pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalog package id (from the cache) or path to a .fwsc package\n  --all                check every catalog package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz, stopped on guest cycles (default 8000; the catalog script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz, captured from the first ALNK0 half).\nA package whose cached hash differs from the catalog (updated/rebuild) is run but its catalog audio hash is unchecked.\nTwo-core packages (core 1 released) are reported not_ready; core 1 is not modeled at step 4.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match, no dropouts,\n      no unknown memory accesses, no chip resets, no CPU exceptions, no fault/gap.\n      Silent audio passes only when the pinned catalog hash matches silence (silent_expected=true).\n      Silent updated/unlisted packages (no catalog hash oracle) and silent pinned mismatches fail.\n      Unknown accesses are always a failure (strict by default; no --allow-unknown option).\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, two-core not_ready, or nothing checked.\n"
+pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalog package id (from the cache) or path to a .fwsc package\n  --all                check every catalog package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz, stopped on guest cycles (default 8000; the catalog script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz, captured from the first ALNK0 half).\nA package whose cached hash differs from the catalog (updated/rebuild) is run but its catalog audio hash is unchecked.\nCore 1 is modeled (compat core release/slices); two-core audio hashes are checked like single-core.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match, no dropouts,\n      no unknown memory accesses, no chip resets, no CPU exceptions, no fault/gap.\n      Silent audio passes only when the pinned catalog hash matches silence (silent_expected=true).\n      Silent updated/unlisted packages (no catalog hash oracle) and silent pinned mismatches fail.\n      Unknown accesses are always a failure (strict by default; no --allow-unknown option).\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, or nothing checked.\n"
 
 pub const CHECK_FULL_MS: u64 = 8000u64
 pub const CHECK_DEFAULT_MS: u64 = CHECK_FULL_MS
@@ -899,11 +899,7 @@ pub fn evaluate_check_audio(
     let hash: str = ""
     let hash_bytes: u64 = 0u64
     let silent_expected: bool = false
-    let expected: str = if info.present && !(core1_released && info.package != actual_package) {
-        info.audio.clone()
-    } else {
-        ""
-    }
+    let expected: str = if info.present { info.audio.clone() } else { "" }
     let expected_bytes: u64 = if info.present { info.audio_bytes } else { 0u64 }
 
     if !info.present {
@@ -914,16 +910,6 @@ pub fn evaluate_check_audio(
         hash = sha256_prefix(pcm)
         hash_bytes = pcm.len()
         reason = "package hash ${actual_package} differs from cataloged ${info.package} (updated/rebuild); catalog audio hash unchecked"
-    } else if core1_released {
-        let cut: u64 = info.audio_bytes
-        if cut > 0u64 && cut <= pcm.len() {
-            hash = sha256_prefix(pcm[0..cut])
-            hash_bytes = cut
-        } else {
-            hash = sha256_prefix(pcm)
-            hash_bytes = pcm.len()
-        }
-        reason = "two-core firmware (core 1 released): audio hash informational at step 4"
     } else if info.audio.is_empty() || info.audio_bytes == 0u64 {
         hash = sha256_prefix(pcm)
         hash_bytes = pcm.len()
@@ -1219,9 +1205,6 @@ fn check_run_machine(
     } else if stopped == "limit_wall" {
         status = "fail"
         reason = "wall-time limit reached at ${hex32(stop_pc)} (${wall_ms} ms wall)"
-    } else if core1_released {
-        status = "not_ready"
-        reason = "two-core firmware: core 1 released, core 1 not modeled at step 4"
     } else {
         let gates: str = check_gate_reasons(
             screen_info,
@@ -1335,7 +1318,7 @@ fn check_run_file(
             reason: reason.clone(),
         })
     }
-    let loaded: Result<Machine, package.Error> = try { Machine.from_fwsc(bytes.view_of())? }
+    let loaded: Result<Machine, package.Error> = try { Machine.from_fwsc_compat(bytes.view_of())? }
     match loaded {
         .Ok(m) => check_run_machine(
             move m,
