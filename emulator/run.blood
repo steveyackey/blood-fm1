@@ -3,7 +3,7 @@
 
 namespace emulator
 
-pub const RUN_USAGE: str = "usage: fm1 run <FILE> [options]\n  FILE                  .fwsc package, an ELF (reported unsupported at step 2), or a flat binary with --raw\n  --json                print only one JSON result\n  --steps N             stop after N guest instructions (default 1000000; overrides --ms)\n  --ms N                guest milliseconds at 240 MHz (N * 240000 steps)\n  --raw                 treat FILE as a flat binary loaded at --entry\n  --entry HEX           boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240  timing profile (only compat-240 at step 2)\n  --until fault|failure accepted for compatibility; step 2 already stops on fault/unknown/gap\n  --quiet               suppress the human summary (JSON is still printed with --json)\n  --help, -h            show this help\nSession mode (no FILE): fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json] [--help]\n  --until COND          ms, pc=HEX, fault, write=HEX, breakpoint; breakpoints always apply\n  --steps/--max-steps N guest step limit for this call (default 1000000)\n  --ms/--max-ms N       guest ms limit at 240 MHz (N * 240000 steps)\n  With no --session, uses the only session under .fm1/; errors list sessions otherwise.\nExit codes: 0 reached goal/limit normally, 1 firmware failed (fault/unknown/truncated),\n            2 bad usage, 3 emulator gap (unimplemented instruction or unsupported file).\n"
+pub const RUN_USAGE: str = "usage: fm1 run <FILE> [options]\n  FILE                  .fwsc package, an ELF32 .elf (by magic), or a flat binary with --raw\n  --json                print only one JSON result\n  --steps N             stop after N guest instructions (default 1000000; overrides --ms)\n  --ms N                guest milliseconds at 240 MHz (N * 240000 steps)\n  --raw                 treat FILE as a flat binary loaded at --entry\n  --entry HEX           boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240  timing profile (only compat-240 at step 2)\n  --until fault|failure accepted for compatibility; step 2 already stops on fault/unknown/gap\n  --quiet               suppress the human summary (JSON is still printed with --json)\n  --help, -h            show this help\nSession mode (no FILE): fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json] [--help]\n  --until COND          ms, pc=HEX, fault, write=HEX, breakpoint; breakpoints always apply\n  --steps/--max-steps N guest step limit for this call (default 1000000)\n  --ms/--max-ms N       guest ms limit at 240 MHz (N * 240000 steps)\n  With no --session, uses the only session under .fm1/; errors list sessions otherwise.\nExit codes: 0 reached goal/limit normally, 1 firmware failed (fault/unknown/truncated),\n            2 bad usage, 3 emulator gap (unimplemented instruction or unsupported file).\n"
 
 pub const PROFILE_COMPAT_240: str = "compat-240"
 pub const PROFILE_DEVICE: str = "device"
@@ -774,8 +774,13 @@ pub fn run_loaded(
 }
 
 /// Run a Machine for a .fwsc package or raw binary on the compat profile.
-@overflow(wrap)
 pub fn run_machine_loaded(move m: Machine, limit_steps: u64, profile: str, until_fault: bool) -> RunResult {
+    let symbols_holder = Vec.new<ElfSymbol>()
+    run_machine_loaded_sym(move m, limit_steps, profile, until_fault, symbols_holder.view_of())
+}
+
+@overflow(wrap)
+pub fn run_machine_loaded_sym(move m: Machine, limit_steps: u64, profile: str, until_fault: bool, symbols: [ElfSymbol]) -> RunResult {
     let cache: cpu.DecodeCache = cpu.DecodeCache.new()
     let exceptions = Vec.new<ExceptionInfo>()
     let errors = Vec.new<ErrorInfo>()
@@ -847,9 +852,10 @@ pub fn run_machine_loaded(move m: Machine, limit_steps: u64, profile: str, until
         exceptions.push(pending_exception_info(m.cpu.exceptions[pending_i]))
         pending_i = pending_i + 1u64
     }
-    let pc_str: str = hex32(m.cpu.pc)
-    let stop_pc_str: str = hex32(stop_pc)
-    let next: Vec<str> = next_suggestions(stopped, pc_str, stop_form)
+    let pc_cmd: str = hex32(m.cpu.pc)
+    let pc_str: str = format_addr_sym(m.cpu.pc, symbols)
+    let stop_pc_str: str = format_addr_sym(stop_pc, symbols)
+    let next: Vec<str> = next_suggestions(stopped, pc_cmd, stop_form)
     let summary: str = ""
     if stopped == "limit_guest" {
         let next_form: str = form_at(mut m.bus, m.cpu.pc)
@@ -1019,8 +1025,21 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
         }
     } else if looks_like_elf(options.file, bytes.view_of()) {
-        std.sys.Stdio.eprintln("fm1 run: ELF firmware loading is not supported yet (step 5 adds ELF32/DWARF); use a .fwsc package or --raw --entry HEX")
-        3u8
+        match try { machine_from_elf(bytes.view_of())? } {
+            .Ok(elf_load) => {
+                let symbols: Vec<ElfSymbol> = elf_load.symbols
+                let mut_m: Machine = elf_load.machine
+                if options.has_entry {
+                    mut_m.entry = options.entry
+                    mut_m.cpu = cpu.Cpu.boot_recorded(0u8, options.entry)
+                }
+                execute_machine_syms(mut_m, options, symbols)
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("fm1 run: invalid ELF firmware '${options.file}': ${e.message()}")
+                1u8
+            }
+        }
     } else if options.file.ends_with(".fwsc") {
         match try { Machine.from_fwsc(bytes.view_of())? } {
             .Ok(m) => {
@@ -1062,7 +1081,12 @@ fn execute_flat_loaded(move program: LoadedProgram, options: RunOptions) -> u8 n
 }
 
 fn execute_machine(move m: Machine, options: RunOptions) -> u8 needs { std.sys.Stdio } {
-    let result: RunResult = run_machine_loaded(move m, options.steps, options.profile, options.until_fault)
+    let no_syms = Vec.new<ElfSymbol>()
+    execute_machine_syms(move m, options, no_syms)
+}
+
+fn execute_machine_syms(move m: Machine, options: RunOptions, symbols: Vec<ElfSymbol>) -> u8 needs { std.sys.Stdio } {
+    let result: RunResult = run_machine_loaded_sym(move m, options.steps, options.profile, options.until_fault, symbols.view_of())
     let code: u8 = exit_code_for_stopped(result.stopped)
     let written: bool = print_result(result, options)
     if !written {

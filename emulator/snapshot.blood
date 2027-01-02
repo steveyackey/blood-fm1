@@ -1,0 +1,912 @@
+namespace emulator
+
+// Named snapshots for the agent API: .fm1/<session>/snapshots/<name>.{state,json}
+//
+// A snapshot is the exact canonical MachineState v2 bytes plus metadata (name,
+// cycle, state_hash, pc, created order, labels, stopped cause). Snapshot files
+// are outside state.bin, so saving/listing/deleting snapshots never changes the
+// machine state hash. Restore replaces state.bin atomically and logs the edit.
+
+@derive(std.Json)
+pub struct SnapshotMeta {
+    pub name: str
+    pub cycle: u64
+    pub state_hash: str
+    pub pc: str
+    pub created: u64
+    pub labels: Vec<str>
+    pub stopped: str
+}
+
+@derive(std.Json)
+pub struct SnapshotItem {
+    pub name: str
+    pub cycle: u64
+    pub ms: f64
+    pub state_hash: str
+    pub pc: str
+    pub created: u64
+    pub labels: Vec<str>
+    pub stopped: str
+}
+
+@derive(std.Json)
+pub struct MemoryDiffRange {
+    pub addr: str,
+    pub length: u64,
+    pub before: str,
+    pub after: str,
+}
+
+@derive(std.Json)
+pub struct SnapshotCompare {
+    pub a: str,
+    pub b: str,
+    pub equal: bool,
+    pub state_hash_a: str,
+    pub state_hash_b: str,
+    pub cycle_a: u64,
+    pub cycle_b: u64,
+    pub pc_a: str,
+    pub pc_b: str,
+    pub diff_count: u64,
+    pub differences: Vec<str>,
+    pub differences_omitted: u64,
+    pub ram_diff_bytes: u64,
+    pub xip_diff_bytes: u64,
+    pub flash_diff_bytes: u64,
+    pub ram_ranges: Vec<MemoryDiffRange>,
+    pub ram_ranges_omitted: u64,
+    pub note: str,
+}
+
+@derive(std.Json)
+pub struct SnapshotResult {
+    pub session: str,
+    pub action: str,
+    pub name: str,
+    pub cycle: u64,
+    pub ms: f64,
+    pub profile: str,
+    pub state_hash: str,
+    pub snapshots: Vec<SnapshotItem>,
+    pub total: u64,
+    pub note: str,
+    @std.Json(omit_empty) pub comparison: Option<SnapshotCompare>,
+    pub next: Vec<str>,
+}
+
+pub struct SnapshotOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub action: str
+    pub name: str
+    pub compare_a: str
+    pub compare_b: str
+    pub labels: Vec<str>
+}
+
+pub enum SnapshotParse {
+    Help
+    Usage { message: str }
+    Go { options: SnapshotOptions }
+}
+
+fn snapshot_name_ok(name: str) -> bool {
+    valid_session_name(name)
+}
+
+fn snapshot_bad_name(name: str) -> str {
+    "invalid snapshot name '$name'; use 1-64 characters from A-Z, a-z, 0-9, '-' or '_'"
+}
+
+pub fn parse_snapshot_args(args: [str]) -> SnapshotParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let action: str = "list"
+    let name: str = ""
+    let compare_a: str = ""
+    let compare_b: str = ""
+    let labels = Vec.new<str>()
+    let m_save: bool = false
+    let m_restore: bool = false
+    let m_list: bool = false
+    let m_delete: bool = false
+    let m_compare: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return SnapshotParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return SnapshotParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--save" || a.starts_with("--save=") || a == "--restore" || a.starts_with("--restore=") || a == "--delete" || a.starts_with("--delete=") {
+            let is_save: bool = a == "--save" || a.starts_with("--save=")
+            let is_restore: bool = a == "--restore" || a.starts_with("--restore=")
+            let flag: str = if is_save { "--save" } else if is_restore { "--restore" } else { "--delete" }
+            let v: str = ""
+            if a == flag {
+                if i + 1u64 >= n {
+                    return SnapshotParse.Usage { message: "$flag needs a snapshot name" }
+                }
+                i += 1u64
+                v = args[i]
+            } else if is_save {
+                v = a[7..a.len()]
+            } else if is_restore {
+                v = a[10..a.len()]
+            } else {
+                v = a[9..a.len()]
+            }
+            if is_save {
+                m_save = true
+                action = "save"
+                name = v.clone()
+            } else if is_restore {
+                m_restore = true
+                action = "restore"
+                name = v.clone()
+            } else {
+                m_delete = true
+                action = "delete"
+                name = v.clone()
+            }
+        } else if a == "--list" {
+            m_list = true
+            action = "list"
+        } else if a == "--label" || a.starts_with("--label=") {
+            let v: str = ""
+            if a == "--label" {
+                if i + 1u64 >= n {
+                    return SnapshotParse.Usage { message: "--label needs a text label" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            if v.is_empty() {
+                return SnapshotParse.Usage { message: "--label must not be empty" }
+            }
+            labels.push(v.clone())
+        } else if a == "--compare" || a.starts_with("--compare=") {
+            m_compare = true
+            action = "compare"
+            let first: str = ""
+            if a == "--compare" {
+                if i + 2u64 >= n {
+                    return SnapshotParse.Usage { message: "--compare needs two snapshot names: --compare A B" }
+                }
+                i += 1u64
+                first = args[i]
+                i += 1u64
+                compare_a = first.clone()
+                compare_b = args[i].clone()
+            } else {
+                first = a[10..a.len()]
+                if i + 1u64 >= n {
+                    return SnapshotParse.Usage { message: "--compare needs two snapshot names: --compare A B" }
+                }
+                i += 1u64
+                compare_a = first.clone()
+                compare_b = args[i].clone()
+            }
+        } else if a.starts_with("-") {
+            return SnapshotParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return SnapshotParse.Usage { message: "unexpected argument '$a' (use --save NAME, --restore NAME, --delete NAME, --list or --compare A B)" }
+        }
+        i += 1u64
+    }
+    let modes: u64 = (if m_save { 1u64 } else { 0u64 })
+        + (if m_restore { 1u64 } else { 0u64 })
+        + (if m_list { 1u64 } else { 0u64 })
+        + (if m_delete { 1u64 } else { 0u64 })
+        + (if m_compare { 1u64 } else { 0u64 })
+    if modes > 1u64 {
+        return SnapshotParse.Usage { message: "--save, --restore, --delete, --list and --compare are mutually exclusive; pick one action" }
+    }
+    if !labels.is_empty() && !m_save {
+        return SnapshotParse.Usage { message: "--label only applies with --save NAME" }
+    }
+    if (m_save || m_restore || m_delete) && !snapshot_name_ok(name) {
+        return SnapshotParse.Usage { message: snapshot_bad_name(name) }
+    }
+    if m_compare && (!snapshot_name_ok(compare_a) || !snapshot_name_ok(compare_b)) {
+        return SnapshotParse.Usage { message: "invalid snapshot name in --compare; use 1-64 characters from A-Z, a-z, 0-9, '-' or '_'" }
+    }
+    SnapshotParse.Go {
+        options: SnapshotOptions {
+            session: session,
+            json: json,
+            action: action,
+            name: name,
+            compare_a: compare_a,
+            compare_b: compare_b,
+            labels: labels,
+        }
+    }
+}
+
+fn snapshot_state_path(dir: str, name: str) -> str {
+    sjoin(dir, "${name}.state")
+}
+
+fn snapshot_meta_path(dir: str, name: str) -> str {
+    sjoin(dir, "${name}.json")
+}
+
+fn snapshot_exists(dir: str, name: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.exists(snapshot_meta_path(dir, name)) ?? false)
+        && (std.sys.Fs.exists(snapshot_state_path(dir, name)) ?? false)
+}
+
+fn load_snapshot_meta_at(path: str, sname: str) -> SnapshotMeta needs { std.sys.Fs } fails { OpError } {
+    let bytes: Vec<u8> = fs_read(path, "snapshot metadata")?
+    let text: str = try { std.Vec.to_str(bytes)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "snapshot '$sname': metadata is not UTF-8: $e" }
+    } }
+    try { std.json.decode<SnapshotMeta>(text)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "snapshot '$sname': cannot parse metadata: $e" }
+    } }
+}
+
+fn require_snapshot(root: str, session: str, sname: str) -> SnapshotMeta needs { std.sys.Fs } fails { OpError } {
+    let dir: str = sjoin(session_dir(root, session), "snapshots")
+    if !snapshot_exists(dir, sname) {
+        let have: Vec<str> = list_snapshot_names(root, session, dir)?
+        if have.is_empty() {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "snapshot '$sname' does not exist in session '$session'; no snapshots are saved yet (create one with 'fm1 snapshot --session $session --save $sname')",
+            }
+        }
+        fail OpError.Fail {
+            code: 2u8,
+            message: "snapshot '$sname' does not exist in session '$session'; saved snapshots: ${join_names(have)}",
+        }
+    }
+    load_snapshot_meta_at(snapshot_meta_path(dir, sname), sname)?
+}
+
+fn list_snapshot_names(root: str, session: str, dir: str) -> Vec<str> needs { std.sys.Fs } fails { OpError } {
+    let out = Vec.new<str>()
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        return out
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "session '$session': cannot list snapshots under '$dir': $e" }
+    } }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e = entries[i]
+        if e.name.ends_with(".json") {
+            let sname: str = e.name[0..e.name.len() - 5u64].clone()
+            if snapshot_name_ok(sname) && (std.sys.Fs.exists(snapshot_state_path(dir, sname)) ?? false) {
+                out.push(sname)
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn list_snapshot_metas(root: str, session: str, dir: str) -> Vec<SnapshotMeta> needs { std.sys.Fs } fails { OpError } {
+    let names: Vec<str> = list_snapshot_names(root, session, dir)?
+    let metas = Vec.new<SnapshotMeta>()
+    let i: u64 = 0u64
+    while i < names.len() {
+        let sname: str = names[i]
+        metas.push(load_snapshot_meta_at(snapshot_meta_path(dir, sname), sname)?)
+        i += 1u64
+    }
+    // Sort by created order (insertion sort; snapshot counts are small).
+    let n: u64 = metas.len()
+    let j: u64 = 1u64
+    while j < n {
+        let cur: SnapshotMeta = metas[j].clone()
+        let k: i64 = j.to_i64() - 1i64
+        while true {
+            if k < 0i64 {
+                break
+            }
+            let ku: u64 = k.to_u64()
+            if metas[ku].created <= cur.created {
+                break
+            }
+            metas[ku + 1u64] = metas[ku].clone()
+            k = k - 1i64
+        }
+        metas[(k + 1i64).to_u64()] = cur
+        j += 1u64
+    }
+    metas
+}
+
+fn snapshot_items(metas: [SnapshotMeta], symbols: [ElfSymbol], cap: u64) -> Vec<SnapshotItem> {
+    let out = Vec.new<SnapshotItem>()
+    let i: u64 = 0u64
+    while i < metas.len() && i < cap {
+        let m: SnapshotMeta = metas[i]
+        let pc_fmt: str = match parse_hex_u32(m.pc) {
+            .Some(a) => format_addr_sym(a, symbols),
+            .None => m.pc.clone(),
+        }
+        out.push(SnapshotItem {
+            name: m.name.clone(),
+            cycle: m.cycle,
+            ms: m.cycle.to_f64() / 240000.0,
+            state_hash: m.state_hash.clone(),
+            pc: pc_fmt,
+            created: m.created,
+            labels: m.labels.clone(),
+            stopped: m.stopped.clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn ptr_eq(a: str, b: str) -> bool {
+    a == b
+}
+
+fn push_diff(mut diffs: Vec<str>, total: u64, text: str) {
+    if diffs.len() < 48u64 {
+        diffs.push(text.clone())
+    }
+}
+
+@overflow(wrap)
+fn compare_states(a_st: MachineState, b_st: MachineState) -> SnapshotCompare {
+    let a_m: Machine = a_st.machine
+    let b_m: Machine = b_st.machine
+    let diffs = Vec.new<str>()
+    let mut_count: u64 = 0u64
+    let a_cycle: u64 = a_m.cycle()
+    let b_cycle: u64 = b_m.cycle()
+    if a_cycle != b_cycle {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "cycle: $a_cycle -> $b_cycle".clone())
+    }
+    if a_m.cpu.pc != b_m.cpu.pc {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "pc: ${hex32(a_m.cpu.pc)} -> ${hex32(b_m.cpu.pc)}".clone())
+    }
+    if a_m.cpu.insn_count != b_m.cpu.insn_count {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "insn_count: ${a_m.cpu.insn_count} -> ${b_m.cpu.insn_count}".clone())
+    }
+    if a_m.cpu.flags != b_m.cpu.flags {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "flags: ${hex_u8(a_m.cpu.flags)} -> ${hex_u8(b_m.cpu.flags)}".clone())
+    }
+    let ri: u64 = 0u64
+    while ri < 16u64 {
+        let av: u32 = a_m.cpu.regs[ri]
+        let bv: u32 = b_m.cpu.regs[ri]
+        if av != bv {
+            mut_count += 1u64
+            push_diff(mut diffs, mut_count, "r$ri: ${hex32(av)} -> ${hex32(bv)}".clone())
+        }
+        ri += 1u64
+    }
+    if a_m.cpu.sp != b_m.cpu.sp {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "sp: ${hex32(a_m.cpu.sp)} -> ${hex32(b_m.cpu.sp)}".clone())
+    }
+    if a_m.cpu.ssp != b_m.cpu.ssp {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "ssp: ${hex32(a_m.cpu.ssp)} -> ${hex32(b_m.cpu.ssp)}".clone())
+    }
+    if a_m.cpu.usp != b_m.cpu.usp {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "usp: ${hex32(a_m.cpu.usp)} -> ${hex32(b_m.cpu.usp)}".clone())
+    }
+    if a_m.cpu.rets != b_m.cpu.rets {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "rets: ${hex32(a_m.cpu.rets)} -> ${hex32(b_m.cpu.rets)}".clone())
+    }
+    if a_m.cpu.ie != b_m.cpu.ie {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "ie: ${a_m.cpu.ie} -> ${b_m.cpu.ie}".clone())
+    }
+    if a_m.cpu.user != b_m.cpu.user {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "user: ${a_m.cpu.user} -> ${b_m.cpu.user}".clone())
+    }
+    if a_m.irq_count != b_m.irq_count {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "irq_count: ${a_m.irq_count} -> ${b_m.irq_count}".clone())
+    }
+    if a_m.bus.chip.resets != b_m.bus.chip.resets {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "resets: ${a_m.bus.chip.resets} -> ${b_m.bus.chip.resets}".clone())
+    }
+    let a_scr: u64 = a_m.screen_hash()
+    let b_scr: u64 = b_m.screen_hash()
+    if a_scr != b_scr {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "screen_hash: 0x${hex_width(a_scr, 16u64)} -> 0x${hex_width(b_scr, 16u64)}".clone())
+    }
+    if a_m.bus.board.audio.dropouts != b_m.bus.board.audio.dropouts {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "audio_dropouts: ${a_m.bus.board.audio.dropouts} -> ${b_m.bus.board.audio.dropouts}".clone())
+    }
+    if a_m.bus.board.audio.halves != b_m.bus.board.audio.halves {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "audio_halves: ${a_m.bus.board.audio.halves} -> ${b_m.bus.board.audio.halves}".clone())
+    }
+    if a_m.events.len() != b_m.events.len() {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "input_events: ${a_m.events.len()} -> ${b_m.events.len()}".clone())
+    }
+    // RAM diff ranges (capped) and exact differing byte counts.
+    let a_ram = a_m.bus.chip.ram
+    let b_ram = b_m.bus.chip.ram
+    let ram_n: u64 = if a_ram.len() < b_ram.len() { a_ram.len() } else { b_ram.len() }
+    let ram_diff: u64 = if a_ram.len() > b_ram.len() { a_ram.len() - b_ram.len() } else { b_ram.len() - a_ram.len() }
+    let ranges = Vec.new<MemoryDiffRange>()
+    let mut_ranges_omitted: u64 = 0u64
+    let mut_i: u64 = 0u64
+    while mut_i < ram_n {
+        if a_ram[mut_i] != b_ram[mut_i] {
+            let start: u64 = mut_i
+            let mut_last: u64 = mut_i
+            let mut_diffn: u64 = 0u64
+            let gap: u64 = 0u64
+            while mut_i < ram_n {
+                if a_ram[mut_i] != b_ram[mut_i] {
+                    mut_diffn += 1u64
+                    mut_last = mut_i
+                    gap = 0u64
+                } else {
+                    gap += 1u64
+                    if gap > 8u64 {
+                        break
+                    }
+                }
+                mut_i += 1u64
+            }
+            let range_len: u64 = mut_last - start + 1u64
+            ram_diff += mut_diffn
+            if ranges.len() < 16u64 {
+                let sample_n: u64 = if range_len < 8u64 { range_len } else { 8u64 }
+                let bef = Vec.with_capacity<u8>(sample_n)
+                let aft = Vec.with_capacity<u8>(sample_n)
+                let si: u64 = 0u64
+                while si < sample_n {
+                    bef.push(a_ram[start + si])
+                    aft.push(b_ram[start + si])
+                    si += 1u64
+                }
+                ranges.push(MemoryDiffRange {
+                    addr: hex32(a_m.bus.chip.ram_base.wrapping_add(start.to_u32())),
+                    length: range_len,
+                    before: hex_bytes(bef.view_of()),
+                    after: hex_bytes(aft.view_of()),
+                })
+            } else {
+                mut_ranges_omitted += 1u64
+            }
+        } else {
+            mut_i += 1u64
+        }
+    }
+    // XIP and flash differing byte counts.
+    let a_xip = a_m.bus.chip.xip
+    let b_xip = b_m.bus.chip.xip
+    let xip_n: u64 = if a_xip.len() < b_xip.len() { a_xip.len() } else { b_xip.len() }
+    let mut_xip_diff: u64 = if a_xip.len() > b_xip.len() { a_xip.len() - b_xip.len() } else { b_xip.len() - a_xip.len() }
+    let xi: u64 = 0u64
+    while xi < xip_n {
+        if a_xip[xi] != b_xip[xi] {
+            mut_xip_diff += 1u64
+        }
+        xi += 1u64
+    }
+    let a_flash = a_m.bus.chip.flash
+    let b_flash = b_m.bus.chip.flash
+    let flash_n: u64 = if a_flash.len() < b_flash.len() { a_flash.len() } else { b_flash.len() }
+    let mut_flash_diff: u64 = if a_flash.len() > b_flash.len() { a_flash.len() - b_flash.len() } else { b_flash.len() - a_flash.len() }
+    let fi: u64 = 0u64
+    while fi < flash_n {
+        if a_flash[fi] != b_flash[fi] {
+            mut_flash_diff += 1u64
+        }
+        fi += 1u64
+    }
+    if ram_diff > 0u64 {
+        mut_count += 1u64
+    }
+    if mut_xip_diff > 0u64 {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "xip: $mut_xip_diff byte(s) differ".clone())
+    }
+    if mut_flash_diff > 0u64 {
+        mut_count += 1u64
+        push_diff(mut diffs, mut_count, "flash: $mut_flash_diff byte(s) differ".clone())
+    }
+    if ram_diff > 0u64 {
+        push_diff(mut diffs, mut_count, "ram: $ram_diff byte(s) differ".clone())
+    }
+    let omitted_str: u64 = if diffs.len() < mut_count && mut_count > 0u64 {
+        // named field diffs are all pushed up to 48; count ones beyond cap
+        mut_count - diffs.len()
+    } else {
+        0u64
+    }
+    let note: str = if diffs.len() >= 48u64 && mut_count > 48u64 {
+        "differences list capped at 48 entries; see ram_diff_bytes/xip_diff_bytes/flash_diff_bytes for the rest"
+    } else {
+        ""
+    }
+    SnapshotCompare {
+        a: "",
+        b: "",
+        equal: false,
+        state_hash_a: "",
+        state_hash_b: "",
+        cycle_a: a_cycle,
+        cycle_b: b_cycle,
+        pc_a: hex32(a_m.cpu.pc),
+        pc_b: hex32(b_m.cpu.pc),
+        diff_count: mut_count,
+        differences: diffs,
+        differences_omitted: omitted_str,
+        ram_diff_bytes: ram_diff,
+        xip_diff_bytes: mut_xip_diff,
+        flash_diff_bytes: mut_flash_diff,
+        ram_ranges: ranges,
+        ram_ranges_omitted: mut_ranges_omitted,
+        note: note,
+    }
+}
+
+@overflow(wrap)
+pub fn op_snapshot(root: str, opts: SnapshotOptions) -> SnapshotResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let mut_meta: SessionMeta = data.meta
+    let raw: Vec<u8> = data.state_raw
+    let cur_hash: str = state_bytes_hash(raw.view_of())
+    let cur_cycle: u64 = data.state.machine.cycle()
+    let cur_pc: u32 = data.state.machine.cpu.pc
+    let snap_dir: str = sjoin(dir, "snapshots")
+    let action: str = opts.action.clone()
+
+    if action == "save" {
+        let sname: str = opts.name.clone()
+        if snapshot_exists(snap_dir, sname) {
+            let have: Vec<str> = list_snapshot_names(root, name, snap_dir)?
+            fail OpError.Fail {
+                code: 2u8,
+                message: "snapshot '$sname' already exists in session '$name'; saved snapshots: ${join_names(have)}; use --delete '$sname' first or pick another name",
+            }
+        }
+        fs_make_dir_all(snap_dir, "snapshot directory")?
+        let existing: Vec<SnapshotMeta> = list_snapshot_metas(root, name, snap_dir)?
+        let mut_created: u64 = 0u64
+        let i: u64 = 0u64
+        while i < existing.len() {
+            if existing[i].created >= mut_created {
+                mut_created = existing[i].created + 1u64
+            }
+            i += 1u64
+        }
+        let sm: SnapshotMeta = SnapshotMeta {
+            name: sname.clone(),
+            cycle: cur_cycle,
+            state_hash: cur_hash.clone(),
+            pc: hex32(cur_pc),
+            created: mut_created,
+            labels: opts.labels.clone(),
+            stopped: mut_meta.last_stopped.clone(),
+        }
+        fs_write_atomic(snapshot_state_path(snap_dir, sname), raw.view_of(), "snapshot state")?
+        let meta_text: str = std.json.encode<SnapshotMeta>(sm)
+        let meta_bytes: Vec<u8> = std.bytes.of_str(meta_text)
+        fs_write_atomic(snapshot_meta_path(snap_dir, sname), meta_bytes.view_of(), "snapshot metadata")?
+        save_state(root, name, raw.view_of())?
+        save_meta(root, name, mut_meta)?
+        let line: str = log_line(cur_cycle, "snapshot", "action=save name=$sname hash=$cur_hash")
+        append_log(root, name, line)?
+        let metas: Vec<SnapshotMeta> = list_snapshot_metas(root, name, snap_dir)?
+        let items: Vec<SnapshotItem> = snapshot_items(metas.view_of(), mut_meta.symbols.view_of(), RESULT_LIST_CAP)
+        let next = Vec.new<str>()
+        next.push("snapshot --restore $sname")
+        next.push("snapshot --list")
+        return SnapshotResult {
+            session: name.clone(),
+            action: action,
+            name: sname,
+            cycle: cur_cycle,
+            ms: cur_cycle.to_f64() / 240000.0,
+            profile: mut_meta.profile.clone(),
+            state_hash: cur_hash,
+            snapshots: items,
+            total: metas.len(),
+            note: "saved ${raw.len()} state bytes".clone(),
+            comparison: .None,
+            next: next,
+        }
+    }
+
+    if action == "restore" {
+        let sname: str = opts.name.clone()
+        let sm: SnapshotMeta = require_snapshot(root, name, sname)?
+        let sbytes: Vec<u8> = fs_read(snapshot_state_path(snap_dir, sname), "snapshot state")?
+        let sh: str = state_bytes_hash(sbytes.view_of())
+        if sh != sm.state_hash {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "snapshot '$sname' is corrupt: stored state hash $sh does not match metadata ${sm.state_hash}",
+            }
+        }
+        let st: MachineState = try { decode_machine_state(sbytes.view_of())? } catch { e => {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "snapshot '$sname' has invalid canonical state: ${e.message()}",
+            }
+        } }
+        save_state(root, name, sbytes.view_of())?
+        mut_meta.last_stopped = if sm.stopped.is_empty() { "complete" } else { sm.stopped.clone() }
+        save_meta(root, name, mut_meta)?
+        let _ring: RingMeta = ring_record_current(
+            root,
+            name,
+            sbytes.view_of(),
+            st.machine.cycle(),
+            st.machine.cpu.insn_count,
+            st.machine.cpu.pc,
+            sh.clone(),
+            "snapshot_restore",
+            "snapshot --restore $sname",
+        )?
+        let line: str = log_line(st.machine.cycle(), "snapshot", "action=restore name=$sname hash=$sh")
+        append_log(root, name, line)?
+        let metas: Vec<SnapshotMeta> = list_snapshot_metas(root, name, snap_dir)?
+        let items: Vec<SnapshotItem> = snapshot_items(metas.view_of(), mut_meta.symbols.view_of(), RESULT_LIST_CAP)
+        let next = Vec.new<str>()
+        next.push("state")
+        next.push("disassemble")
+        next.push("step --back --count 1")
+        return SnapshotResult {
+            session: name.clone(),
+            action: action,
+            name: sname,
+            cycle: st.machine.cycle(),
+            ms: st.machine.cycle().to_f64() / 240000.0,
+            profile: mut_meta.profile.clone(),
+            state_hash: sh,
+            snapshots: items,
+            total: metas.len(),
+            note: "restored state atomically from snapshot",
+            comparison: .None,
+            next: next,
+        }
+    }
+
+    if action == "delete" {
+        let sname: str = opts.name.clone()
+        let _sm: SnapshotMeta = require_snapshot(root, name, sname)?
+        let _ = try { std.sys.Fs.remove(snapshot_state_path(snap_dir, sname))?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.Fs.remove(snapshot_meta_path(snap_dir, sname))?; true } catch { std.sys.IoError { .. } => false }
+        save_state(root, name, raw.view_of())?
+        save_meta(root, name, mut_meta)?
+        let line: str = log_line(cur_cycle, "snapshot", "action=delete name=$sname")
+        append_log(root, name, line)?
+        let metas: Vec<SnapshotMeta> = list_snapshot_metas(root, name, snap_dir)?
+        let items: Vec<SnapshotItem> = snapshot_items(metas.view_of(), mut_meta.symbols.view_of(), RESULT_LIST_CAP)
+        let next = Vec.new<str>()
+        next.push("snapshot --list")
+        next.push("snapshot --save ${sname}_backup".clone())
+        return SnapshotResult {
+            session: name.clone(),
+            action: action,
+            name: sname,
+            cycle: cur_cycle,
+            ms: cur_cycle.to_f64() / 240000.0,
+            profile: mut_meta.profile.clone(),
+            state_hash: cur_hash,
+            snapshots: items,
+            total: metas.len(),
+            note: "deleted snapshot",
+            comparison: .None,
+            next: next,
+        }
+    }
+
+    if action == "compare" {
+        let a_name: str = opts.compare_a.clone()
+        let b_name: str = opts.compare_b.clone()
+        let a_meta: SnapshotMeta = require_snapshot(root, name, a_name)?
+        let b_meta: SnapshotMeta = require_snapshot(root, name, b_name)?
+        let a_bytes: Vec<u8> = fs_read(snapshot_state_path(snap_dir, a_name), "snapshot state")?
+        let b_bytes: Vec<u8> = fs_read(snapshot_state_path(snap_dir, b_name), "snapshot state")?
+        let a_hash: str = state_bytes_hash(a_bytes.view_of())
+        let b_hash: str = state_bytes_hash(b_bytes.view_of())
+        let mut_cmp: SnapshotCompare = SnapshotCompare {
+            a: a_name.clone(),
+            b: b_name.clone(),
+            equal: a_hash == b_hash,
+            state_hash_a: a_hash.clone(),
+            state_hash_b: b_hash.clone(),
+            cycle_a: a_meta.cycle,
+            cycle_b: b_meta.cycle,
+            pc_a: a_meta.pc.clone(),
+            pc_b: b_meta.pc.clone(),
+            diff_count: 0u64,
+            differences: Vec.new<str>(),
+            differences_omitted: 0u64,
+            ram_diff_bytes: 0u64,
+            xip_diff_bytes: 0u64,
+            flash_diff_bytes: 0u64,
+            ram_ranges: Vec.new<MemoryDiffRange>(),
+            ram_ranges_omitted: 0u64,
+            note: "state hashes are equal",
+        }
+        if a_hash != b_hash {
+            let a_st: MachineState = try { decode_machine_state(a_bytes.view_of())? } catch { e => {
+                fail OpError.Fail { code: 2u8, message: "snapshot '$a_name' has invalid canonical state: ${e.message()}" }
+            } }
+            let b_st: MachineState = try { decode_machine_state(b_bytes.view_of())? } catch { e => {
+                fail OpError.Fail { code: 2u8, message: "snapshot '$b_name' has invalid canonical state: ${e.message()}" }
+            } }
+            let c: SnapshotCompare = compare_states(a_st, b_st)
+            mut_cmp.equal = false
+            mut_cmp.diff_count = c.diff_count
+            mut_cmp.differences = c.differences
+            mut_cmp.differences_omitted = c.differences_omitted
+            mut_cmp.cycle_a = c.cycle_a
+            mut_cmp.cycle_b = c.cycle_b
+            mut_cmp.pc_a = c.pc_a
+            mut_cmp.pc_b = c.pc_b
+            mut_cmp.ram_diff_bytes = c.ram_diff_bytes
+            mut_cmp.xip_diff_bytes = c.xip_diff_bytes
+            mut_cmp.flash_diff_bytes = c.flash_diff_bytes
+            mut_cmp.ram_ranges = c.ram_ranges
+            mut_cmp.ram_ranges_omitted = c.ram_ranges_omitted
+            mut_cmp.note = if c.note.is_empty() { "snapshots differ" } else { c.note }
+        }
+        save_state(root, name, raw.view_of())?
+        save_meta(root, name, mut_meta)?
+        let line: str = log_line(cur_cycle, "snapshot", "action=compare a=$a_name b=$b_name equal=${mut_cmp.equal}")
+        append_log(root, name, line)?
+        let metas: Vec<SnapshotMeta> = list_snapshot_metas(root, name, snap_dir)?
+        let items: Vec<SnapshotItem> = snapshot_items(metas.view_of(), mut_meta.symbols.view_of(), RESULT_LIST_CAP)
+        let note: str = if mut_cmp.equal { "state hashes are equal" } else { "${mut_cmp.diff_count} difference(s), ${mut_cmp.ram_diff_bytes} RAM byte(s) differ".clone() }
+        let next = Vec.new<str>()
+        next.push("snapshot --restore $a_name")
+        next.push("snapshot --restore $b_name")
+        next.push("memory --compare $a_name --read $b_name".clone())
+        return SnapshotResult {
+            session: name.clone(),
+            action: action,
+            name: "${a_name},${b_name}".clone(),
+            cycle: cur_cycle,
+            ms: cur_cycle.to_f64() / 240000.0,
+            profile: mut_meta.profile.clone(),
+            state_hash: cur_hash,
+            snapshots: items,
+            total: metas.len(),
+            note: note,
+            comparison: .Some(mut_cmp),
+            next: next,
+        }
+    }
+
+    // Default / --list: read-only.
+    let metas: Vec<SnapshotMeta> = list_snapshot_metas(root, name, snap_dir)?
+    let items: Vec<SnapshotItem> = snapshot_items(metas.view_of(), mut_meta.symbols.view_of(), RESULT_LIST_CAP)
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, mut_meta)?
+    let line: str = log_line(cur_cycle, "snapshot", "action=list count=${metas.len()}")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("snapshot --save NAME")
+    next.push("state")
+    SnapshotResult {
+        session: name.clone(),
+        action: "list",
+        name: "",
+        cycle: cur_cycle,
+        ms: cur_cycle.to_f64() / 240000.0,
+        profile: mut_meta.profile.clone(),
+        state_hash: cur_hash,
+        snapshots: items,
+        total: metas.len(),
+        note: if metas.len() > RESULT_LIST_CAP { "showing first $RESULT_LIST_CAP of ${metas.len()} snapshots".clone() } else { "" },
+        comparison: .None,
+        next: next,
+    }
+}
+
+// Human-readable output helpers.
+pub fn human_snapshot(r: SnapshotResult) -> str {
+    let s: str = "snapshot ${r.session}: ${r.action}${if r.name.is_empty() { "" } else { " ${r.name}" }}\n"
+    if !r.note.is_empty() {
+        s.push("note: ${r.note}\n")
+    }
+    if r.comparison is .Some(c) {
+        if c.equal {
+            s.push("equal: true (${c.state_hash_a})\n")
+        } else {
+            s.push("equal: false (${c.diff_count} difference(s), ${c.ram_diff_bytes} RAM byte(s))\n")
+            let i: u64 = 0u64
+            while i < c.differences.len() {
+                s.push("  ${c.differences[i]}\n")
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < c.ram_ranges.len() {
+                let rr: MemoryDiffRange = c.ram_ranges[j]
+                s.push("  RAM ${rr.addr} len ${rr.length}: [${rr.before}] -> [${rr.after}]\n")
+                j += 1u64
+            }
+            if !c.note.is_empty() {
+                s.push("  note: ${c.note}\n")
+            }
+        }
+    }
+    if !r.snapshots.is_empty() {
+        s.push("snapshots (${r.total}):\n")
+        let k: u64 = 0u64
+        while k < r.snapshots.len() {
+            let it: SnapshotItem = r.snapshots[k]
+            s.push("  ${it.name}: cycle ${it.cycle} pc ${it.pc} hash ${it.state_hash}")
+            if !it.labels.is_empty() {
+                s.push(" labels=[${join_names(it.labels)}]")
+            }
+            s.push("\n")
+            k += 1u64
+        }
+    }
+    s.push("cycle: ${r.cycle} (${r.ms} ms), state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub const SNAPSHOT_USAGE: str = "usage: fm1 snapshot [--session S] [--save NAME] [--restore NAME] [--delete NAME] [--list] [--compare A B] [--label TEXT] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --save NAME          save the current machine state as a named snapshot (repeatable --label TEXT)\n  --restore NAME       restore a named snapshot atomically and log the edit\n  --delete NAME        delete a named snapshot\n  --list               list saved snapshots with cycle, pc and state hash (default)\n  --compare A B        compare two snapshots: state hash, registers, cycles and RAM diff summary\n  --label TEXT         attach a label to a snapshot (only with --save)\n  --json               print one JSON object\n  --help, -h           show this help\nSnapshots live in .fm1/<S>/snapshots/ (state bytes + metadata) and never affect state_hash by themselves.\n"
+
+pub fn snapshot_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_snapshot_args(args) {
+        SnapshotParse.Help => {
+            let _ = say(SNAPSHOT_USAGE)
+            0u8
+        }
+        SnapshotParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 snapshot: $message")
+            std.sys.Stdio.eprintln(SNAPSHOT_USAGE)
+            2u8
+        }
+        SnapshotParse.Go { options } => {
+            let json: bool = options.json
+            let res: SnapshotResult = try { op_snapshot(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 snapshot: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<SnapshotResult>(res)
+            } else {
+                let _ = say(human_snapshot(res))
+            }
+            0u8
+        }
+    }
+}

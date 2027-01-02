@@ -1,0 +1,1101 @@
+namespace emulator
+
+// Step 5 tests: ELF32 parser/loader + symbols, named snapshots, rewind ring and
+// step --back, who_wrote replay, and enriched explain causes. All fixtures are
+// synthesized in these tests; temp dirs are per test.
+
+fn s5_path(t_path: str, leaf: str) -> str {
+    std.path.join(t_path, leaf)
+}
+
+fn s5_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, bytes)?
+}
+
+fn s5_write_hex(path: str, hex: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let v: Vec<u8> = parse_hex_bytes(hex) ?? Vec.new<u8>()
+    s5_write(path, v.view_of())?
+}
+
+fn s5_open_opts(file: str, session: str, raw: bool, entry: u32) -> OpenOptions {
+    OpenOptions {
+        firmware: file.clone(),
+        session: .Some(session.clone()),
+        raw: raw,
+        has_entry: raw || entry != 0u32,
+        entry: entry,
+        profile: PROFILE_COMPAT_240.clone(),
+        json: true,
+    }
+}
+
+fn s5_simple(session: str) -> SimpleOptions {
+    SimpleOptions { session: .Some(session.clone()), json: true }
+}
+
+fn s5_step_opts(session: str, count: u64) -> StepOptions {
+    StepOptions {
+        session: .Some(session.clone()),
+        json: true,
+        count: count,
+        has_count: count != 1u64,
+        over: false,
+        out: false,
+    }
+}
+
+fn s5_back_opts(session: str, count: u64) -> StepBackOptions {
+    StepBackOptions {
+        session: .Some(session.clone()),
+        json: true,
+        count: count,
+        has_count: count != 1u64,
+    }
+}
+
+fn s5_run_opts(session: str, cond: RunCond, cond_text: str, steps: u64) -> RunOpOptions {
+    RunOpOptions {
+        session: .Some(session.clone()),
+        json: true,
+        cond: cond,
+        cond_text: cond_text.clone(),
+        steps: .Some(steps),
+        ms: .None,
+    }
+}
+
+fn s5_snapshot_opts(session: str, action: str) -> SnapshotOptions {
+    SnapshotOptions {
+        session: .Some(session.clone()),
+        json: true,
+        action: action.clone(),
+        name: "",
+        compare_a: "",
+        compare_b: "",
+        labels: Vec.new<str>(),
+    }
+}
+
+fn s5_who_opts(session: str, addr: u32) -> WhoWroteOptions {
+    WhoWroteOptions {
+        session: .Some(session.clone()),
+        json: true,
+        addr: .Some(addr),
+        horizon: .None,
+    }
+}
+
+fn s5_mem_read_opts(session: str, addr: u32, len: u64) -> MemoryOptions {
+    MemoryOptions {
+        session: .Some(session.clone()),
+        json: true,
+        addr: .Some(addr),
+        len: .Some(len),
+        write_addr: .None,
+        data: Vec.new<u8>(),
+        has_data: false,
+        value: .None,
+        width: 0u64,
+        has_width: false,
+        search: Vec.new<u8>(),
+        has_search: false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthesized ELF32 fixture: PT_LOAD code at XIP 0x02000120 (4 bytes), PT_LOAD
+// data at RAM 0x01c40000 (filesz 4, memsz 8), .symtab with fw_entry/my_data.
+const S5_CODE_OFF: u64 = 116u64;
+const S5_DATA_OFF: u64 = 120u64;
+const S5_STR_OFF: u64 = 124u64;
+const S5_STR_LEN: u64 = 18u64;
+const S5_SYM_OFF: u64 = 144u64;
+const S5_SH_OFF: u64 = 192u64;
+
+fn s5_elf_bytes() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    // ELF ident (16 bytes)
+    b.push_bytes(b"\x7fELF\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    // ELF32 header
+    b.push_u16_le(2u16)          // e_type ET_EXEC
+    b.push_u16_le(ELF_EM_PI32V2) // e_machine 241
+    b.push_u32_le(1u32)          // e_version
+    b.push_u32_le(0x02000120u32) // e_entry
+    b.push_u32_le(52u32)         // e_phoff
+    b.push_u32_le(S5_SH_OFF.to_u32()) // e_shoff
+    b.push_u32_le(0u32)          // e_flags
+    b.push_u16_le(52u16)         // e_ehsize
+    b.push_u16_le(32u16)         // e_phentsize
+    b.push_u16_le(2u16)          // e_phnum
+    b.push_u16_le(40u16)         // e_shentsize
+    b.push_u16_le(3u16)          // e_shnum
+    b.push_u16_le(0u16)          // e_shstrndx
+    // Program header 0: code in XIP
+    b.push_u32_le(1u32)          // PT_LOAD
+    b.push_u32_le(S5_CODE_OFF.to_u32())
+    b.push_u32_le(0x02000120u32) // p_vaddr
+    b.push_u32_le(0x02000120u32) // p_paddr
+    b.push_u32_le(4u32)          // p_filesz
+    b.push_u32_le(4u32)          // p_memsz
+    b.push_u32_le(5u32)          // p_flags RX
+    b.push_u32_le(0x1000u32)     // p_align
+    // Program header 1: data in RAM (filesz 4, memsz 8 -> 4 zero bytes)
+    b.push_u32_le(1u32)
+    b.push_u32_le(S5_DATA_OFF.to_u32())
+    b.push_u32_le(0x01C40000u32)
+    b.push_u32_le(0x01C40000u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(8u32)
+    b.push_u32_le(6u32)          // p_flags RW
+    b.push_u32_le(0x1000u32)
+    // Segment file data
+    b.push_bytes(b"\x19\x1c\xf0\x5e") // add.rrr; bnez loop
+    b.push_bytes(b"\xef\xbe\xad\xde") // my_data = 0xdeadbeef
+    // .strtab at 124, length 18
+    b.push_bytes(b"\x00fw_entry\x00my_data\x00")
+    // symbol table at 144 (2 padding bytes first)
+    b.push_u16_le(0u16)
+    // null symbol
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_u16_le(0u16)
+    // fw_entry: name 1, value 0x02000120, size 4, FUNC global, shndx 1
+    b.push_u32_le(1u32)
+    b.push_u32_le(0x02000120u32)
+    b.push_u32_le(4u32)
+    b.push_byte(0x12u8)
+    b.push_byte(0u8)
+    b.push_u16_le(1u16)
+    // my_data: name 10, value 0x01c40000, size 4, OBJECT global, shndx 1
+    b.push_u32_le(10u32)
+    b.push_u32_le(0x01C40000u32)
+    b.push_u32_le(4u32)
+    b.push_byte(0x11u8)
+    b.push_byte(0u8)
+    b.push_u16_le(1u16)
+    // Section header 0 (null, 40 zero bytes)
+    b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    // Section header 1: .symtab, link 2 (.strtab)
+    b.push_u32_le(0u32)
+    b.push_u32_le(2u32)          // SHT_SYMTAB
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(S5_SYM_OFF.to_u32())
+    b.push_u32_le(48u32)
+    b.push_u32_le(2u32)          // sh_link -> strtab
+    b.push_u32_le(0u32)
+    b.push_u32_le(4u32)
+    b.push_u32_le(16u32)
+    // Section header 2: .strtab
+    b.push_u32_le(0u32)
+    b.push_u32_le(3u32)          // SHT_STRTAB
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(S5_STR_OFF.to_u32())
+    b.push_u32_le(S5_STR_LEN.to_u32())
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "elf32 parser loads segments symbols and rejects malformed input" {
+    let bytes: Vec<u8> = s5_elf_bytes()
+    assert bytes.len() == 312u64
+    let img: ElfImage = parse_elf(bytes.view_of())?
+    assert img.entry == 0x02000120u32
+    assert img.segments.len() == 2u64
+    assert img.segments[0].vaddr == 0x02000120u32
+    assert img.segments[1].memsz == 8u64
+    assert img.symbols.len() == 2u64
+    assert img.symbols[0].addr == 0x01C40000u64
+    assert img.symbols[0].name == "my_data"
+    assert img.symbols[0].kind == "object"
+    assert img.symbols[1].addr == 0x02000120u64
+    assert img.symbols[1].name == "fw_entry"
+    assert img.symbols[1].kind == "func"
+    let syms: [ElfSymbol] = img.symbols.view_of()
+    assert format_addr_sym(0x02000120u32, syms) == "0x02000120 <fw_entry+0x0>"
+    assert format_addr_sym(0x02000122u32, syms) == "0x02000122 <fw_entry+0x2>"
+    assert format_addr_sym(0x01C40004u32, syms) == "0x01c40004"
+    assert format_addr_sym(0x02000999u32, syms) == "0x02000999"
+
+    let load: ElfLoad = machine_from_elf(bytes.view_of())?
+    assert load.entry == 0x02000120u32
+    assert load.symbols.len() == 2u64
+    assert load.machine.cpu.pc == 0x02000120u32
+    assert load.machine.bus.chip.peek32(0x02000120u32) == 0x5EF01C19u32
+    assert load.machine.bus.chip.peek32(0x01C40000u32) == 0xDEADBEEFu32
+    assert load.machine.bus.chip.peek32(0x01C40004u32) == 0u32
+    assert load.machine.bus.chip.ram.len() == chip.DEFAULT_RAM_SIZE
+
+    // Truncated header / bad magic / class / endian / machine.
+    match try { parse_elf(bytes.view_of()[0..20u64])? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("too short") }
+    }
+    let bad_magic: Vec<u8> = bytes.view_of().to_vec()
+    bad_magic[0] = 0u8
+    match try { parse_elf(bad_magic.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("not an ELF") }
+    }
+    let bad_class: Vec<u8> = bytes.view_of().to_vec()
+    bad_class[4] = 2u8
+    match try { parse_elf(bad_class.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            assert e.message().contains("ELF class")
+            assert e.message().contains("ELF32")
+        }
+    }
+    let bad_data: Vec<u8> = bytes.view_of().to_vec()
+    bad_data[5] = 2u8
+    match try { parse_elf(bad_data.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("little endian") }
+    }
+    let bad_machine: Vec<u8> = bytes.view_of().to_vec()
+    bad_machine[18] = 3u8
+    bad_machine[19] = 0u8
+    match try { parse_elf(bad_machine.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            assert e.message().contains("unsupported ELF machine 3")
+            assert e.message().contains("EM_PI32V2")
+        }
+    }
+    // No PT_LOAD at all.
+    let no_load: Vec<u8> = bytes.view_of().to_vec()
+    no_load[52] = 6u8
+    no_load[84] = 6u8
+    match try { parse_elf(no_load.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("no PT_LOAD") }
+    }
+    // Segment outside RAM/XIP.
+    let bad_seg: Vec<u8> = bytes.view_of().to_vec()
+    bad_seg[60] = 0x00u8
+    bad_seg[61] = 0x00u8
+    bad_seg[62] = 0x00u8
+    bad_seg[63] = 0x30u8
+    bad_seg[64] = 0x00u8
+    bad_seg[65] = 0x00u8
+    bad_seg[66] = 0x00u8
+    bad_seg[67] = 0x30u8
+    match try { parse_elf(bad_seg.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            assert e.message().contains("PT_LOAD segment 0")
+            assert e.message().contains("outside loadable memory")
+        }
+    }
+    // Segment file range past EOF.
+    let bad_size: Vec<u8> = bytes.view_of().to_vec()
+    bad_size[56] = 0xE8u8
+    bad_size[57] = 0x03u8
+    bad_size[58] = 0x00u8
+    bad_size[59] = 0x00u8
+    match try { parse_elf(bad_size.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            assert e.message().contains("malformed")
+            assert e.message().contains("runs past")
+        }
+    }
+    // Bad symtab sh_link.
+    let bad_link: Vec<u8> = bytes.view_of().to_vec()
+    bad_link[256] = 99u8
+    bad_link[257] = 0u8
+    bad_link[258] = 0u8
+    bad_link[259] = 0u8
+    match try { parse_elf(bad_link.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => {
+            assert e.message().contains("symbol table")
+            assert e.message().contains("sh_link")
+        }
+    }
+    // Bad symtab offset past EOF.
+    let bad_symoff: Vec<u8> = bytes.view_of().to_vec()
+    bad_symoff[248] = 0xFFu8
+    bad_symoff[249] = 0xFFu8
+    bad_symoff[250] = 0x01u8
+    bad_symoff[251] = 0x00u8
+    match try { parse_elf(bad_symoff.view_of())? } {
+        .Ok(_) => { assert false }
+        .Err(e) => { assert e.message().contains("runs past") }
+    }
+}
+
+test "open elf session formats symbols and keeps symbol metadata out of state hash" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s5elf")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = s5_path(t.path(), ".fm1")
+        let elf: str = s5_path(t.path(), "fw.elf")
+        let bytes: Vec<u8> = s5_elf_bytes()
+        s5_write(elf, bytes.view_of())?
+
+        let opened: OpenResult = op_open(root, s5_open_opts(elf, "e1", false, 0u32))?
+        assert opened.kind == "elf"
+        assert opened.entry == "0x02000120"
+        assert opened.pc == "0x02000120 <fw_entry+0x0>"
+        let st: StateOpResult = op_state(root, s5_simple("e1"))?
+        assert st.pc == "0x02000120 <fw_entry+0x0>"
+        assert st.next_disasm.len() >= 1u64
+        assert st.next_disasm[0].addr == "0x02000120 <fw_entry+0x0>"
+        assert st.firmware.kind == "elf"
+        let data: SessionData = load_session_data(root, "e1")?
+        assert data.meta.symbols.len() == 2u64
+        assert data.meta.symbols[1].name == "fw_entry"
+
+        let dis: DisassembleOpResult = op_disassemble(root, DisassembleOptions {
+            session: .Some("e1"),
+            json: true,
+            at: .Some(0x02000120u32),
+            count: 2u64,
+            count_given: 2u64,
+        })?
+        assert dis.at == "0x02000120 <fw_entry+0x0>"
+        assert dis.items[0].addr == "0x02000120 <fw_entry+0x0>"
+        let st_hash: str = st.state_hash.clone()
+        assert dis.state_hash == st_hash
+
+        // Data segment loaded into RAM and BSS zeroed.
+        let data_rd: MemoryOpResult = op_memory(root, s5_mem_read_opts("e1", 0x01C40000u32, 8u64))?
+        assert data_rd.bytes == "ef be ad de 00 00 00 00"
+        assert data_rd.state_hash == st_hash
+
+        // Stepping keeps symbols in pc/next_disasm strings.
+        let sp: StepOpResult = op_step(root, s5_step_opts("e1", 1u64))?
+        assert sp.from_pc == "0x02000120 <fw_entry+0x0>"
+        assert sp.pc == "0x02000122 <fw_entry+0x2>"
+        assert sp.next_disasm.contains("<fw_entry+0x2>")
+
+        let ex_sym: ExplainResult = op_explain(root, s5_simple("e1"))?
+        assert ex_sym.pc.contains("<fw_entry+0x2>")
+        // Symbol-bearing session meta does not alter state bytes/hash.
+        let raw: Vec<u8> = std.sys.Fs.read(s5_path(t.path(), ".fm1/e1/state.bin"))?
+        let dec: MachineState = decode_machine_state(raw.view_of())?
+        let re: Vec<u8> = encode_machine_state(dec)
+        assert state_bytes_hash(re.view_of()) == sp.state_hash
+
+        // Symbol-free raw session still uses bare hex pc strings.
+        let bin: str = s5_path(t.path(), "loop.bin")
+        s5_write_hex(bin, "191cf05e")?
+        let ro: OpenResult = op_open(root, s5_open_opts(bin, "raw1", true, 0x02000000u32))?
+        assert ro.kind == "raw"
+        assert ro.pc == "0x02000000"
+        assert !ro.pc.contains("<")
+        let rst: StateOpResult = op_state(root, s5_simple("raw1"))?
+        assert rst.next_disasm[0].addr == "0x02000000"
+
+        // Bad ELF teaches.
+        let bad: str = s5_path(t.path(), "bad.elf")
+        s5_write_hex(bad, "7f454c4602010100")?
+        match try { op_open(root, s5_open_opts(bad, "bad", false, 0u32))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.code() == 1u8
+                assert e.message().contains("invalid ELF firmware")
+                assert e.message().contains("ELF32")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Named snapshots.
+
+test "snapshot save list compare restore delete and teaching errors" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s5snap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = s5_path(t.path(), ".fm1")
+        let bin: str = s5_path(t.path(), "store.bin")
+        s5_write_hex(bin, "8160f05e")?
+
+        let opened: OpenResult = op_open(root, s5_open_opts(bin, "s1", true, 0x02000000u32))?
+        let h0: str = opened.state_hash.clone()
+        // Parser teaching.
+        match parse_snapshot_args(["--save", "a", "--restore", "b"]) {
+            SnapshotParse.Usage { message } => { assert message.contains("mutually exclusive") }
+            _ => { assert false }
+        }
+        match parse_snapshot_args(["--save", "bad/name"]) {
+            SnapshotParse.Usage { message } => { assert message.contains("invalid snapshot name") }
+            _ => { assert false }
+        }
+        match parse_snapshot_args(["--load", "a"]) {
+            SnapshotParse.Usage { message } => { assert message.contains("unknown option") }
+            _ => { assert false }
+        }
+        match parse_snapshot_args(["--compare", "a"]) {
+            SnapshotParse.Usage { message } => { assert message.contains("two snapshot names") }
+            _ => { assert false }
+        }
+
+        // Save A with a label; state hash unchanged and snapshot files exist.
+        let save_a: SnapshotOptions = s5_snapshot_opts("s1", "save")
+        save_a.name = "a"
+        save_a.labels.push("boot")
+        let sa: SnapshotResult = op_snapshot(root, save_a)?
+        assert sa.action == "save"
+        assert sa.name == "a"
+        assert sa.state_hash == h0
+        assert sa.snapshots.len() == 1u64
+        assert sa.snapshots[0].name == "a"
+        assert sa.snapshots[0].cycle == 0u64
+        assert sa.snapshots[0].state_hash == h0
+        assert sa.snapshots[0].labels.len() == 1u64
+        assert sa.snapshots[0].labels[0] == "boot"
+        assert (std.sys.Fs.exists(s5_path(t.path(), ".fm1/s1/snapshots/a.state")) ?? false)
+        assert (std.sys.Fs.exists(s5_path(t.path(), ".fm1/s1/snapshots/a.json")) ?? false)
+
+        // Duplicate and missing names teach with available names.
+        let dup: SnapshotOptions = s5_snapshot_opts("s1", "save")
+        dup.name = "a"
+        match try { op_snapshot(root, dup)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.message().contains("already exists")
+                assert e.message().contains("a")
+            }
+        }
+        let miss: SnapshotOptions = s5_snapshot_opts("s1", "restore")
+        miss.name = "nope"
+        match try { op_snapshot(root, miss)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.message().contains("does not exist")
+                assert e.message().contains("saved snapshots: a")
+            }
+        }
+
+        // List and compare-identical are read-only (hash unchanged).
+        let list: SnapshotResult = op_snapshot(root, s5_snapshot_opts("s1", "list"))?
+        assert list.action == "list"
+        assert list.state_hash == h0
+        assert list.snapshots.len() == 1u64
+        assert list.snapshots[0].pc == "0x02000000"
+        let cmp_same_opts: SnapshotOptions = s5_snapshot_opts("s1", "compare")
+        cmp_same_opts.compare_a = "a"
+        cmp_same_opts.compare_b = "a"
+        let cs: SnapshotResult = op_snapshot(root, cmp_same_opts)?
+        assert cs.state_hash == h0
+        match cs.comparison {
+            .Some(c) => {
+                assert c.equal
+                assert c.diff_count == 0u64
+                assert c.state_hash_a == h0
+            }
+            .None => { assert false }
+        }
+
+        // Advance, edit RAM, and save B.
+        let _s: StepOpResult = op_step(root, s5_step_opts("s1", 5u64))?
+        let mut_mem_opts: MemoryOptions = s5_mem_read_opts("s1", 0x01C00100u32, 4u64)
+        mut_mem_opts.write_addr = .Some(0x01C00100u32)
+        mut_mem_opts.has_data = true
+        mut_mem_opts.data = parse_hex_bytes("efbeadde") ?? Vec.new<u8>()
+        let wr: MemoryOpResult = op_memory(root, mut_mem_opts)?
+        assert wr.mode == "write"
+        let save_b: SnapshotOptions = s5_snapshot_opts("s1", "save")
+        save_b.name = "b"
+        let sb: SnapshotResult = op_snapshot(root, save_b)?
+        assert sb.state_hash == wr.state_hash
+        assert sb.snapshots.len() == 2u64
+        let hb: str = sb.state_hash.clone()
+
+        // Compare A vs B reports cycle, register/RAM differences.
+        let cmp_opts: SnapshotOptions = s5_snapshot_opts("s1", "compare")
+        cmp_opts.compare_a = "a"
+        cmp_opts.compare_b = "b"
+        let cb: SnapshotResult = op_snapshot(root, cmp_opts)?
+        assert cb.action == "compare"
+        assert cb.state_hash == hb
+        match cb.comparison {
+            .Some(c) => {
+                assert !c.equal
+                assert c.cycle_a == 0u64
+                assert c.cycle_b == 5u64
+                assert c.diff_count > 0u64
+                assert c.ram_diff_bytes >= 4u64
+                assert c.ram_ranges.len() >= 1u64
+                assert c.ram_ranges[0].addr == "0x01c00100"
+                assert c.ram_ranges[0].before == "00 00 00 00"
+                assert c.ram_ranges[0].after == "ef be ad de"
+                assert c.differences.len() >= 1u64
+            }
+            .None => { assert false }
+        }
+
+        // Restore A atomically returns to the exact prior hash/cycle.
+        let restore_a: SnapshotOptions = s5_snapshot_opts("s1", "restore")
+        restore_a.name = "a"
+        let ra: SnapshotResult = op_snapshot(root, restore_a)?
+        assert ra.action == "restore"
+        assert ra.state_hash == h0
+        assert ra.cycle == 0u64
+        let st_back: StateOpResult = op_state(root, s5_simple("s1"))?
+        assert st_back.state_hash == h0
+        assert st_back.cycle == 0u64
+        let mem_back: MemoryOpResult = op_memory(root, s5_mem_read_opts("s1", 0x01C00100u32, 4u64))?
+        assert mem_back.bytes == "00 00 00 00"
+
+        // Delete B, list has A only, hash stays h0.
+        let del_b: SnapshotOptions = s5_snapshot_opts("s1", "delete")
+        del_b.name = "b"
+        let db: SnapshotResult = op_snapshot(root, del_b)?
+        assert db.action == "delete"
+        assert db.state_hash == h0
+        assert db.snapshots.len() == 1u64
+        assert db.snapshots[0].name == "a"
+        let del_b2: SnapshotOptions = s5_snapshot_opts("s1", "delete")
+        del_b2.name = "b"
+        match try { op_snapshot(root, del_b2)? } {
+            .Ok(_) => { assert false }
+            .Err(e) => { assert e.message().contains("does not exist") }
+        }
+        let log_text: str = std.sys.Fs.read_text(s5_path(t.path(), ".fm1/s1/log"))?
+        assert log_text.contains("op=snapshot action=save name=a")
+        assert log_text.contains("op=snapshot action=restore name=a")
+        assert log_text.contains("op=snapshot action=compare")
+        assert log_text.contains("op=snapshot action=delete name=b")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rewind ring, thinning and step --back.
+
+test "step back replays from rewind ring and matches forward hashes" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s5rew")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = s5_path(t.path(), ".fm1")
+        let bin: str = s5_path(t.path(), "loop.bin")
+        s5_write_hex(bin, "191cf05e")?
+
+        let opened: OpenResult = op_open(root, s5_open_opts(bin, "r1", true, 0x02000000u32))?
+        let h0: str = opened.state_hash.clone()
+        // 1000 forward then 1000 back returns to the exact initial state/hash.
+        let f1000: StepOpResult = op_step(root, s5_step_opts("r1", 1000u64))?
+        assert f1000.cycle == 1000u64
+        let h1000: str = f1000.state_hash.clone()
+        let log_before: str = std.sys.Fs.read_text(s5_path(t.path(), ".fm1/r1/log"))?
+        let back1000: StepBackResult = op_step_back(root, s5_back_opts("r1", 1000u64))?
+        assert back1000.stopped == "complete"
+        assert back1000.steps == 1000u64
+        assert back1000.cycle == 0u64
+        assert back1000.pc == "0x02000000"
+        assert back1000.from_pc == "0x02000000"
+        assert back1000.from_cycle == 1000u64
+        assert back1000.state_hash == h0
+        assert back1000.exact_snapshot
+        let log_after: str = std.sys.Fs.read_text(s5_path(t.path(), ".fm1/r1/log"))?
+        assert log_after.len() > log_before.len()
+        assert log_after.contains("op=step count=1000 action=back")
+        // Replay did not append per-instruction log entries.
+        assert !log_after.contains("action=replay")
+
+        // 10 iterations of back 1 / forward 1 keep the same hash/cycle/pc.
+        let _fwd_again: StepOpResult = op_step(root, s5_step_opts("r1", 1000u64))?
+        assert _fwd_again.state_hash == h1000
+        let r_iter: RunOpResult = op_run(root, s5_run_opts("r1", RunCond.Limit, "limit", 50u64))?
+        assert r_iter.cycle == 1050u64
+        let iter_hash: str = r_iter.state_hash.clone()
+        let k: u64 = 0u64
+        while k < 10u64 {
+            let b: StepBackResult = op_step_back(root, s5_back_opts("r1", 1u64))?
+            assert b.cycle == 1049u64
+            let f: StepOpResult = op_step(root, s5_step_opts("r1", 1u64))?
+            assert f.cycle == 1050u64
+            assert f.state_hash == iter_hash
+            k += 1u64
+        }
+
+        // Back by a non-boundary amount (mid-command replay from snapshot).
+        let _rb: StepBackResult = op_step_back(root, s5_back_opts("r1", 1000u64))?
+        let _s500: StepOpResult = op_step(root, s5_step_opts("r1", 500u64))?
+        let h500: str = _s500.state_hash.clone()
+        let _s250: StepOpResult = op_step(root, s5_step_opts("r1", 250u64))?
+        let back100: StepBackResult = op_step_back(root, s5_back_opts("r1", 100u64))?
+        assert back100.cycle == 700u64
+        assert back100.replayed > 0u64
+        assert !back100.exact_snapshot
+        assert back100.from_snapshot_cycle == 550u64
+        let _ref_open: OpenResult = op_open(root, s5_open_opts(bin, "r1ref", true, 0x02000000u32))?
+        let _ref_step: StepOpResult = op_step(root, s5_step_opts("r1ref", 700u64))?
+        let ref_state: StateOpResult = op_state(root, s5_simple("r1ref"))?
+        assert back100.state_hash == ref_state.state_hash
+        let _back150: StepBackResult = op_step_back(root, s5_back_opts("r1", 150u64))?
+        let back150_state: StateOpResult = op_state(root, s5_simple("r1"))?
+        assert back150_state.cycle == 550u64
+        assert back150_state.state_hash == h500
+
+        // Scheduled input events are part of state and replay without duplication.
+        let open2: OpenResult = op_open(root, s5_open_opts(bin, "r2", true, 0x02000000u32))?
+        let specs = Vec.new<str>()
+        specs.push("100:pot:800")
+        let io: InputOptions = InputOptions { session: .Some("r2"), json: true, specs: specs }
+        let _ir: InputResult = op_input(root, io)?
+        let _r200: StepOpResult = op_step(root, s5_step_opts("r2", 200u64))?
+        let _bk: StepBackResult = op_step_back(root, s5_back_opts("r2", 150u64))?
+        let st2: StateOpResult = op_state(root, s5_simple("r2"))?
+        assert st2.cycle == 50u64
+        let _ = open2
+        let data2: SessionData = load_session_data(root, "r2")?
+        assert data2.state.machine.events.len() == 1u64
+        assert !data2.state.machine.events[0].applied
+
+        // Errors teach: too far back, and empty ring.
+        match try { op_step_back(root, s5_back_opts("r2", 999999u64))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.code() == 2u8
+                assert e.message().contains("cannot rewind")
+                assert e.message().contains("snapshot --save")
+            }
+        }
+        match parse_step_back_args(["--back", "--over"]) {
+            StepBackParse.Usage { message } => { assert message.contains("cannot be combined") }
+            _ => { assert false }
+        }
+        match parse_step_back_args(["--back", "--count", "0"]) {
+            StepBackParse.Usage { message } => { assert message.contains("at least 1") }
+            _ => { assert false }
+        }
+        match parse_step_args(["--back"]) {
+            StepParse.Usage { message } => { assert message.contains("step --back") }
+            _ => { assert false }
+        }
+        // Rewind ring files exist under .fm1/<session>/rewind.
+        assert (std.sys.Fs.exists(s5_path(t.path(), ".fm1/r1/rewind/ring.json")) ?? false)
+
+        // Ring thinning keeps the initial entry and bounds the number of files.
+        let base_bytes: Vec<u8> = std.sys.Fs.read(s5_path(t.path(), ".fm1/r1/state.bin"))?
+        let mut_meta: RingMeta = load_ring(root, "r1")?
+        let n0: u64 = mut_meta.entries.len()
+        assert n0 >= 1u64
+        assert mut_meta.entries[0].kind == "initial"
+        let j: u64 = 1u64
+        while j <= 12u64 {
+            let hash_s: str = "synthetic-${j}"
+            let cyc: u64 = 5000u64 + j
+            let _m: RingMeta = ring_record(root, "r1", base_bytes.view_of(), cyc, cyc, 0x02000000u32, hash_s, "command", "synthetic", 4u64)?
+            j += 1u64
+        }
+        let thinned: RingMeta = load_ring(root, "r1")?
+        assert thinned.entries.len() == 4u64
+        assert thinned.entries[0].kind == "initial"
+        assert thinned.entries[thinned.entries.len() - 1u64].cycle == 5012u64
+        // Files were removed along with thinned entries.
+        let entries = try { std.sys.Fs.list(s5_path(t.path(), ".fm1/r1/rewind"))? } catch { e => {
+            fail e
+        } }
+        let mut_state_files: u64 = 0u64
+        let li: u64 = 0u64
+        while li < entries.len() {
+            if entries[li].name.ends_with(".state") {
+                mut_state_files += 1u64
+            }
+            li += 1u64
+        }
+        assert mut_state_files == 4u64
+
+        // Empty ring gives a teaching error.
+        let _open3: OpenResult = op_open(root, s5_open_opts(bin, "r3", true, 0x02000000u32))?
+        let _s3: StepOpResult = op_step(root, s5_step_opts("r3", 2u64))?
+        try { std.sys.Fs.remove_tree(s5_path(t.path(), ".fm1/r3/rewind"))? } catch { e => {
+            fail e
+        } }
+        match try { op_step_back(root, s5_back_opts("r3", 1u64))? } {
+            .Ok(_) => { assert false }
+            .Err(e) => {
+                assert e.message().contains("no rewind history")
+                assert e.message().contains("snapshot --save")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// who_wrote.
+
+test "who_wrote finds last changed writer and reports horizon" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s5ww")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = s5_path(t.path(), ".fm1")
+        let bin: str = s5_path(t.path(), "store.bin")
+        s5_write_hex(bin, "8160f05e")?
+
+        let opened: OpenResult = op_open(root, s5_open_opts(bin, "w1", true, 0x02000000u32))?
+        assert opened.kind == "raw"
+        let _step: StepOpResult = op_step(root, s5_step_opts("w1", 5u64))?
+        let before_state: StateOpResult = op_state(root, s5_simple("w1"))?
+        let h_before: str = before_state.state_hash.clone()
+
+        // Boot r0=0x01c7fe08; st.w [r0] = r1 (0x02000000) at cycle 1 changes it.
+        let wr: WhoWroteResult = op_who_wrote(root, s5_who_opts("w1", 0x01C7FE08u32))?
+        assert wr.found
+        assert wr.status == "found"
+        assert wr.addr == "0x01c7fe08"
+        assert wr.width == 4u64
+        assert wr.value == "0x02000000"
+        assert wr.before == "0x00000000"
+        assert wr.after == "0x02000000"
+        assert wr.pc == "0x02000000"
+        assert wr.form == "st.w"
+        assert wr.disasm.contains("81 60")
+        assert wr.disasm.contains("= r1")
+        assert wr.write_cycle == 1u64
+        assert wr.write_insn == 1u64
+        assert wr.cycle == 5u64
+        assert wr.steps_replayed == 5u64
+        assert wr.horizon_start_cycle == 0u64
+        assert wr.horizon_end_cycle == 5u64
+        assert wr.cycles_covered == 5u64
+        assert wr.explanation.contains("Core 0 wrote")
+        assert wr.explanation.contains("0x02000000")
+        assert wr.evidence.len() >= 3u64
+        // Read-only query: current state hash is unchanged.
+        let after_state: StateOpResult = op_state(root, s5_simple("w1"))?
+        assert after_state.state_hash == h_before
+
+        // Target inside the 4-byte write is still detected by range matching.
+        let wr_mid: WhoWroteResult = op_who_wrote(root, s5_who_opts("w1", 0x01C7FE0Au32))?
+        assert wr_mid.found
+        assert wr_mid.width == 4u64
+        assert wr_mid.pc == "0x02000000"
+
+        // Address never changed: not-found within retained horizon, with cycles.
+        let miss: WhoWroteResult = op_who_wrote(root, s5_who_opts("w1", 0x01C50000u32))?
+        assert !miss.found
+        assert miss.status == "not_found_in_horizon"
+        assert miss.horizon_start_cycle == 0u64
+        assert miss.horizon_end_cycle == 5u64
+        assert miss.cycles_covered == 5u64
+        assert miss.steps_replayed == 5u64
+        assert !miss.horizon_truncated
+        assert miss.explanation.contains("No write")
+        assert miss.explanation.contains("predates")
+        assert !miss.explanation.contains("never written")
+        assert miss.explanation.contains("0x01c50000")
+        let hs2: StateOpResult = op_state(root, s5_simple("w1"))?
+        assert hs2.state_hash == h_before
+
+        // Horizon excludes the earlier write (write at insn 1, last 1 instruction).
+        let h_opts: WhoWroteOptions = s5_who_opts("w1", 0x01C7FE08u32)
+        h_opts.horizon = .Some(1u64)
+        let hmiss: WhoWroteResult = op_who_wrote(root, h_opts)?
+        assert !hmiss.found
+        assert hmiss.status == "not_found_in_horizon"
+        assert hmiss.horizon_start_cycle == 4u64
+        assert hmiss.horizon_end_cycle == 5u64
+        assert hmiss.cycles_covered == 1u64
+        assert hmiss.horizon_truncated
+        assert hmiss.explanation.contains("limited replay horizon")
+        let hs3: StateOpResult = op_state(root, s5_simple("w1"))?
+        assert hs3.state_hash == h_before
+
+        // Parser teaching.
+        match parse_who_wrote_args([]) {
+            WhoWroteParse.Usage { message } => { assert message.contains("missing --addr") }
+            _ => { assert false }
+        }
+        match parse_who_wrote_args(["--addr", "zz"]) {
+            WhoWroteParse.Usage { message } => { assert message.contains("invalid --addr") }
+            _ => { assert false }
+        }
+        match parse_who_wrote_args(["--addr", "0x1", "--horizon", "0"]) {
+            WhoWroteParse.Usage { message } => { assert message.contains("--horizon must be") }
+            _ => { assert false }
+        }
+        let log_text: str = std.sys.Fs.read_text(s5_path(t.path(), ".fm1/w1/log"))?
+        assert log_text.contains("op=who_wrote addr=0x01c7fe08 found=true")
+        assert log_text.contains("op=who_wrote addr=0x01c50000 found=false")
+
+        // Value differs from the retained initial snapshot but no CPU bus write
+        // was observed: explain the difference instead of claiming no history.
+        let _w2: OpenResult = op_open(root, s5_open_opts(bin, "w2", true, 0x02000000u32))?
+        let wd: SessionData = load_session_data(root, "w2")?
+        let wprof: u8 = wd.state.profile
+        let mut_wm: Machine = wd.state.machine
+        mut_wm.bus.chip.ram[0x100u64] = 0xABu8
+        let st: MachineState = MachineState {
+            machine: mut_wm,
+            profile: wprof,
+            halt_code: HALT_RUNNING,
+            halt_pc: 0x02000000u32,
+        }
+        let wbytes: Vec<u8> = encode_machine_state(st)
+        save_state(root, "w2", wbytes.view_of())?
+        let ext: WhoWroteResult = op_who_wrote(root, s5_who_opts("w2", 0x01C00100u32))?
+        assert !ext.found
+        assert ext.status == "not_found_in_horizon"
+        assert ext.explanation.contains("no CPU bus write")
+        assert ext.explanation.contains("0x00000000")
+        assert ext.explanation.contains("0x000000ab")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enriched explain: synthesize stop causes in state/meta and check fields.
+
+fn s5_resave(root: str, session: str, move m: Machine, stopped: str, profile: u8, halt_code: u8, halt_pc: u32) needs { std.sys.Fs } fails { OpError } {
+    let data: SessionData = load_session_data(root, session)?
+    let mut_meta: SessionMeta = data.meta
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: profile,
+        halt_code: halt_code,
+        halt_pc: halt_pc,
+    }
+    let bytes: Vec<u8> = encode_machine_state(st)
+    save_state(root, session, bytes.view_of())?
+    mut_meta.last_stopped = stopped.clone()
+    save_meta(root, session, mut_meta)?
+}
+
+test "explain covers access faults exceptions gap watchdog and audio dropout" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1s5ex")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root: str = s5_path(t.path(), ".fm1")
+        let loop_bin: str = s5_path(t.path(), "loop.bin")
+        let unk: str = s5_path(t.path(), "unk.bin")
+        let bad: str = s5_path(t.path(), "bad.bin")
+        let gap: str = s5_path(t.path(), "gap.bin")
+        s5_write_hex(loop_bin, "191cf05e")?
+        s5_write_hex(unk, "40200160f05e")?
+        s5_write_hex(bad, "0400")?
+        s5_write_hex(gap, "70ec0000")?
+
+        // 1. Unmapped memory read.
+        let _u: OpenResult = op_open(root, s5_open_opts(unk, "u", true, 0x02000000u32))?
+        let ur: RunOpResult = op_run(root, s5_run_opts("u", RunCond.Fault, "fault", 10u64))?
+        assert ur.stopped == "fault"
+        let ux: ExplainResult = op_explain(root, s5_simple("u"))?
+        assert ux.stopped == "fault"
+        assert ux.cause == "unmapped_memory_read"
+        assert ux.addr == "0x00000000"
+        assert ux.width == 4u64
+        assert ux.form == "ld.w"
+        assert ux.disasm.contains("r1 = [r0+0]")
+        assert ux.explanation.contains("Unmapped memory read")
+        assert ux.explanation.contains("not RAM")
+        assert ux.evidence.len() >= 5u64
+        assert ux.next.len() >= 2u64
+        assert ux.state_hash == ur.state_hash
+
+        // 2. Flash-window write (synthesized recorded unknown access).
+        let _f: OpenResult = op_open(root, s5_open_opts(loop_bin, "f", true, 0x02000000u32))?
+        let fd: SessionData = load_session_data(root, "f")?
+        let fp: u8 = fd.state.profile
+        let mut_fm: Machine = fd.state.machine
+        mut_fm.bus.chip.unknown.push(chip.UnknownAccess {
+            write: true,
+            addr: 0x02000120u32,
+            width: 1u8,
+            value: 0x55u32,
+            pc: 0x02000000u32,
+        })
+        mut_fm.bus.chip.unknown_count = 1u64
+        s5_resave(root, "f", move mut_fm, "fault", fp, HALT_FAULT, 0x02000000u32)?
+        let fx: ExplainResult = op_explain(root, s5_simple("f"))?
+        assert fx.cause == "flash_window_write"
+        assert fx.addr == "0x02000120"
+        assert fx.width == 1u64
+        assert fx.value == "0x55"
+        assert fx.explanation.contains("flash window")
+        assert fx.explanation.contains("SPI0")
+        assert fx.form == "add.rrr"
+
+        // 3. Misaligned 32-bit access: real culprit vs reported pc and instruction.
+        let _m: OpenResult = op_open(root, s5_open_opts(loop_bin, "m", true, 0x02000000u32))?
+        let md: SessionData = load_session_data(root, "m")?
+        let mp: u8 = md.state.profile
+        let mut_mm: Machine = md.state.machine
+        mut_mm.cpu.exceptions.push(cpu.PendingException {
+            due_insn: 9u32,
+            kind: cpu.EXC_MISALIGNED_32,
+            addr: 0x01C00001u32,
+            value: 0u32,
+            pc: 0x02000000u32,
+        })
+        mut_mm.bus.chip.raised.push(cpu.RaisedException {
+            cause: 1u32,
+            culprit_pc: 0x02000000u32,
+            reported_pc: 0x02000002u32,
+        })
+        s5_resave(root, "m", move mut_mm, "fault", mp, HALT_FAULT, 0x02000000u32)?
+        let mx: ExplainResult = op_explain(root, s5_simple("m"))?
+        assert mx.cause == "misaligned_32"
+        assert mx.culprit_pc == "0x02000000"
+        assert mx.reported_pc == "0x02000002"
+        assert mx.addr == "0x01c00001"
+        assert mx.width == 4u64
+        assert mx.form == "add.rrr"
+        assert mx.disasm.contains("r1 = r1 + r1")
+        assert mx.explanation.contains("32-bit")
+        assert mx.explanation.contains("real culprit")
+        assert mx.explanation.contains("reported pc")
+        assert mx.explanation.contains("0x02000002")
+        assert mx.instruction.contains("r1 = r1 + r1")
+
+        // 4. Divide-by-zero trap.
+        let _d: OpenResult = op_open(root, s5_open_opts(loop_bin, "d", true, 0x02000000u32))?
+        let dd: SessionData = load_session_data(root, "d")?
+        let dp: u8 = dd.state.profile
+        let mut_dm: Machine = dd.state.machine
+        mut_dm.cpu.exceptions.push(cpu.PendingException {
+            due_insn: 8u32,
+            kind: cpu.EXC_DIV_ZERO,
+            addr: 0u32,
+            value: 0u32,
+            pc: 0x02000000u32,
+        })
+        s5_resave(root, "d", move mut_dm, "fault", dp, HALT_FAULT, 0x02000000u32)?
+        let dx: ExplainResult = op_explain(root, s5_simple("d"))?
+        assert dx.cause == "divide_by_zero"
+        assert dx.culprit_pc == "0x02000000"
+        assert dx.form == "add.rrr"
+        assert dx.explanation.contains("Divide-by-zero")
+        assert dx.explanation.contains("EMU_CON")
+
+        // 5. FPU trap.
+        let _p: OpenResult = op_open(root, s5_open_opts(loop_bin, "p", true, 0x02000000u32))?
+        let pd: SessionData = load_session_data(root, "p")?
+        let pp: u8 = pd.state.profile
+        let mut_pm: Machine = pd.state.machine
+        mut_pm.cpu.exceptions.push(cpu.PendingException {
+            due_insn: 4u32,
+            kind: cpu.EXC_FPU,
+            addr: 0u32,
+            value: 0u32,
+            pc: 0x02000000u32,
+        })
+        s5_resave(root, "p", move mut_pm, "fault", pp, HALT_FAULT, 0x02000000u32)?
+        let px: ExplainResult = op_explain(root, s5_simple("p"))?
+        assert px.cause == "fpu_trap"
+        assert px.explanation.contains("FPU")
+        assert px.disasm.contains("r1 = r1 + r1")
+
+        // 5b. Illegal instruction exception.
+        let _il: OpenResult = op_open(root, s5_open_opts(loop_bin, "il", true, 0x02000000u32))?
+        let ild: SessionData = load_session_data(root, "il")?
+        let ilp: u8 = ild.state.profile
+        let mut_ilm: Machine = ild.state.machine
+        mut_ilm.cpu.exceptions.push(cpu.PendingException {
+            due_insn: 3u32,
+            kind: cpu.EXC_ILLEGAL,
+            addr: 0u32,
+            value: 0u32,
+            pc: 0x02000000u32,
+        })
+        s5_resave(root, "il", move mut_ilm, "fault", ilp, HALT_FAULT, 0x02000000u32)?
+        let ilx: ExplainResult = op_explain(root, s5_simple("il"))?
+        assert ilx.cause == "illegal_instruction"
+        assert ilx.culprit_pc == "0x02000000"
+        assert ilx.instruction.contains("0x00001c19") || ilx.instruction.contains("0x5ef0")
+        assert ilx.explanation.contains("Illegal instruction")
+
+        // 6. Unknown instruction stop.
+        let _b: OpenResult = op_open(root, s5_open_opts(bad, "b", true, 0x02000000u32))?
+        let br: RunOpResult = op_run(root, s5_run_opts("b", RunCond.Fault, "fault", 5u64))?
+        assert br.stopped == "unknown_instruction"
+        let bx: ExplainResult = op_explain(root, s5_simple("b"))?
+        assert bx.cause == "unknown_instruction"
+        assert bx.addr == "0x02000000"
+        assert bx.instruction.contains("04 00")
+        assert bx.explanation.contains("Unknown instruction")
+        assert bx.explanation.contains("raw bytes")
+
+        // 7. Emulator gap.
+        let _g: OpenResult = op_open(root, s5_open_opts(gap, "g", true, 0x02000000u32))?
+        let gr: RunOpResult = op_run(root, s5_run_opts("g", RunCond.Fault, "fault", 5u64))?
+        assert gr.stopped == "unimplemented"
+        let gx: ExplainResult = op_explain(root, s5_simple("g"))?
+        assert gx.cause == "emulator_gap"
+        assert gx.form == "mul.mem2.hh.i.u"
+        assert gx.explanation.contains("Emulator gap")
+        assert gx.explanation.contains("mul.mem2.hh.i.u")
+        assert gx.explanation.contains("emulator limitation")
+
+        // 8. Watchdog reset with recent rewind history.
+        let _w: OpenResult = op_open(root, s5_open_opts(loop_bin, "w", true, 0x02000000u32))?
+        let wd: SessionData = load_session_data(root, "w")?
+        let wp: u8 = wd.state.profile
+        let mut_wm: Machine = wd.state.machine
+        mut_wm.bus.chip.cycles = 40u64
+        mut_wm.bus.chip.resets = 1u32
+        mut_wm.bus.chip.reset_cause = chip.P33_RST_WDT
+        mut_wm.cpu.pc = 0x02000000u32
+        s5_resave(root, "w", move mut_wm, "watchdog_reset", wp, halt_code_for_stopped("watchdog_reset"), 0x02000000u32)?
+        let wx: ExplainResult = op_explain(root, s5_simple("w"))?
+        assert wx.stopped == "watchdog_reset"
+        assert wx.cause == "watchdog_reset"
+        assert wx.explanation.contains("Watchdog reset")
+        assert wx.explanation.contains("P33 watchdog")
+        let mut_has_reset: bool = false
+        let mut_has_history: bool = false
+        let wi: u64 = 0u64
+        while wi < wx.evidence.len() {
+            let e: str = wx.evidence[wi]
+            if e.contains("reset: cause=0x04") && e.contains("wdt=true") {
+                mut_has_reset = true
+            }
+            if e.contains("recent history:") {
+                mut_has_history = true
+            }
+            wi += 1u64
+        }
+        assert mut_has_reset
+        assert mut_has_history
+
+        // 9. Audio dropout with count/cycle/half.
+        let _a: OpenResult = op_open(root, s5_open_opts(loop_bin, "a", true, 0x02000000u32))?
+        let ad: SessionData = load_session_data(root, "a")?
+        let ap: u8 = ad.state.profile
+        let mut_am: Machine = ad.state.machine
+        mut_am.bus.board.audio.dropouts = 3u64
+        mut_am.bus.board.audio.halves = 10u64
+        mut_am.bus.board.audio.last_half_cycle = 12345u64
+        mut_am.bus.board.audio.next_slot = 1u8
+        mut_am.bus.board.audio.marks[1].valid = true
+        mut_am.bus.board.audio.marks[1].addr = 0x01C02000u32
+        s5_resave(root, "a", move mut_am, "dropout", ap, HALT_RUNNING, 0x02000000u32)?
+        let ax: ExplainResult = op_explain(root, s5_simple("a"))?
+        assert ax.cause == "audio_dropout"
+        assert ax.explanation.contains("Audio dropout")
+        assert ax.explanation.contains("dropouts=3") || ax.explanation.contains("3 half-buffer")
+        assert ax.explanation.contains("12345")
+        let mut_has_audio: bool = false
+        let ai: u64 = 0u64
+        while ai < ax.evidence.len() {
+            let e: str = ax.evidence[ai]
+            if e.contains("dropouts=3") && e.contains("last_half_cycle=12345") && e.contains("next_slot=1") {
+                mut_has_audio = true
+            }
+            ai += 1u64
+        }
+        assert mut_has_audio
+
+        // 10. No-fault limit still explains plainly and mentions the stop.
+        let _l: OpenResult = op_open(root, s5_open_opts(loop_bin, "l", true, 0x02000000u32))?
+        let _lr: RunOpResult = op_run(root, s5_run_opts("l", RunCond.Limit, "limit", 7u64))?
+        let lx: ExplainResult = op_explain(root, s5_simple("l"))?
+        assert lx.stopped == "limit_guest"
+        assert lx.cause == "no_fault"
+        assert lx.explanation.contains("No fault")
+        assert lx.explanation.contains("limit_guest")
+        assert lx.summary.contains("limit_guest")
+        assert lx.disasm.contains("goto -4")
+    }
+}

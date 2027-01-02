@@ -260,7 +260,7 @@ test "agent argument parsers teach bad input" {
         _ => { assert false }
     }
     match parse_step_args(["--back"]) {
-        StepParse.Usage { message } => { assert message.contains("not supported yet") }
+        StepParse.Usage { message } => { assert message.contains("step --back") }
         _ => { assert false }
     }
     match parse_step_args(["--count", "0"]) {
@@ -807,14 +807,15 @@ test "session errors state rejection locks and close" {
             }
         }
 
-        // ELF is an explicit emulator gap.
+        // ELF magic is recognized; a truncated ELF is a clear firmware error.
         let elf: str = at_path(t.path(), "app.elf")
         write_hex_file(elf, "7f454c46")?
         match try { op_open(root, open_opts(elf, "elfs", false, 0u32))? } {
             .Ok(_) => { assert false }
             .Err(e) => {
-                assert e.code() == 3u8
-                assert e.message().contains("ELF firmware loading is not supported yet")
+                assert e.code() == 1u8
+                assert e.message().contains("invalid ELF firmware")
+                assert e.message().contains("too short")
             }
         }
         match try { op_open(root, open_opts(at_path(t.path(), "nope.bin"), "nofile", true, 0x02000000u32))? } {

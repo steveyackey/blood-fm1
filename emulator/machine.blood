@@ -181,10 +181,16 @@ fn watch_note(mut b: MachineBus, is_write: bool, addr: u32, width: u8, value: u3
         return
     }
     let aligned: u32 = watch_effective(addr, width)
+    let a0: u64 = addr.to_u64()
+    let a1: u64 = a0 + width.to_u64()
     let i: u64 = 0u64
     while i < b.watches.len() {
         let w: Watch = b.watches[i]
-        if w.is_write == is_write && (w.addr == addr || w.addr == aligned) {
+        // "who_wrote" watches any write whose byte range covers the target
+        // address (including a target inside an aligned 2/4-byte access).
+        let range_hit: bool = w.kind == "who_wrote" && is_write
+            && w.addr.to_u64() >= a0 && w.addr.to_u64() < a1
+        if w.is_write == is_write && (w.addr == addr || w.addr == aligned || range_hit) {
             b.hit = WatchHit {
                 found: true,
                 id: w.id,

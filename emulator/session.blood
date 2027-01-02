@@ -73,6 +73,23 @@ pub struct SessionMeta {
     pub next_breakpoint_id: u64
     pub last_stopped: str
     pub last_screen_hash: str
+    pub symbols: Vec<ElfSymbol>
+}
+
+// Legacy session.json before step 5 had no `symbols` field. Decode it when
+// the main struct fails so existing sessions keep working.
+@derive(std.Json)
+struct SessionMetaLegacy {
+    session: str
+    emulator: str
+    state_version: u64
+    firmware: FirmwareInfo
+    profile: str
+    options: SessionOptions
+    breakpoints: Vec<Breakpoint>
+    next_breakpoint_id: u64
+    last_stopped: str
+    last_screen_hash: str
 }
 
 pub struct SessionData {
@@ -270,8 +287,8 @@ pub fn lock_session(dir: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { Op
 
 pub fn reset_session_dir(dir: str) needs { std.sys.Fs } fails { OpError } {
     fs_make_dir_all(dir, "session directory")?
-    let names: [str; 5] = ["session.json", "state.bin", "log", "snapshots", "out"]
-    for i in 0..5u64 {
+    let names: [str; 6] = ["session.json", "state.bin", "log", "snapshots", "rewind", "out"]
+    for i in 0..6u64 {
         fs_remove_tree_if_exists(sjoin(dir, names[i]))?
     }
 }
@@ -283,7 +300,7 @@ pub fn load_session_data(root: str, name: str) -> SessionData needs { std.sys.Fs
     let meta_text: str = try { std.Vec.to_str(meta_bytes)? } catch { e => {
         fail OpError.Fail { code: 2u8, message: "session '$name': session.json is not valid UTF-8: $e" }
     } }
-    let meta: SessionMeta = try { std.json.decode<SessionMeta>(meta_text)? } catch { e => {
+    let meta: SessionMeta = try { decode_session_meta(meta_text)? } catch { e => {
         fail OpError.Fail { code: 2u8, message: "session '$name': cannot parse session.json: $e" }
     } }
     if meta.emulator != EMULATOR_VERSION {
@@ -324,6 +341,32 @@ pub fn load_session_data(root: str, name: str) -> SessionData needs { std.sys.Fs
         meta: meta,
         state: st,
         state_raw: state_raw,
+    }
+}
+
+fn decode_session_meta(text: str) -> SessionMeta fails { std.json.Bad } {
+    let parsed: Result<SessionMeta, std.json.Bad> = try { std.json.decode<SessionMeta>(text)? }
+    match parsed {
+        .Ok(meta) => meta,
+        .Err(e) => {
+            let legacy: Result<SessionMetaLegacy, std.json.Bad> = try { std.json.decode<SessionMetaLegacy>(text)? }
+            match legacy {
+                .Ok(old) => SessionMeta {
+                    session: old.session,
+                    emulator: old.emulator,
+                    state_version: old.state_version,
+                    firmware: old.firmware,
+                    profile: old.profile,
+                    options: old.options,
+                    breakpoints: old.breakpoints,
+                    next_breakpoint_id: old.next_breakpoint_id,
+                    last_stopped: old.last_stopped,
+                    last_screen_hash: old.last_screen_hash,
+                    symbols: Vec.new<ElfSymbol>(),
+                },
+                .Err(_) => fail e,
+            }
+        }
     }
 }
 

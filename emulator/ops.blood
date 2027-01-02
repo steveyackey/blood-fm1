@@ -171,7 +171,8 @@ pub struct DisasmItem {
 }
 
 // One semantic unit (a pair is one item, with both halves in bytes/text).
-pub fn disasm_unit<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<DisasmItem> {
+// `symbols` formats the address as `0x02000170 <fw_entry+0x0>` when known.
+pub fn disasm_unit_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) -> Option<DisasmItem> {
     let parts: (u32, u32, u64) = cpu.fetch_window(mut bus, pc)
     let win: u64 = parts.2
     let dec: isa.Decoded = try { isa.decode_window(win)? } catch { isa.DecodeError { .. } => {
@@ -204,7 +205,7 @@ pub fn disasm_unit<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<DisasmItem> {
         i += 1u64
     }
     .Some(DisasmItem {
-        addr: hex32(pc),
+        addr: format_addr_sym(pc, symbols),
         length: total,
         bytes: hex_bytes(raw.view_of()),
         text: mut_text.clone(),
@@ -213,13 +214,18 @@ pub fn disasm_unit<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<DisasmItem> {
     })
 }
 
-fn disasm_sequence<B: cpu.Bus>(mut bus: B, start: u32, count: u64) -> (Vec<DisasmItem>, str) {
+pub fn disasm_unit<B: cpu.Bus>(mut bus: B, pc: u32) -> Option<DisasmItem> {
+    let empty = Vec.new<ElfSymbol>()
+    disasm_unit_sym(mut bus, pc, empty.view_of())
+}
+
+fn disasm_sequence_sym<B: cpu.Bus>(mut bus: B, start: u32, count: u64, symbols: [ElfSymbol]) -> (Vec<DisasmItem>, str) {
     let items = Vec.new<DisasmItem>()
     let addr: u32 = start
     let err: str = ""
     let k: u64 = 0u64
     while k < count {
-        match disasm_unit(mut bus, addr) {
+        match disasm_unit_sym(mut bus, addr, symbols) {
             .Some(item) => {
                 let item_len: u8 = item.length.to_u8()
                 items.push(item)
@@ -227,12 +233,17 @@ fn disasm_sequence<B: cpu.Bus>(mut bus: B, start: u32, count: u64) -> (Vec<Disas
                 k += 1u64
             }
             .None => {
-                err = "cannot decode instruction at ${hex32(addr)}"
+                err = "cannot decode instruction at ${format_addr_sym(addr, symbols)}"
                 break
             }
         }
     }
     (items, err)
+}
+
+fn disasm_sequence<B: cpu.Bus>(mut bus: B, start: u32, count: u64) -> (Vec<DisasmItem>, str) {
+    let empty = Vec.new<ElfSymbol>()
+    disasm_sequence_sym(mut bus, start, count, empty.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -506,6 +517,8 @@ pub struct AudioResult {
 pub struct ExplainResult {
     pub session: str,
     pub stopped: str,
+    pub cause: str,
+    pub explanation: str,
     pub pc: str,
     pub cycle: u64,
     pub ms: f64,
@@ -514,6 +527,14 @@ pub struct ExplainResult {
     pub next: Vec<str>,
     pub profile: str,
     pub state_hash: str,
+    @std.Json(omit_empty) pub addr: str,
+    @std.Json(omit_empty) pub disasm: str,
+    @std.Json(omit_empty) pub form: str,
+    @std.Json(omit_empty) pub value: str,
+    pub width: u64,
+    @std.Json(omit_empty) pub culprit_pc: str,
+    @std.Json(omit_empty) pub reported_pc: str,
+    @std.Json(omit_empty) pub instruction: str,
 }
 
 // ---------------------------------------------------------------------------
@@ -845,7 +866,7 @@ pub fn parse_step_args(args: [str]) -> StepParse {
         } else if a == "--out" {
             out = true
         } else if a == "--back" || a.starts_with("--back=") {
-            return StepParse.Usage { message: "--back is not supported yet (rewind arrives in step 5); use run or step forward" }
+            return StepParse.Usage { message: "--back runs with the step command: use 'fm1 step --back [--count N]' (not the MCP step tool)" }
         } else if a == "--session" || a.starts_with("--session=") {
             let v: str = ""
             if a == "--session" {
@@ -1650,12 +1671,12 @@ pub fn pending_exception_info_op(e: cpu.PendingException) -> ExceptionInfo {
     }
 }
 
-fn state_next_disasm<B: cpu.Bus>(mut bus: B, pc: u32) -> Vec<DisasmItem> {
+fn state_next_disasm_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) -> Vec<DisasmItem> {
     let items = Vec.new<DisasmItem>()
     let cur: u32 = pc
     let k: u64 = 0u64
     while k < STATE_DISASM_COUNT {
-        match disasm_unit(mut bus, cur) {
+        match disasm_unit_sym(mut bus, cur, symbols) {
             .Some(it) => {
                 let l: u8 = it.length.to_u8()
                 items.push(it)
@@ -1670,15 +1691,25 @@ fn state_next_disasm<B: cpu.Bus>(mut bus: B, pc: u32) -> Vec<DisasmItem> {
     items
 }
 
+fn state_next_disasm<B: cpu.Bus>(mut bus: B, pc: u32) -> Vec<DisasmItem> {
+    let empty = Vec.new<ElfSymbol>()
+    state_next_disasm_sym(mut bus, pc, empty.view_of())
+}
+
 pub fn format_disasm_item(it: DisasmItem) -> str {
     "${it.addr}: ${it.bytes}  ${it.text}"
 }
 
-fn next_disasm_at<B: cpu.Bus>(mut bus: B, pc: u32) -> (str, str) {
-    match disasm_unit(mut bus, pc) {
+fn next_disasm_at_sym<B: cpu.Bus>(mut bus: B, pc: u32, symbols: [ElfSymbol]) -> (str, str) {
+    match disasm_unit_sym(mut bus, pc, symbols) {
         .Some(it) => (format_disasm_item(it), it.form.clone())
-        .None => ("${hex32(pc)}: <undecodable>".clone(), ""),
+        .None => ("${format_addr_sym(pc, symbols)}: <undecodable>".clone(), ""),
     }
+}
+
+fn next_disasm_at<B: cpu.Bus>(mut bus: B, pc: u32) -> (str, str) {
+    let empty = Vec.new<ElfSymbol>()
+    next_disasm_at_sym(mut bus, pc, empty.view_of())
 }
 
 // ---------------------------------------------------------------------------
@@ -1960,41 +1991,60 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
     defer std.sys.Fs.Lock.release(move lock)
 
     let file_bytes: Vec<u8> = fs_read(opts.firmware, "firmware")?
-    let kind: str = if opts.raw { "raw" } else if looks_like_elf_op(opts.firmware, file_bytes.view_of()) { "elf" } else if opts.firmware.ends_with(".fwsc") { "fwsc" } else { "" }
-    if kind == "elf" {
-        fail OpError.Fail {
-            code: 3u8,
-            message: "ELF firmware loading is not supported yet (step 5 adds ELF32/DWARF); use a .fwsc package or --raw --entry HEX",
-        }
+    let magic_elf: bool = file_bytes.len() >= 4u64 && file_bytes[0] == 0x7Fu8 && file_bytes[1] == 69u8 && file_bytes[2] == 76u8 && file_bytes[3] == 70u8
+    let kind: str = if opts.raw {
+        "raw"
+    } else if magic_elf || opts.firmware.ends_with(".elf") || opts.firmware.ends_with(".elf32") {
+        "elf"
+    } else if opts.firmware.ends_with(".fwsc") {
+        "fwsc"
+    } else {
+        ""
     }
     if kind.is_empty() {
         fail OpError.Fail {
             code: 2u8,
-            message: "cannot tell the file kind of '${opts.firmware}': expected a .fwsc package or .elf, or pass --raw --entry HEX",
+            message: "cannot tell the file kind of '${opts.firmware}': expected a .fwsc package, an ELF32 .elf by magic, or pass --raw --entry HEX",
         }
     }
-    let m: Machine = Machine.new(cpu.Cpu.boot_recorded(0u8, 0u32), chip.Chip.new(), board.Board.new())
+    let symbols: Vec<ElfSymbol> = Vec.new<ElfSymbol>()
+    let mut_m: Machine = Machine.new(cpu.Cpu.boot_recorded(0u8, 0u32), chip.Chip.new(), board.Board.new())
     if opts.raw {
         let raw_entry: u32 = if opts.has_entry { opts.entry } else { RAW_DEFAULT_ENTRY }
-        m = try { Machine.from_raw(file_bytes.view_of(), raw_entry)? } catch { e => {
+        mut_m = try { Machine.from_raw(file_bytes.view_of(), raw_entry)? } catch { e => {
             fail OpError.Fail { code: 2u8, message: "${e.message()}; use --entry with an address in RAM (0x01C00000..0x01C80000) or XIP (0x02000000..0x02100000)" }
         } }
+    } else if kind == "elf" {
+        let elf_load: ElfLoad = try { machine_from_elf(file_bytes.view_of())? } catch { e => {
+            fail OpError.Fail { code: 1u8, message: "invalid ELF firmware '${opts.firmware}': ${e.message()}" }
+        } }
+        mut_m = elf_load.machine
+        let si: u64 = 0u64
+        while si < elf_load.symbols.len() {
+            symbols.push(elf_load.symbols[si].clone())
+            si += 1u64
+        }
+        if opts.has_entry {
+            mut_m.entry = opts.entry
+            mut_m.cpu = cpu.Cpu.boot_recorded(0u8, opts.entry)
+        }
     } else {
-        m = try { Machine.from_fwsc(file_bytes.view_of())? } catch { e => {
+        mut_m = try { Machine.from_fwsc(file_bytes.view_of())? } catch { e => {
             fail OpError.Fail { code: 1u8, message: "invalid .fwsc package '${opts.firmware}': $e" }
         } }
         if opts.has_entry {
-            m.entry = opts.entry
-            m.cpu = cpu.Cpu.boot_recorded(0u8, opts.entry)
+            mut_m.entry = opts.entry
+            mut_m.cpu = cpu.Cpu.boot_recorded(0u8, opts.entry)
         }
     }
-    let entry: u32 = m.cpu.pc
+    let entry: u32 = mut_m.cpu.pc
+    let insn0: u64 = mut_m.cpu.insn_count
     let fw_hash: str = sha256_hex(file_bytes.view_of())
     let fw_len: u64 = file_bytes.len()
 
     reset_session_dir(dir)?
     let st: MachineState = MachineState {
-        machine: m,
+        machine: mut_m,
         profile: profile_id(opts.profile),
         halt_code: HALT_RUNNING,
         halt_pc: entry,
@@ -2019,9 +2069,11 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
         next_breakpoint_id: 1u64,
         last_stopped: "running",
         last_screen_hash: "",
+        symbols: symbols,
     }
     save_meta(root, name, meta)?
-    let line: str = log_line(0u64, "open", "firmware=${opts.firmware} kind=${kind} entry=${hex32(entry)} profile=${opts.profile}")
+    let _ring: RingMeta = ring_record(root, name, bytes.view_of(), 0u64, insn0, entry, hash.clone(), "initial", "open", REWIND_MAX_ENTRIES)?
+    let line: str = log_line(0u64, "open", "firmware=${opts.firmware} kind=${kind} entry=${hex32(entry)} profile=${opts.profile} symbols=${meta.symbols.len()} rewind=initial")
     append_log(root, name, line)?
 
     let next = Vec.new<str>()
@@ -2037,7 +2089,7 @@ pub fn op_open(root: str, opts: OpenOptions) -> OpenResult needs { std.sys.Fs } 
         entry: hex32(entry),
         profile: opts.profile.clone(),
         core: 0u64,
-        pc: hex32(entry),
+        pc: format_addr_sym(entry, meta.symbols.view_of()),
         cycle: 0u64,
         ms: 0.0,
         state_hash: hash.clone(),
@@ -2116,6 +2168,12 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     let meta: SessionMeta = data.meta
     let m: Machine = data.state.machine
     let profile: u8 = data.state.profile
+    let pre_raw: Vec<u8> = data.state_raw
+    let pre_hash: str = state_bytes_hash(pre_raw.view_of())
+    let pre_cycle: u64 = m.cycle()
+    let pre_insn: u64 = m.cpu.insn_count
+    let pre_pc: u32 = m.cpu.pc
+    let _pre_ring: RingMeta = ring_record_current(root, name, pre_raw.view_of(), pre_cycle, pre_insn, pre_pc, pre_hash, "command", "pre-run")?
 
     let has_s: bool = opts.steps.is_some()
     let has_m: bool = opts.ms.is_some()
@@ -2164,9 +2222,10 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     let lr: RunLoopResult = run_loop(mut m, mut cache, meta.breakpoints, opts.cond, limit_steps, unknown_start)
     let stopped: str = lr.stopped.clone()
     let pc_u32: u32 = m.cpu.pc
-    let pc_str: str = hex32(pc_u32)
+    let pc_str: str = format_addr_sym(pc_u32, meta.symbols.view_of())
     let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
+    let post_insn: u64 = m.cpu.insn_count
     let unknown_count: u64 = m.unknown_count()
     let unknown_first_str: str = m.unknown_first()
     let hit_addr: str = lr.bp_addr.clone()
@@ -2206,7 +2265,8 @@ pub fn op_run(root: str, opts: RunOpOptions) -> RunOpResult needs { std.sys.Fs }
     save_state(root, name, bytes.view_of())?
     meta.last_stopped = stopped.clone()
     save_meta(root, name, meta)?
-    let detail: str = "until=${opts.cond_text} steps=${lr.steps} stopped=${stopped}"
+    let _ring: RingMeta = ring_record_current(root, name, bytes.view_of(), cycle, post_insn, pc_u32, hash.clone(), "command", "run")?
+    let detail: str = "until=${opts.cond_text} steps=${lr.steps} stopped=${stopped} rewind_seq=${_ring.next_seq - 1u64}"
     let line: str = log_line(cycle, "run", detail)
     append_log(root, name, line)?
 
@@ -2269,6 +2329,12 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     let meta: SessionMeta = data.meta
     let m: Machine = data.state.machine
     let profile: u8 = data.state.profile
+    let st_pre_raw: Vec<u8> = data.state_raw
+    let st_pre_hash: str = state_bytes_hash(st_pre_raw.view_of())
+    let st_pre_cycle: u64 = m.cycle()
+    let st_pre_insn: u64 = m.cpu.insn_count
+    let st_pre_pc: u32 = m.cpu.pc
+    let _st_pre_ring: RingMeta = ring_record_current(root, name, st_pre_raw.view_of(), st_pre_cycle, st_pre_insn, st_pre_pc, st_pre_hash, "command", "pre-step")?
 
     let from_pc_u32: u32 = m.cpu.pc
     let cache: cpu.DecodeCache = cpu.DecodeCache.new()
@@ -2413,12 +2479,12 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     let steps: u64 = units
     let retired: u64 = m.cpu.insn_count
     let pc_u32: u32 = m.cpu.pc
-    let pc_str: str = hex32(pc_u32)
+    let pc_str: str = format_addr_sym(pc_u32, meta.symbols.view_of())
     let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
     let unknown_count: u64 = m.unknown_count()
     let unknown_first_str: str = m.unknown_first()
-    let nd: (str, str) = next_disasm_at(mut m.bus, pc_u32)
+    let nd: (str, str) = next_disasm_at_sym(mut m.bus, pc_u32, meta.symbols.view_of())
     let local_summary: str = if stopped == "complete" {
         "Stepped $steps unit(s) to $pc_str."
     } else {
@@ -2436,7 +2502,8 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
     save_state(root, name, bytes.view_of())?
     meta.last_stopped = stopped.clone()
     save_meta(root, name, meta)?
-    let detail: str = "count=${opts.count} over=${opts.over} out=${opts.out} steps=$steps retired=$retired stopped=${stopped}"
+    let _step_ring: RingMeta = ring_record_current(root, name, bytes.view_of(), cycle, retired, pc_u32, hash.clone(), "command", "step")?
+    let detail: str = "count=${opts.count} over=${opts.over} out=${opts.out} steps=$steps retired=$retired stopped=${stopped} rewind_seq=${_step_ring.next_seq - 1u64}"
     let line: str = log_line(cycle, "step", detail)
     append_log(root, name, line)?
 
@@ -2447,7 +2514,7 @@ pub fn op_step(root: str, opts: StepOptions) -> StepOpResult needs { std.sys.Fs 
         stopped: stopped,
         summary: local_summary,
         core: 0u64,
-        from_pc: hex32(from_pc_u32),
+        from_pc: format_addr_sym(from_pc_u32, meta.symbols.view_of()),
         pc: pc_str,
         steps: steps,
         requested: opts.count,
@@ -2520,9 +2587,9 @@ pub fn op_state(root: str, opts: SimpleOptions) -> StateOpResult needs { std.sys
     let raw: Vec<u8> = data.state_raw
 
     let hash: str = state_bytes_hash(raw.view_of())
-    let pc_str: str = hex32(core.pc)
+    let pc_str: str = format_addr_sym(core.pc, meta.symbols.view_of())
     let cycle: u64 = m.cycle()
-    let next_disasm: Vec<DisasmItem> = state_next_disasm(mut m.bus, core.pc)
+    let next_disasm: Vec<DisasmItem> = state_next_disasm_sym(mut m.bus, core.pc, meta.symbols.view_of())
     let pinfo: (Vec<PendingExceptionInfo>, u64) = pending_info_list(core.exceptions.view_of())
     let pending: Vec<PendingExceptionInfo> = pinfo.0
     let pending_omitted: u64 = pinfo.1
@@ -2766,6 +2833,7 @@ pub fn op_memory(root: str, opts: MemoryOptions) -> MemoryOpResult needs { std.s
             i += 1u64
         }
         let pc_u32: u32 = m.cpu.pc
+        let mem_insn: u64 = m.cpu.insn_count
         let new_state: MachineState = MachineState {
             machine: m,
             profile: profile,
@@ -2776,6 +2844,7 @@ pub fn op_memory(root: str, opts: MemoryOptions) -> MemoryOpResult needs { std.s
         let hash: str = state_bytes_hash(bytes.view_of())
         save_state(root, name, bytes.view_of())?
         save_meta(root, name, meta)?
+        let _mem_ring: RingMeta = ring_record_current(root, name, bytes.view_of(), cycle, mem_insn, pc_u32, hash.clone(), "command", "memory write")?
         let line: str = log_line(cycle, "memory", "write addr=${hex32(waddr)} bytes=${hex_bytes(payload.view_of())}")
         append_log(root, name, line)?
         let next = Vec.new<str>()
@@ -2880,7 +2949,7 @@ pub fn op_disassemble(root: str, opts: DisassembleOptions) -> DisassembleOpResul
             message: "cannot disassemble at ${hex32(at)}: address is outside RAM ${hex32(c.ram_base)}..${hex32(ram_end)} and XIP ${hex32(c.xip_base)}..${hex32(xip_end)}",
         }
     }
-    let seq: (Vec<DisasmItem>, str) = disasm_sequence(mut m.bus, at, opts.count)
+    let seq: (Vec<DisasmItem>, str) = disasm_sequence_sym(mut m.bus, at, opts.count, meta.symbols.view_of())
     let note: str = if opts.count_given > DISASM_MAX_COUNT {
         "count ${opts.count_given} capped to ${DISASM_MAX_COUNT}".clone()
     } else {
@@ -2899,7 +2968,7 @@ pub fn op_disassemble(root: str, opts: DisassembleOptions) -> DisassembleOpResul
     next.push("run --until pc=${hex32(at)}".clone())
     DisassembleOpResult {
         session: name.clone(),
-        at: hex32(at),
+        at: format_addr_sym(at, meta.symbols.view_of()),
         count: opts.count,
         items: seq.0,
         note: note,
@@ -3635,6 +3704,7 @@ pub fn op_input(root: str, opts: InputOptions) -> InputResult needs { std.sys.Fs
     let new_applied: u64 = if applied_n > 0u64 { applied_n } else { 0u64 }
     let pc_now: u32 = m.cpu.pc
     let cycle_now: u64 = m.cycle()
+    let in_insn: u64 = m.cpu.insn_count
     let new_state: MachineState = MachineState {
         machine: m,
         profile: profile,
@@ -3645,6 +3715,7 @@ pub fn op_input(root: str, opts: InputOptions) -> InputResult needs { std.sys.Fs
     let hash: str = state_bytes_hash(bytes.view_of())
     save_state(root, name, bytes.view_of())?
     save_meta(root, name, meta)?
+    let _in_ring: RingMeta = ring_record_current(root, name, bytes.view_of(), cycle_now, in_insn, pc_now, hash.clone(), "command", "input")?
     let cycle: u64 = cycle_now
     let ms: f64 = cycle.to_f64() / 240000.0
     let next = Vec.new<str>()
@@ -3764,6 +3835,7 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
     let meta: SessionMeta = data.meta
     let m: Machine = data.state.machine
     let raw: Vec<u8> = data.state_raw
+    let symbols: [ElfSymbol] = meta.symbols.view_of()
     let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
     let stopped: str = if !meta.last_stopped.is_empty() {
@@ -3779,70 +3851,358 @@ pub fn op_explain(root: str, opts: SimpleOptions) -> ExplainResult needs { std.s
     } else {
         "limit_guest"
     }
+    let pc_fmt: str = format_addr_sym(m.cpu.pc, symbols)
+    let halt_pc_fmt: str = format_addr_sym(data.state.halt_pc, symbols)
     let evidence = Vec.new<str>()
-    evidence.push("pc=${hex32(m.cpu.pc)} cycle=$cycle (${ms} ms) halt_code=${data.state.halt_code}".clone())
-    evidence.push("unknown_accesses=${m.unknown_count()}".clone())
-    if m.unknown_count() > 0u64 {
-        evidence.push("first unknown access: ${m.unknown_first()}".clone())
-    }
-    evidence.push("irq_count=${m.irq_count} last_irq=${m.last_irq} resets=${m.bus.chip.resets}".clone())
+    evidence.push("pc=$pc_fmt cycle=$cycle (${ms} ms) halt_code=${data.state.halt_code} stopped=$stopped".clone())
+    evidence.push("unknown_accesses=${m.unknown_count()} irq_count=${m.irq_count} last_irq=${m.last_irq} resets=${m.bus.chip.resets} reset_cause=${m.bus.chip.reset_cause}".clone())
     evidence.push("screen_hash=0x${hex_width(m.screen_hash(), 16u64)} display_on=${m.bus.board.screen.display_on} lit=${m.display_lit()}".clone())
-    evidence.push("audio_peak=${m.bus.board.audio.peak.to_f64() / 8388608.0} dropouts=${m.bus.board.audio.dropouts} halves=${m.bus.board.audio.halves}".clone())
+    evidence.push("audio_peak=${m.bus.board.audio.peak.to_f64() / 8388608.0} dropouts=${m.bus.board.audio.dropouts} halves=${m.bus.board.audio.halves} last_half_cycle=${m.bus.board.audio.last_half_cycle}".clone())
     if m.cpu.exceptions.len() > 0u64 {
         let e: cpu.PendingException = m.cpu.exceptions[0]
-        evidence.push("pending exception: ${exception_name(e.kind)} ${exception_reason(e)}".clone())
+        evidence.push("pending exception: ${exception_name(e.kind)} due_insn=${e.due_insn} culprit=${format_addr_sym(e.pc, symbols)} ${exception_reason(e)}".clone())
     }
-    let summary: str = if stopped == "fault" {
-        if m.unknown_count() > 0u64 {
-            "Machine faulted: ${m.unknown_first()} at pc ${hex32(m.cpu.pc)}."
-        } else {
-            "Machine faulted at pc ${hex32(m.cpu.pc)} (halt_pc ${hex32(data.state.halt_pc)}). Inspect state, disassemble and exceptions."
+
+    let cause: str = "none"
+    let explanation: str = ""
+    let summary: str = ""
+    let addr_s: str = ""
+    let disasm_s: str = ""
+    let form_s: str = ""
+    let value_s: str = ""
+    let width_v: u64 = 0u64
+    let culprit_s: str = ""
+    let reported_s: str = ""
+    let instruction_s: str = ""
+    let next = Vec.new<str>()
+
+    // Find pending / raised exception evidence.
+    let pend_kind: u8 = 0u8
+    let pend_idx: u64 = 0u64
+    let pi: u64 = 0u64
+    while pi < m.cpu.exceptions.len() {
+        if m.cpu.exceptions[pi].kind == cpu.EXC_MISALIGNED_16 || m.cpu.exceptions[pi].kind == cpu.EXC_MISALIGNED_32
+            || m.cpu.exceptions[pi].kind == cpu.EXC_DIV_ZERO || m.cpu.exceptions[pi].kind == cpu.EXC_FPU
+            || m.cpu.exceptions[pi].kind == cpu.EXC_ILLEGAL {
+            if pend_kind == 0u8 || pi == 0u64 {
+                pend_kind = m.cpu.exceptions[pi].kind
+                pend_idx = pi
+            }
+            break
         }
-    } else if stopped == "watchdog_reset" {
-        "Machine reset by the chip (last reset cause ${m.bus.chip.reset_cause}, resets=${m.bus.chip.resets}) at pc ${hex32(m.cpu.pc)}."
-    } else if stopped == "unknown_instruction" {
-        "Stopped on an unknown instruction at pc ${hex32(data.state.halt_pc)}."
-    } else if stopped == "unimplemented" {
-        "Stopped on an emulator gap (unimplemented instruction form) at pc ${hex32(data.state.halt_pc)}."
-    } else {
-        "Last stop was '$stopped' at pc ${hex32(m.cpu.pc)}; no fault is recorded."
+        pi += 1u64
     }
+    let raised_n: u64 = m.bus.chip.raised.len()
+    let last_raised_cause: u32 = if raised_n > 0u64 { m.bus.chip.raised[raised_n - 1u64].cause } else { 0u32 }
+    let last_raised_culprit: u32 = if raised_n > 0u64 { m.bus.chip.raised[raised_n - 1u64].culprit_pc } else { 0u32 }
+    let last_raised_reported: u32 = if raised_n > 0u64 { m.bus.chip.raised[raised_n - 1u64].reported_pc } else { 0u32 }
+
+    let unk_n: u64 = m.bus.chip.unknown.len()
+    let is_unknown_stop: bool = stopped == "fault" && m.unknown_count() > 0u64 && unk_n > 0u64
+    if is_unknown_stop {
+        let u: chip.UnknownAccess = m.bus.chip.unknown[unk_n - 1u64]
+        let upc_fmt: str = format_addr_sym(u.pc, symbols)
+        let d: (str, str) = disasm_at_sym(mut m, u.pc, symbols)
+        addr_s = hex32(u.addr)
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        width_v = u.width.to_u64()
+        value_s = hex_by_width(u.value, width_v)
+        let is_flash: bool = m.is_flash_window_write(u)
+        if is_flash {
+            cause = "flash_window_write"
+            explanation = "Write to the flash window: pc $upc_fmt wrote ${u.width} byte(s) value $value_s to $addr_s, but the XIP flash window (0x02000000..0x02100000) is read-only through the CPU. Change flash through SPI0 flash commands instead of a store."
+            summary = "Flash window write at $upc_fmt: wrote ${u.width} byte(s) $value_s to $addr_s."
+            evidence.push("access: write width=${u.width} value=$value_s addr=$addr_s pc=$upc_fmt".clone())
+            evidence.push("instruction at culprit: ${d.0} [${d.1}]".clone())
+            next.push("disassemble --at ${format_addr_sym(u.pc, symbols)}".clone())
+            next.push("state")
+            next.push("memory --addr $addr_s --len 4".clone())
+        } else {
+            cause = if u.write { "unmapped_memory_write" } else { "unmapped_memory_read" }
+            let verb: str = if u.write { "wrote" } else { "read" }
+            explanation = "Unmapped memory $verb at pc $upc_fmt: the instruction accessed ${u.width} byte(s) at $addr_s (value $value_s). That address is not RAM, the XIP flash window, or a mapped device."
+            summary = "Unmapped memory ${if u.write { "write" } else { "read" }} at $upc_fmt: $addr_s (${u.width} byte(s), value $value_s)."
+            evidence.push("access: ${if u.write { "write" } else { "read" }} width=${u.width} value=$value_s addr=$addr_s pc=$upc_fmt".clone())
+            evidence.push("instruction at culprit: ${d.0} [${d.1}]".clone())
+            next.push("disassemble --at ${format_addr_sym(u.pc, symbols)}".clone())
+            next.push("state")
+            next.push("memory --addr $addr_s --len 4".clone())
+            if u.write {
+                next.push("who_wrote --addr $addr_s".clone())
+            }
+        }
+    } else if pend_kind == cpu.EXC_MISALIGNED_16 || pend_kind == cpu.EXC_MISALIGNED_32
+        || (pend_kind == 0u8 && (last_raised_cause & 1u32) != 0u32) {
+        let e: cpu.PendingException = if pend_kind != 0u8 {
+            m.cpu.exceptions[pend_idx]
+        } else {
+            cpu.PendingException { due_insn: 0u32, kind: cpu.EXC_MISALIGNED_32, addr: 0u32, value: 0u32, pc: last_raised_culprit }
+        }
+        let kind: u8 = if pend_kind != 0u8 { e.kind } else { cpu.EXC_MISALIGNED_32 }
+        let width_b: u64 = if kind == cpu.EXC_MISALIGNED_16 { 2u64 } else { 4u64 }
+        let bits: u64 = width_b * 8u64
+        let real_pc: u32 = if pend_kind != 0u8 { e.pc } else { last_raised_culprit }
+        let rep_pc: u32 = if (last_raised_cause & 1u32) != 0u32 { last_raised_reported } else { m.cpu.pc }
+        let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
+        cause = if kind == cpu.EXC_MISALIGNED_16 { "misaligned_16" } else { "misaligned_32" }
+        culprit_s = format_addr_sym(real_pc, symbols)
+        reported_s = format_addr_sym(rep_pc, symbols)
+        if pend_kind != 0u8 {
+            addr_s = hex32(e.addr)
+        }
+        let addr_disp: str = if addr_s.is_empty() { "an unknown address" } else { addr_s.clone() }
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        width_v = width_b
+        instruction_s = d.0.clone()
+        explanation = "Misaligned ${bits}-bit access: the real culprit is pc $culprit_s (${d.0} [${d.1}]), which accessed $addr_disp. The chip reports it about 7 instructions late at reported pc $reported_s; trace back to the culprit instruction rather than the reported pc."
+        summary = "Misaligned ${bits}-bit access by $culprit_s at $addr_disp (reported late at $reported_s)."
+        evidence.push("exception: ${exception_name(kind)} addr=$addr_disp width=$width_b culprit=$culprit_s".clone())
+        evidence.push("instruction at culprit: ${d.0} [${d.1}]".clone())
+        evidence.push("reported pc (delivered ~7 instructions late): $reported_s".clone())
+        if pend_kind != 0u8 {
+            evidence.push("pending exception due_insn=${e.due_insn} (insn_count=${m.cpu.insn_count})".clone())
+        }
+        next.push("disassemble --at ${format_addr_sym(real_pc, symbols)}".clone())
+        next.push("state")
+        if !addr_s.is_empty() {
+            next.push("memory --addr $addr_s --len 8".clone())
+        }
+    } else if pend_kind == cpu.EXC_DIV_ZERO || pend_kind == cpu.EXC_FPU || (last_raised_cause & 4u32) != 0u32 {
+        let e: cpu.PendingException = if pend_kind != 0u8 {
+            m.cpu.exceptions[pend_idx]
+        } else {
+            cpu.PendingException { due_insn: 0u32, kind: cpu.EXC_DIV_ZERO, addr: 0u32, value: 0u32, pc: last_raised_culprit }
+        }
+        let kind: u8 = if pend_kind != 0u8 { e.kind } else { cpu.EXC_DIV_ZERO }
+        let real_pc: u32 = e.pc
+        let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
+        culprit_s = format_addr_sym(real_pc, symbols)
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        instruction_s = d.0.clone()
+        if kind == cpu.EXC_FPU {
+            cause = "fpu_trap"
+            explanation = "Floating-point (FPU) trap at pc $culprit_s: the instruction '${d.0}' [${d.1}] raised an FPU exception. Check operands and the FPU trap enable; the trap fires a few instructions after the culprit."
+            summary = "FPU trap at $culprit_s (${d.1})."
+            evidence.push("exception: fpu-trap culprit=$culprit_s".clone())
+        } else {
+            cause = "divide_by_zero"
+            explanation = "Divide-by-zero trap at pc $culprit_s: the instruction '${d.0}' [${d.1}] divided by zero while EMU_CON bit 2 (trap on divide by zero) is set. Without that bit the result would be 0."
+            summary = "Divide-by-zero trap at $culprit_s (${d.1})."
+            evidence.push("exception: divide-by-zero culprit=$culprit_s".clone())
+        }
+        if !d.0.is_empty() {
+            evidence.push("instruction at culprit: ${d.0} [${d.1}]".clone())
+        }
+        if pend_kind != 0u8 {
+            evidence.push("pending exception due_insn=${e.due_insn} (insn_count=${m.cpu.insn_count})".clone())
+        }
+        next.push("disassemble --at $culprit_s".clone())
+        next.push("state")
+        next.push("step --count 1")
+    } else if stopped == "watchdog_reset" {
+        let reset_cause: u8 = m.bus.chip.reset_cause
+        cause = if reset_cause == chip.P33_RST_WDT { "watchdog_reset" } else { "chip_reset" }
+        let d_cur: (str, str) = disasm_at_sym(mut m, m.cpu.pc, symbols)
+        disasm_s = d_cur.0.clone()
+        form_s = d_cur.1.clone()
+        if reset_cause == chip.P33_RST_WDT {
+            explanation = "Watchdog reset: the P33 watchdog expired and reset the chip (reset cause 0x04 watchdog, resets=${m.bus.chip.resets}); the CPU restarted at $pc_fmt. Look at the loop that failed to feed the watchdog before the reset."
+        } else {
+            explanation = "Chip reset: the chip reset itself (reset cause ${hex_u8(reset_cause)}, resets=${m.bus.chip.resets}) and restarted at $pc_fmt."
+        }
+        summary = explanation.clone()
+        evidence.push("reset: cause=${hex_u8(reset_cause)} wdt=${reset_cause == chip.P33_RST_WDT} resets=${m.bus.chip.resets} restart_pc=$pc_fmt".clone())
+        // Recent pre-reset evidence from the rewind ring (read-only).
+        let ring: RingMeta = load_ring(root, name)?
+        let mut_prev: Option<RingEntry> = .None
+        let ri: u64 = 0u64
+        while ri < ring.entries.len() {
+            let e: RingEntry = ring.entries[ri].clone()
+            if e.cycle < cycle || (e.cycle == cycle && e.state_hash != state_bytes_hash(raw.view_of())) {
+                mut_prev = .Some(e)
+            }
+            ri += 1u64
+        }
+        match mut_prev {
+            .Some(pe) => {
+                let prev_pc: u32 = pe.pc.to_u32()
+                let pd: (str, str) = disasm_at_sym(mut m, prev_pc, symbols)
+                evidence.push("recent history: last retained snapshot cycle=${pe.cycle} instruction=${pe.insn_count} pc=${format_addr_sym(prev_pc, symbols)} (${pe.kind})".clone())
+                evidence.push("recent history instruction: ${pd.0} [${pd.1}]".clone())
+                culprit_s = format_addr_sym(prev_pc, symbols)
+                disasm_s = pd.0
+                form_s = pd.1
+            }
+            .None => {
+                evidence.push("recent history: no earlier retained snapshot; run/step commands record rewind snapshots")
+            }
+        }
+        next.push("state")
+        next.push("disassemble --at $pc_fmt".clone())
+        next.push("step --back --count 100")
+        next.push("snapshot --save before_wdt")
+    } else if stopped == "unknown_instruction" || stopped == "truncated" {
+        let stop_pc: u32 = data.state.halt_pc
+        let stop_pc_fmt: str = format_addr_sym(stop_pc, symbols)
+        let parts: (u32, u32, u64) = cpu.fetch_window(mut m.bus, stop_pc)
+        let lo: u32 = parts.0
+        let hi: u32 = parts.1
+        let raw_b = Vec.new<u8>()
+        raw_b.push((lo & 0xFFu32).to_u8())
+        raw_b.push(((lo >> 8u32) & 0xFFu32).to_u8())
+        raw_b.push(((lo >> 16u32) & 0xFFu32).to_u8())
+        raw_b.push(((lo >> 24u32) & 0xFFu32).to_u8())
+        raw_b.push((hi & 0xFFu32).to_u8())
+        raw_b.push(((hi >> 8u32) & 0xFFu32).to_u8())
+        let raw_s: str = hex_bytes(raw_b.view_of())
+        cause = if stopped == "unknown_instruction" { "unknown_instruction" } else { "truncated_instruction" }
+        addr_s = stop_pc_fmt.clone()
+        instruction_s = raw_s.clone()
+        if stopped == "unknown_instruction" {
+            explanation = "Unknown instruction at $stop_pc_fmt (raw bytes $raw_s): no pi32v2 instruction form matches these bytes. The CPU stopped without executing them; check for a bad branch target or code copied into RAM."
+        } else {
+            explanation = "Truncated instruction fetch at $stop_pc_fmt (raw bytes $raw_s): the 6-byte decode window ran past the end of mapped memory."
+        }
+        summary = explanation.clone()
+        evidence.push("opcode: at=$stop_pc_fmt raw=$raw_s".clone())
+        next.push("disassemble --at $stop_pc_fmt".clone())
+        next.push("state")
+        next.push("memory --addr ${hex32(stop_pc)} --len 8".clone())
+    } else if stopped == "unimplemented" {
+        let stop_pc: u32 = data.state.halt_pc
+        let stop_pc_fmt: str = format_addr_sym(stop_pc, symbols)
+        let d: (str, str) = disasm_at_sym(mut m, stop_pc, symbols)
+        cause = "emulator_gap"
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        instruction_s = d.0.clone()
+        addr_s = stop_pc_fmt.clone()
+        explanation = "Emulator gap: instruction form '${d.1}' at $stop_pc_fmt ('${d.0}') is known to the decoder but not implemented in this build. This is an emulator limitation, not necessarily a firmware bug; the instruction was not executed."
+        summary = explanation.clone()
+        evidence.push("gap: form=${d.1} at=$stop_pc_fmt".clone())
+        evidence.push("instruction: ${d.0}".clone())
+        next.push("disassemble --at $stop_pc_fmt".clone())
+        next.push("state")
+        next.push("step --back --count 1")
+    } else if pend_kind == cpu.EXC_ILLEGAL || (last_raised_cause & 2u32) != 0u32 {
+        let e: cpu.PendingException = if pend_kind != 0u8 {
+            m.cpu.exceptions[pend_idx]
+        } else {
+            cpu.PendingException { due_insn: 0u32, kind: cpu.EXC_ILLEGAL, addr: 0u32, value: 0u32, pc: last_raised_culprit }
+        }
+        let real_pc: u32 = e.pc
+        if real_pc == 0u32 && m.cpu.exceptions.len() == 0u64 && stopped == "fault" {
+            real_pc = data.state.halt_pc
+        }
+        let d: (str, str) = disasm_at_sym(mut m, real_pc, symbols)
+        let parts: (u32, u32, u64) = cpu.fetch_window(mut m.bus, real_pc)
+        let raw_s: str = hex32(parts.0)
+        cause = "illegal_instruction"
+        culprit_s = format_addr_sym(real_pc, symbols)
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        instruction_s = d.0.clone()
+        addr_s = culprit_s.clone()
+        instruction_s = raw_s.clone()
+        explanation = "Illegal instruction at $culprit_s (fetch word $raw_s, decoded '${d.0}' [${d.1}]): the CPU raised an illegal-instruction exception."
+        summary = explanation.clone()
+        evidence.push("exception: illegal-instruction culprit=$culprit_s raw=$raw_s".clone())
+        if !d.0.is_empty() {
+            evidence.push("instruction: ${d.0} [${d.1}]".clone())
+        }
+        next.push("disassemble --at $culprit_s".clone())
+        next.push("state")
+        next.push("memory --addr ${hex32(real_pc)} --len 8".clone())
+    } else if stopped == "dropout" || stopped == "audio_dropout" || stopped == "audio_dropout_stop" {
+        let au: board.Audio = m.bus.board.audio
+        cause = "audio_dropout"
+        let half: u8 = au.next_slot
+        let mark_addr: str = if au.marks[half.to_u64()].valid {
+            hex32(au.marks[half.to_u64()].addr)
+        } else {
+            "none"
+        }
+        explanation = "Audio dropout: ${au.dropouts} half-buffer(s) played without being refilled (halves=${au.halves}, last_half_cycle=${au.last_half_cycle}, next half slot=$half, refill address=$mark_addr). The ALNK0 interrupt handler or DMA refill missed its deadline; see what ran instead near cycle ${au.last_half_cycle}."
+        summary = explanation.clone()
+        evidence.push("audio: dropouts=${au.dropouts} halves=${au.halves} last_half_cycle=${au.last_half_cycle} next_slot=$half mark_addr=$mark_addr".clone())
+        evidence.push("audio: marks valid=${au.marks[0].valid}/${au.marks[1].valid} flat=${au.marks[half.to_u64()].flat}".clone())
+        next.push("audio --wav out.wav")
+        next.push("state")
+        next.push("disassemble --at $pc_fmt".clone())
+    } else if stopped == "fault" {
+        cause = "fault"
+        let d: (str, str) = disasm_at_sym(mut m, m.cpu.pc, symbols)
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        explanation = "CPU fault at $pc_fmt (halt_pc $halt_pc_fmt): no unknown memory access or pending exception detail was recorded. Inspect the instruction '${d.0}' and the registers in state; use who_wrote for overwritten memory."
+        summary = "Machine faulted at pc $pc_fmt (halt_pc $halt_pc_fmt). Inspect state, disassemble and exceptions."
+        evidence.push("fault: pc=$pc_fmt halt_pc=$halt_pc_fmt instruction=${d.0} [${d.1}]".clone())
+        next.push("disassemble --at $pc_fmt".clone())
+        next.push("state")
+        next.push("step --back --count 1")
+    } else {
+        cause = "no_fault"
+        let d: (str, str) = disasm_at_sym(mut m, m.cpu.pc, symbols)
+        disasm_s = d.0.clone()
+        form_s = d.1.clone()
+        summary = "Last stop was '$stopped' at pc $pc_fmt; no fault is recorded."
+        explanation = "No fault: the machine last stopped for '$stopped' at $pc_fmt (cycle $cycle, $ms ms). It is intact and can be stepped or run again; the next instruction is '${d.0}' [${d.1}]."
+        if stopped == "limit_guest" || stopped == "limit_wall" {
+            explanation = "No fault: the last stop was a guest/wall time limit ('$stopped') at $pc_fmt (cycle $cycle). Continue with a larger limit; the next instruction is '${d.0}' [${d.1}]."
+        } else if stopped == "breakpoint" {
+            explanation = "No fault: the last stop was a breakpoint at $pc_fmt (cycle $cycle). The next instruction is '${d.0}' [${d.1}]."
+        }
+        evidence.push("stop: stopped=$stopped cause=none instruction=${d.0} [${d.1}]".clone())
+        next.push("state")
+        next.push("disassemble --at $pc_fmt".clone())
+        next.push("run --steps 1000")
+    }
+
     save_state(root, name, raw.view_of())?
     save_meta(root, name, meta)?
-    let line: str = log_line(cycle, "explain", "stopped=$stopped")
+    let line: str = log_line(cycle, "explain", "stopped=$stopped cause=$cause")
     append_log(root, name, line)?
-    let next = Vec.new<str>()
-    next.push("state")
-    next.push("disassemble")
-    next.push("run --ms 1000")
     ExplainResult {
         session: name.clone(),
-        stopped: stopped,
-        pc: hex32(m.cpu.pc),
+        stopped: stopped.clone(),
+        cause: cause.clone(),
+        explanation: explanation.clone(),
+        pc: pc_fmt.clone(),
         cycle: cycle,
         ms: ms,
-        summary: summary,
+        summary: summary.clone(),
         evidence: evidence,
         next: next,
-        profile: meta.profile,
+        profile: meta.profile.clone(),
         state_hash: state_bytes_hash(raw.view_of()),
+        addr: addr_s.clone(),
+        disasm: disasm_s.clone(),
+        form: form_s.clone(),
+        value: value_s.clone(),
+        width: width_v,
+        culprit_pc: culprit_s.clone(),
+        reported_pc: reported_s.clone(),
+        instruction: instruction_s.clone(),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Help text.
 
-pub const OPEN_USAGE: str = "usage: fm1 open <FIRMWARE> [options]\n  FIRMWARE             .fwsc package or raw flat binary (--raw); .elf is not supported yet\n  --session NAME       session to create or overwrite (alias: --name)\n  --raw                treat FIRMWARE as a flat binary loaded at --entry\n  --entry HEX          boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240 timing profile (step 2b supports compat-240)\n  --json               print one JSON object\n  --help, -h           show this help\nCreates .fm1/<NAME>/{session.json,state.bin,log} and logs the open.\n"
+pub const OPEN_USAGE: str = "usage: fm1 open <FIRMWARE> [options]\n  FIRMWARE             .fwsc package, ELF32 .elf (by magic), or raw flat binary (--raw)\n  --session NAME       session to create or overwrite (alias: --name)\n  --raw                treat FIRMWARE as a flat binary loaded at --entry\n  --entry HEX          boot address (default 0x02000000 for --raw; .fwsc uses app_entry)\n  --profile compat-240 timing profile (step 2b supports compat-240)\n  --json               print one JSON object\n  --help, -h           show this help\nCreates .fm1/<NAME>/{session.json,state.bin,log} and logs the open.\n"
 
 pub const RUN_OP_USAGE: str = "usage: fm1 run [--session S] [--until COND] [--ms N] [--max-ms N] [--steps N] [--max-steps N] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --until COND         stop condition: ms, pc=HEX, fault, write=HEX, breakpoint\n                       fault stops on CPU Fault/UnknownInstruction/Gap and on an unknown memory access\n  --steps N, --max-steps N     guest instruction limit for this call (default 1000000)\n  --ms N, --max-ms N   guest millisecond limit at 240 MHz (N * 240000 steps)\n  --json               print one JSON result\n  --help, -h           show this help\nBreakpoints always apply. A Gap stops with stopped=unimplemented, gap=true, exit 3.\nExit codes: 0 goal/limit reached, 1 firmware failed, 2 bad usage, 3 emulator gap.\n"
 
-pub const STEP_USAGE: str = "usage: fm1 step [--session S] [--count N] [--over] [--out] [--json]\n  --count N            instruction units to execute (default 1; pairs/if/rep are one unit)\n  --over               execute calls/if/rep/branches until their next pc returns (bounded)\n  --out                run until pc reaches the current return address rets (bounded)\n  --json               print one JSON result\n  --help, -h           show this help\n--back is not supported yet (rewind arrives in step 5).\n"
+pub const STEP_USAGE: str = "usage: fm1 step [--session S] [--count N] [--over] [--out] [--json]\n  --count N            instruction units to execute (default 1; pairs/if/rep are one unit)\n  --over               execute calls/if/rep/branches until their next pc returns (bounded)\n  --out                run until pc reaches the current return address rets (bounded)\n  --json               print one JSON result\n  --help, -h           show this help\n--back               rewind instead of stepping forward; use --back --count N\n"
 
 pub const STATE_USAGE: str = "usage: fm1 state [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nRead-only: registers, stacks, flags, exceptions, breakpoints, firmware and next disassembly.\n"
 
 pub const MEMORY_USAGE: str = "usage: fm1 memory [--session S] [options]\n  --addr HEX           read address (default current pc)\n  --len N              bytes to read (default 16; inline cap 256, larger writes to out/)\n  --write HEX          write address (RAM only at step 2b)\n  --bytes HEX          bytes to write, e.g. deadbeef or 'de ad be ef'\n  --value N --width 1|2|4   write a little-endian integer value\n  --search HEX         search RAM + XIP for a byte pattern\n  --json               print one JSON result\n  --help, -h           show this help\nReads and searches never change state_hash; writes log the edit with the cycle.\n"
 
-pub const DISASSEMBLE_USAGE: str = "usage: fm1 disassemble [--session S] [--at HEX] [--count N] [--json]  (alias: disasm)\n  --at HEX             start address (default current pc)\n  --count N            units to decode (default 8, max 96)\n  --json               print one JSON result\n  --help, -h           show this help\nDecodes with the pi32v2 table; a pair is one unit with both halves and the .p/# marker.\nNo symbol support yet.\n"
+pub const DISASSEMBLE_USAGE: str = "usage: fm1 disassemble [--session S] [--at HEX] [--count N] [--json]  (alias: disasm)\n  --at HEX             start address (default current pc)\n  --count N            units to decode (default 8, max 96)\n  --json               print one JSON result\n  --help, -h           show this help\nDecodes with the pi32v2 table; a pair is one unit with both halves and the .p/# marker.\nPC strings include <symbol+offset> when ELF symbols are known (session meta).\n"
 
 pub const BREAKPOINT_USAGE: str = "usage: fm1 breakpoint [--session S] [--add SPEC ...] [--remove ID|ADDR ...] [--list] [--clear] [--json]\n  --add SPEC           exec:HEX, write:HEX or read:HEX (e.g. exec:0x02000120)\n  --remove ID|ADDR     remove by numeric id or hex address\n  --list               list breakpoints (default action)\n  --clear              remove every breakpoint\n  --json               print one JSON object\n  --help, -h           show this help\nExec breakpoints stop before executing at that pc; read/write breakpoints stop after the access.\n"
 
@@ -4077,7 +4437,22 @@ pub fn run_op_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
+fn args_have_back(args: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--back" || a.starts_with("--back=") {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 pub fn step_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args_have_back(args) {
+        return step_back_run(args)
+    }
     match parse_step_args(args) {
         StepParse.Help => {
             let _ = say(STEP_USAGE)
@@ -4245,7 +4620,7 @@ pub const INPUT_USAGE: str = "usage: fm1 input [--session S] SPEC... [--json]\n 
 
 pub const AUDIO_USAGE: str = "usage: fm1 audio [--session S] [--ms N] [--wav PATH] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --ms N               optional guest time window label echoed in the result\n  --wav PATH           write the captured ring as a 44.1 kHz 16-bit stereo WAV\n  --json               print one JSON object\n  --help, -h           show this help\nReports peak, dropouts, halves, captured words and overflow of the ALNK0 audio sink.\nThe session ring is bounded (65536 words ~ 0.74 s); --wav writes what it still holds and reports overflow.\n"
 
-pub const EXPLAIN_USAGE: str = "usage: fm1 explain [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nExplains why the machine last stopped, with evidence from the current state.\n"
+pub const EXPLAIN_USAGE: str = "usage: fm1 explain [--session S] [--json]\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nExplains why the machine last stopped in plain words with evidence and next steps:\nunknown/unmapped access, flash-window write, misaligned access (culprit vs reported pc), divide-by-zero/FPU trap, illegal/unknown/gap, watchdog reset, audio dropout.\n"
 
 pub fn human_screen(r: ScreenResult) -> str {
     let s: str = "screen ${r.session} ${r.width}x${r.height}: hash ${r.hash} changed=${r.changed} lit=${r.lit} frames=${r.frames} revision=${r.revision}\n"
@@ -4280,8 +4655,8 @@ pub fn human_audio(r: AudioResult) -> str {
 }
 
 pub fn human_explain(r: ExplainResult) -> str {
-    let s: str = "explain ${r.session}: ${r.stopped} at ${r.pc}\n"
-    s.push("${r.summary}\n")
+    let s: str = "explain ${r.session}: ${r.stopped} (${r.cause}) at ${r.pc}\n"
+    s.push("${r.explanation}\n")
     let i: u64 = 0u64
     while i < r.evidence.len() {
         s.push("  - ${r.evidence[i]}\n")

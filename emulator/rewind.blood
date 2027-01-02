@@ -1,0 +1,1114 @@
+namespace emulator
+
+// Rewind ring + who_wrote (step 5).
+//
+// Design: a bounded undo ring of canonical MachineState files under
+// .fm1/<session>/rewind/. The session open snapshot (kind "initial") is pinned
+// and every mutating command (run/step/memory write/input/snapshot restore)
+// records its resulting state at the command boundary. The ring keeps at most
+// REWIND_MAX_ENTRIES entries; when it overflows, the oldest non-initial command
+// state is dropped (files removed).
+//
+// step --back restores the latest retained snapshot at or before the target
+// instruction count and replays deterministically (fresh decode cache, no
+// debug side effects, events are part of the snapshot, no extra log lines) to
+// the target. Replay is capped at REWIND_REPLAY_LIMIT machine steps.
+//
+// who_wrote replays from the earliest retained snapshot (or the snapshot just
+// before the requested --horizon) forward to the current instruction count with
+// a "who_wrote" watch (any write whose byte range covers the target address),
+// recording the last writer. It runs on a copy: the session state hash never
+// changes and only one log line is appended.
+
+pub const REWIND_VERSION: u64 = 1u64;
+pub const REWIND_MAX_ENTRIES: u64 = 32u64;
+pub const REWIND_REPLAY_LIMIT: u64 = 2000000u64;
+
+@derive(std.Json)
+pub struct RingEntry {
+    pub seq: u64
+    pub file: str
+    pub cycle: u64
+    pub insn_count: u64
+    pub pc: u64
+    pub state_hash: str
+    pub kind: str
+    pub command: str
+}
+
+@derive(std.Json)
+pub struct RingMeta {
+    pub version: u64
+    pub next_seq: u64
+    pub max_entries: u64,
+    pub entries: Vec<RingEntry>
+}
+
+pub fn rewind_dir_path(root: str, name: str) -> str {
+    sjoin(session_dir(root, name), "rewind")
+}
+
+fn ring_meta_path(root: str, name: str) -> str {
+    sjoin(rewind_dir_path(root, name), "ring.json")
+}
+
+fn empty_ring(max_entries: u64) -> RingMeta {
+    RingMeta {
+        version: REWIND_VERSION,
+        next_seq: 1u64,
+        max_entries: max_entries,
+        entries: Vec.new<RingEntry>(),
+    }
+}
+
+pub fn load_ring(root: str, name: str) -> RingMeta needs { std.sys.Fs } fails { OpError } {
+    let path: str = ring_meta_path(root, name)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return empty_ring(REWIND_MAX_ENTRIES)
+    }
+    let bytes: Vec<u8> = fs_read(path, "rewind ring metadata")?
+    let text: str = try { std.Vec.to_str(bytes)? } catch { e => {
+        fail OpError.Fail { code: 2u8, message: "session '$name': rewind/ring.json is not UTF-8: $e" }
+    } }
+    let meta: RingMeta = try { std.json.decode<RingMeta>(text)? } catch { e => {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name': cannot parse rewind/ring.json: $e; remove ${rewind_dir_path(root, name)} to reset rewind history",
+        }
+    } }
+    if meta.version != REWIND_VERSION {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name': rewind ring version ${meta.version} is not supported (expected $REWIND_VERSION); remove ${rewind_dir_path(root, name)} to reset rewind history",
+        }
+    }
+    meta
+}
+
+fn save_ring(root: str, name: str, meta: RingMeta) needs { std.sys.Fs } fails { OpError } {
+    let dir: str = rewind_dir_path(root, name)
+    fs_make_dir_all(dir, "rewind directory")?
+    let text: str = std.json.encode<RingMeta>(meta)
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    fs_write_atomic(ring_meta_path(root, name), bytes.view_of(), "rewind ring metadata")?
+}
+
+fn ring_remove_file(root: str, name: str, file: str) needs { std.sys.Fs } {
+    let p: str = sjoin(rewind_dir_path(root, name), file)
+    let _: bool = try { std.sys.Fs.remove(p)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn entry_same(a: RingEntry, b: RingEntry) -> bool {
+    a.cycle == b.cycle && a.state_hash == b.state_hash
+}
+
+fn without_index(entries: [RingEntry], drop: u64) -> Vec<RingEntry> {
+    let out = Vec.new<RingEntry>()
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if i != drop {
+            out.push(entries[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn oldest_droppable(entries: [RingEntry]) -> u64 {
+    let i: u64 = 0u64
+    while i < entries.len() {
+        if entries[i].kind != "initial" {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Record one canonical state in the rewind ring. Branching (a state at or
+/// before an existing cycle, or a different hash at the same cycle) drops the
+/// later entries. The initial entry is pinned; extra oldest command entries are
+/// thinned and their files removed.
+pub fn ring_record(
+    root: str,
+    name: str,
+    bytes: [u8],
+    cycle: u64,
+    insn_count: u64,
+    pc: u32,
+    hash: str,
+    kind: str,
+    command: str,
+    max_entries: u64,
+) -> RingMeta needs { std.sys.Fs } fails { OpError } {
+    let mut_meta: RingMeta = load_ring(root, name)?
+    let limit: u64 = if max_entries == 0u64 { REWIND_MAX_ENTRIES } else { max_entries }
+    // Same state as the latest entry: nothing to record.
+    if mut_meta.entries.len() > 0u64 {
+        let last: RingEntry = mut_meta.entries[mut_meta.entries.len() - 1u64].clone()
+        if last.cycle == cycle && last.state_hash == hash {
+            return mut_meta
+        }
+    }
+    // Branch: drop entries after the new cycle or a different state at the same cycle.
+    let kept = Vec.new<RingEntry>()
+    let i: u64 = 0u64
+    while i < mut_meta.entries.len() {
+        let e: RingEntry = mut_meta.entries[i].clone()
+        let keep: bool = e.cycle < cycle || (e.cycle == cycle && e.state_hash == hash)
+        if keep {
+            kept.push(e)
+        } else {
+            ring_remove_file(root, name, e.file)
+        }
+        i += 1u64
+    }
+    // If an existing entry already matches the exact new state, reuse it.
+    let dup_idx: i64 = -1i64
+    let k: u64 = 0u64
+    while k < kept.len() {
+        let e: RingEntry = kept[k].clone()
+        if e.cycle == cycle && e.state_hash == hash {
+            dup_idx = k.to_i64()
+            break
+        }
+        k += 1u64
+    }
+    if dup_idx >= 0i64 {
+        mut_meta.entries = kept
+        save_ring(root, name, mut_meta)?
+        return mut_meta
+    }
+    fs_make_dir_all(rewind_dir_path(root, name), "rewind directory")?
+    let seq: u64 = mut_meta.next_seq
+    let file: str = "r-${seq}.state"
+    fs_write_atomic(sjoin(rewind_dir_path(root, name), file), bytes, "rewind snapshot")?
+    mut_meta.next_seq = seq + 1u64
+    mut_meta.max_entries = limit
+    mut_meta.entries = kept
+    mut_meta.entries.push(RingEntry {
+        seq: seq,
+        file: file,
+        cycle: cycle,
+        insn_count: insn_count,
+        pc: pc.to_u64(),
+        state_hash: hash.clone(),
+        kind: kind.clone(),
+        command: command.clone(),
+    })
+    while mut_meta.entries.len() > limit {
+        if mut_meta.entries.len() <= 1u64 {
+            break
+        }
+        let drop_i: u64 = oldest_droppable(mut_meta.entries.view_of())
+        let dropped: RingEntry = mut_meta.entries[drop_i].clone()
+        // Keep the sole entry if max_entries is 0 or 1.
+        if mut_meta.entries.len() == 1u64 {
+            break
+        }
+        ring_remove_file(root, name, dropped.file)
+        mut_meta.entries = without_index(mut_meta.entries.view_of(), drop_i)
+    }
+    save_ring(root, name, mut_meta)?
+    mut_meta
+}
+
+/// Convenience for operations that already have encoded bytes and their hash.
+pub fn ring_record_current(
+    root: str,
+    name: str,
+    bytes: [u8],
+    cycle: u64,
+    insn_count: u64,
+    pc: u32,
+    hash: str,
+    kind: str,
+    command: str,
+) -> RingMeta needs { std.sys.Fs } fails { OpError } {
+    ring_record(root, name, bytes, cycle, insn_count, pc, hash, kind, command, REWIND_MAX_ENTRIES)?
+}
+
+pub fn ring_entry_bytes(root: str, name: str, entry: RingEntry) -> Vec<u8> needs { std.sys.Fs } fails { OpError } {
+    let path: str = sjoin(rewind_dir_path(root, name), entry.file)
+    fs_read(path, "rewind snapshot")?
+}
+
+pub fn ring_find_entry(meta: RingMeta, seq: u64) -> Option<RingEntry> {
+    let i: u64 = 0u64
+    while i < meta.entries.len() {
+        if meta.entries[i].seq == seq {
+            return .Some(meta.entries[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Latest retained snapshot whose instruction count is <= target_insn.
+fn ring_base_for_insn(meta: RingMeta, target_insn: u64) -> Option<RingEntry> {
+    let best: i64 = -1i64
+    let best_insn: u64 = 0u64
+    let i: u64 = 0u64
+    while i < meta.entries.len() {
+        let e: RingEntry = meta.entries[i].clone()
+        if e.insn_count <= target_insn {
+            if best < 0i64 || e.insn_count > best_insn
+                || (e.insn_count == best_insn && e.seq > meta.entries[best.to_u64()].seq) {
+                best = i.to_i64()
+                best_insn = e.insn_count
+            }
+        }
+        i += 1u64
+    }
+    if best < 0i64 {
+        return .None
+    }
+    .Some(meta.entries[best.to_u64()].clone())
+}
+
+pub fn decode_ring_state(entry: RingEntry, bytes: [u8], name: str) -> MachineState fails { OpError } {
+    let h: str = state_bytes_hash(bytes)
+    if !entry.state_hash.is_empty() && h != entry.state_hash {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name': rewind snapshot '${entry.file}' is corrupt (hash $h does not match recorded ${entry.state_hash}); remove .fm1/$name/rewind to reset history",
+        }
+    }
+    try { decode_machine_state(bytes)? } catch { e => {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "session '$name': cannot decode rewind snapshot '${entry.file}': ${e.message()}",
+        }
+    } }
+}
+
+// ---------------------------------------------------------------------------
+// step --back
+
+pub struct StepBackOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub count: u64
+    pub has_count: bool
+}
+
+pub enum StepBackParse {
+    Help
+    Usage { message: str }
+    Go { options: StepBackOptions }
+}
+
+pub fn parse_step_back_args(args: [str]) -> StepBackParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let count: u64 = 1u64
+    let has_count: bool = false
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return StepBackParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--back" {
+            // flag selected by step_run; accepted here too
+        } else if a == "--over" || a == "--out" {
+            return StepBackParse.Usage { message: "$a cannot be combined with --back; use --count N to rewind N instructions" }
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return StepBackParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--count" || a.starts_with("--count=") {
+            let v: str = ""
+            if a == "--count" {
+                if i + 1u64 >= n {
+                    return StepBackParse.Usage { message: "--count needs a positive integer (default 1)" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[8..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x == 0u64 {
+                        return StepBackParse.Usage { message: "--count must be at least 1" }
+                    }
+                    count = x
+                    has_count = true
+                }
+                .None => {
+                    return StepBackParse.Usage { message: "invalid --count '$v': expected a positive integer" }
+                }
+            }
+        } else if a.starts_with("-") {
+            return StepBackParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return StepBackParse.Usage { message: "unexpected argument '$a'" }
+        }
+        i += 1u64
+    }
+    StepBackParse.Go {
+        options: StepBackOptions {
+            session: session,
+            json: json,
+            count: count,
+            has_count: has_count,
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct StepBackResult {
+    pub session: str,
+    pub stopped: str,
+    pub summary: str,
+    pub core: u64,
+    pub from_pc: str,
+    pub pc: str,
+    pub steps: u64,
+    pub requested: u64,
+    pub cycle: u64,
+    pub ms: f64,
+    pub state_hash: str,
+    pub profile: str,
+    pub replayed: u64,
+    pub from_cycle: u64,
+    pub from_snapshot_cycle: u64,
+    pub from_snapshot_insn: u64,
+    pub exact_snapshot: bool,
+    pub next: Vec<str>,
+}
+
+// Forward deterministic replay to target instruction count. No watches, no
+// debug side effects, no log writes.
+pub fn replay_to_insn(mut m: Machine, target_insn: u64, limit: u64) -> (bool, u64, str) {
+    m.bus.watches = Vec.new<Watch>()
+    m.bus.hit = empty_watch_hit()
+    let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+    let mut_steps: u64 = 0u64
+    let reached: bool = true
+    let reason: str = ""
+    while m.cpu.insn_count < target_insn {
+        if mut_steps >= limit {
+            reached = false
+            reason = "replay limit of $limit instructions reached at pc ${hex32(m.cpu.pc)}"
+            break
+        }
+        let before: u64 = m.cpu.insn_count
+        let sr: cpu.StepResult = m.step(mut cache)
+        mut_steps += 1u64
+        if sr.status != cpu.StepStatus.Ok && m.cpu.insn_count == before {
+            reached = false
+            let st: str = match sr.status {
+                .Gap => "Gap",
+                .UnknownInstruction => "UnknownInstruction",
+                .Truncated => "Truncated",
+                .Fault => "Fault",
+                .Ok => "Ok",
+            }
+            reason = "replay stopped with $st at pc ${hex32(sr.pc)}"
+            break
+        }
+    }
+    (reached, mut_steps, reason)
+}
+
+@overflow(wrap)
+@overflow(wrap)
+pub fn op_step_back(root: str, opts: StepBackOptions) -> StepBackResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let m: Machine = data.state.machine
+    let profile: u8 = data.state.profile
+    let count: u64 = opts.count
+    let from_cycle: u64 = m.cycle()
+    let from_pc_u32: u32 = m.cpu.pc
+    let current_insn: u64 = m.cpu.insn_count
+    if current_insn < count {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "cannot rewind $count instruction(s): only $current_insn have retired since session open (cycle $from_cycle); use 'fm1 snapshot --save NAME' / '--restore NAME' for named checkpoints",
+        }
+    }
+    let target_insn: u64 = current_insn - count
+    let ring: RingMeta = load_ring(root, name)?
+    if ring.entries.len() == 0u64 {
+        fail OpError.Fail {
+            code: 2u8,
+            message: "no rewind history for session '$name' (rewind ring is empty); rewind history is recorded from open and after each run/step; use 'fm1 snapshot --save NAME' / '--restore NAME' for named checkpoints",
+        }
+    }
+    let base_opt: Option<RingEntry> = ring_base_for_insn(ring, target_insn)
+    let base: RingEntry = match base_opt {
+        .Some(e) => e,
+        .None => {
+            let first: RingEntry = ring.entries[0].clone()
+            fail OpError.Fail {
+                code: 2u8,
+                message: "cannot rewind to instruction $target_insn: retained rewind history begins at instruction ${first.insn_count} (cycle ${first.cycle}, pc ${hex32(first.pc.to_u32())}); the ring keeps the initial snapshot and up to $REWIND_MAX_ENTRIES command states; use smaller rewind steps or 'fm1 snapshot --save NAME' / '--restore NAME'",
+            }
+        }
+    }
+    let base_bytes: Vec<u8> = ring_entry_bytes(root, name, base)?
+    let base_st: MachineState = decode_ring_state(base, base_bytes.view_of(), name)?
+    let base_m: Machine = base_st.machine
+    let exact: bool = base.insn_count == target_insn
+    let replayed: u64 = 0u64
+    let final_bytes: Vec<u8> = Vec.new<u8>()
+    let pc_u32: u32 = base_m.cpu.pc
+    let cycle: u64 = base_m.cycle()
+    let final_insn: u64 = base_m.cpu.insn_count
+    let final_m: Machine = base_m
+    if exact {
+        // Use the stored canonical bytes verbatim so the state hash matches the
+        // snapshot exactly (including halt_code/halt_pc if it was a stop state).
+        final_bytes = base_bytes.clone()
+    } else {
+        let need: u64 = target_insn - base.insn_count
+        if need > REWIND_REPLAY_LIMIT {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "cannot rewind to instruction $target_insn: replaying from retained snapshot at instruction ${base.insn_count} (cycle ${base.cycle}) would need $need instructions, above the $REWIND_REPLAY_LIMIT replay limit; rewind in smaller steps or use 'fm1 snapshot --save NAME' / '--restore NAME'",
+            }
+        }
+        let rr: (bool, u64, str) = replay_to_insn(mut final_m, target_insn, REWIND_REPLAY_LIMIT)
+        if !rr.0 {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "cannot rewind to instruction $target_insn: ${rr.2} (replayed ${rr.1} step(s) from snapshot at cycle ${base.cycle}); the saved history cannot reproduce that point",
+            }
+        }
+        replayed = rr.1
+        if final_m.cpu.insn_count != target_insn {
+            fail OpError.Fail {
+                code: 2u8,
+                message: "cannot rewind to instruction $target_insn: replay stopped at instruction ${final_m.cpu.insn_count} (pc ${hex32(final_m.cpu.pc)})",
+            }
+        }
+        let replay_pc: u32 = final_m.cpu.pc
+        pc_u32 = replay_pc
+        cycle = final_m.cycle()
+        final_insn = final_m.cpu.insn_count
+        let hs: MachineState = MachineState {
+            machine: final_m,
+            profile: profile,
+            halt_code: HALT_RUNNING,
+            halt_pc: replay_pc,
+        }
+        final_bytes = encode_machine_state(hs)
+    }
+    let hash: str = state_bytes_hash(final_bytes.view_of())
+    save_state(root, name, final_bytes.view_of())?
+    let mut_new_meta: SessionMeta = meta
+    mut_new_meta.last_stopped = "complete"
+    save_meta(root, name, mut_new_meta)?
+    let _ring: RingMeta = ring_record_current(
+        root,
+        name,
+        final_bytes.view_of(),
+        cycle,
+        final_insn,
+        pc_u32,
+        hash,
+        "back",
+        "step --back",
+    )?
+    let from_pc_str: str = format_addr_sym(from_pc_u32, mut_new_meta.symbols.view_of())
+    let pc_str: str = format_addr_sym(pc_u32, mut_new_meta.symbols.view_of())
+    let ms: f64 = cycle.to_f64() / 240000.0
+    let summary: str = if exact {
+        "Rewound $count instruction(s) to cycle $cycle at $pc_str (exact retained snapshot from cycle ${base.cycle})."
+    } else {
+        "Rewound $count instruction(s) to cycle $cycle at $pc_str (replayed $replayed step(s) from snapshot cycle ${base.cycle})."
+    }
+    let detail: str = "count=${count} action=back from_cycle=${from_cycle} replayed=${replayed} snapshot_cycle=${base.cycle} exact=${exact}"
+    let line: str = log_line(cycle, "step", detail)
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    next.push("step --count ${count}".clone())
+    next.push("state")
+    next.push("disassemble --at ${hex32(pc_u32)}".clone())
+    next.push("run --steps 1000")
+    StepBackResult {
+        session: name.clone(),
+        stopped: "complete",
+        summary: summary,
+        core: 0u64,
+        from_pc: from_pc_str,
+        pc: pc_str,
+        steps: count,
+        requested: count,
+        cycle: cycle,
+        ms: ms,
+        state_hash: hash,
+        profile: mut_new_meta.profile.clone(),
+        replayed: replayed,
+        from_cycle: from_cycle,
+        from_snapshot_cycle: base.cycle,
+        from_snapshot_insn: base.insn_count,
+        exact_snapshot: exact,
+        next: next,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// who_wrote
+
+pub struct WhoWroteOptions {
+    pub session: Option<str>
+    pub json: bool
+    pub addr: Option<u32>
+    pub horizon: Option<u64>
+}
+
+pub enum WhoWroteParse {
+    Help
+    Usage { message: str }
+    Go { options: WhoWroteOptions }
+}
+
+pub fn parse_who_wrote_args(args: [str]) -> WhoWroteParse {
+    let session: Option<str> = .None
+    let json: bool = false
+    let addr: Option<u32> = .None
+    let horizon: Option<u64> = .None
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return WhoWroteParse.Help
+        } else if a == "--json" {
+            json = true
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n {
+                    return WhoWroteParse.Usage { message: "--session needs a name such as s1" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            session = .Some(v.clone())
+        } else if a == "--addr" || a.starts_with("--addr=") || a == "--address" || a.starts_with("--address=") {
+            let is_address: bool = a == "--address" || a.starts_with("--address=")
+            let v: str = ""
+            if a == "--addr" || a == "--address" {
+                if i + 1u64 >= n {
+                    return WhoWroteParse.Usage { message: "--addr needs a hex address such as 0x01c40000" }
+                }
+                i += 1u64
+                v = args[i]
+            } else if is_address {
+                v = a[10..a.len()]
+            } else {
+                v = a[7..a.len()]
+            }
+            match parse_hex_u32(v) {
+                .Some(x) => { addr = .Some(x) }
+                .None => {
+                    return WhoWroteParse.Usage { message: "invalid --addr '$v': expected a 32-bit hex address such as 0x01c40000" }
+                }
+            }
+        } else if a == "--horizon" || a.starts_with("--horizon=") {
+            let v: str = ""
+            if a == "--horizon" {
+                if i + 1u64 >= n {
+                    return WhoWroteParse.Usage { message: "--horizon needs a positive instruction count" }
+                }
+                i += 1u64
+                v = args[i]
+            } else {
+                v = a[10..a.len()]
+            }
+            match parse_u64_dec(v) {
+                .Some(x) => {
+                    if x == 0u64 {
+                        return WhoWroteParse.Usage { message: "--horizon must be at least 1 instruction" }
+                    }
+                    horizon = .Some(x)
+                }
+                .None => {
+                    return WhoWroteParse.Usage { message: "invalid --horizon '$v': expected a positive integer instruction count" }
+                }
+            }
+        } else if a.starts_with("-") {
+            return WhoWroteParse.Usage { message: "unknown option '$a'" }
+        } else {
+            return WhoWroteParse.Usage { message: "unexpected argument '$a' (use --addr HEX)" }
+        }
+        i += 1u64
+    }
+    if addr.is_none() {
+        return WhoWroteParse.Usage { message: "missing --addr HEX: the memory or MMIO address whose last writer you want" }
+    }
+    WhoWroteParse.Go {
+        options: WhoWroteOptions {
+            session: session,
+            json: json,
+            addr: addr,
+            horizon: horizon,
+        }
+    }
+}
+
+@derive(std.Json)
+pub struct WhoWroteResult {
+    pub session: str,
+    pub addr: str,
+    pub found: bool,
+    pub status: str,
+    pub value: str,
+    pub before: str,
+    pub after: str,
+    pub width: u64,
+    pub pc: str,
+    pub disasm: str,
+    pub form: str,
+    pub cycle: u64,
+    pub ms: f64,
+    pub write_cycle: u64,
+    pub write_insn: u64,
+    pub profile: str,
+    pub state_hash: str,
+    pub horizon_start_cycle: u64,
+    pub horizon_end_cycle: u64,
+    pub cycles_covered: u64,
+    pub steps_replayed: u64,
+    pub horizon_truncated: bool,
+    pub explanation: str,
+    pub evidence: Vec<str>,
+    pub next: Vec<str>,
+}
+
+fn hex_by_width(v: u32, width: u64) -> str {
+    if width == 1u64 {
+        hex_u8(v.to_u8())
+    } else if width == 2u64 {
+        "0x${hex_width(v.to_u64() & 0xFFFFu64, 4u64)}"
+    } else {
+        hex32(v)
+    }
+}
+
+fn addr_in_ram_xip(m: Machine, addr: u32) -> bool {
+    let c: chip.Chip = m.bus.chip
+    let ro: u32 = addr.wrapping_sub(c.ram_base)
+    if ro.to_u64() < c.ram.len() {
+        return true
+    }
+    let xo: u32 = addr.wrapping_sub(c.xip_base)
+    xo.to_u64() < c.xip.len()
+}
+
+fn disasm_at_sym(mut m: Machine, pc: u32, symbols: [ElfSymbol]) -> (str, str) {
+    match disasm_unit_sym(mut m.bus, pc, symbols) {
+        .Some(it) => {
+            let addr_s: str = format_addr_sym(pc, symbols)
+            let text: str = "${addr_s}: ${it.bytes}  ${it.text}"
+            (text, it.form)
+        }
+        .None => ("${format_addr_sym(pc, symbols)}: <undecodable>".clone(), "")
+    }
+}
+
+@overflow(wrap)
+@overflow(wrap)
+pub fn op_who_wrote(root: str, opts: WhoWroteOptions) -> WhoWroteResult needs { std.sys.Fs } fails { OpError } {
+    let name: str = resolve_session(root, opts.session)?
+    let dir: str = session_dir(root, name)
+    let lock = lock_session(dir)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let data: SessionData = load_session_data(root, name)?
+    let meta: SessionMeta = data.meta
+    let m_cur: Machine = data.state.machine
+    let raw: Vec<u8> = data.state_raw
+    let hash: str = state_bytes_hash(raw.view_of())
+    let cur_cycle: u64 = m_cur.cycle()
+    let cur_insn: u64 = m_cur.cpu.insn_count
+    let addr: u32 = match opts.addr { .Some(a) => a, .None => 0u32 }
+    let aligned: u32 = addr & 0xFFFFFFFCu32
+    let profile: str = meta.profile.clone()
+    let symbols: [ElfSymbol] = meta.symbols.view_of()
+    let ring: RingMeta = load_ring(root, name)?
+
+    let found: bool = false
+    let status: str = "not_found_in_horizon"
+    let writer_pc: u32 = 0u32
+    let writer_form: str = ""
+    let writer_disasm: str = ""
+    let writer_width: u64 = 0u64
+    let writer_value: u32 = 0u32
+    let writer_before: str = ""
+    let writer_after: str = ""
+    let writer_cycle: u64 = 0u64
+    let writer_insn: u64 = 0u64
+    let h_steps: u64 = 0u64
+    let h_start: u64 = cur_cycle
+    let h_end: u64 = cur_cycle
+    let h_truncated: bool = false
+    let cur_word: u32 = chip.Chip.peek32(m_cur.bus.chip, aligned)
+    let h_init_word: u32 = cur_word
+    let h_final_word: u32 = cur_word
+    let h_replay_error: str = ""
+    let no_history: bool = ring.entries.len() == 0u64
+
+    if !no_history {
+        let min_insn: u64 = match opts.horizon {
+            .Some(n) => if cur_insn > n { cur_insn - n } else { 0u64 },
+            .None => 0u64,
+        }
+        match opts.horizon {
+            .Some(n) => {
+                if cur_insn > n {
+                    h_truncated = true
+                }
+            }
+            .None => {}
+        }
+        // Latest retained snapshot at or before the start of the requested horizon.
+        let base_idx: i64 = 0i64
+        let found_base: i64 = -1i64
+        let ri: u64 = 0u64
+        while ri < ring.entries.len() {
+            let e: RingEntry = ring.entries[ri].clone()
+            if e.insn_count <= cur_insn && e.insn_count <= min_insn {
+                found_base = ri.to_i64()
+            }
+            ri += 1u64
+        }
+        if found_base >= 0i64 {
+            base_idx = found_base
+        } else {
+            base_idx = 0i64
+            h_truncated = true
+        }
+        let mut_base: RingEntry = ring.entries[base_idx.to_u64()].clone()
+        if mut_base.insn_count > min_insn {
+            h_truncated = true
+        }
+        // Cap replay work: move the base forward if the span is above the limit.
+        if cur_insn > mut_base.insn_count && cur_insn - mut_base.insn_count > REWIND_REPLAY_LIMIT {
+            let wanted: u64 = cur_insn - REWIND_REPLAY_LIMIT
+            let pick_i: u64 = 0u64
+            let mut_pick: RingEntry = mut_base.clone()
+            let mut_have: bool = false
+            while pick_i < ring.entries.len() {
+                let e: RingEntry = ring.entries[pick_i].clone()
+                if e.insn_count <= cur_insn && e.insn_count >= wanted {
+                    mut_pick = e.clone()
+                    mut_have = true
+                    break
+                }
+                pick_i += 1u64
+            }
+            if mut_have {
+                mut_base = mut_pick
+            }
+            h_truncated = true
+        }
+        let base: RingEntry = mut_base
+        h_start = base.cycle
+        let base_bytes: Vec<u8> = ring_entry_bytes(root, name, base)?
+        let base_st: MachineState = decode_ring_state(base, base_bytes.view_of(), name)?
+        let mut_m: Machine = base_st.machine
+        let base_word: u32 = chip.Chip.peek32(mut_m.bus.chip, aligned)
+        let base_insn: u64 = mut_m.cpu.insn_count
+        h_init_word = base_word
+        h_final_word = base_word
+        let watches = Vec.new<Watch>()
+        watches.push(Watch {
+            id: 0u64,
+            kind: "who_wrote",
+            is_write: true,
+            addr: addr,
+        })
+        mut_m.bus.watches = watches
+        mut_m.bus.hit = empty_watch_hit()
+        let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+        let effective_min: u64 = if min_insn > base_insn { min_insn } else { base_insn }
+        let mut_start_cycle: u64 = base.cycle
+        let mut_start_set: bool = base_insn >= min_insn
+        let mut_guard: u64 = 0u64
+        let mut_hit: bool = false
+        let mut_w_pc: u32 = 0u32
+        let mut_w_width: u64 = 0u64
+        let mut_w_value: u32 = 0u32
+        let mut_w_before: str = ""
+        let mut_w_after: str = ""
+        let mut_w_cycle: u64 = 0u64
+        let mut_w_insn: u64 = 0u64
+        let mut_seen_start: bool = false
+        while true {
+            if mut_m.cpu.insn_count >= cur_insn {
+                break
+            }
+            if mut_guard >= REWIND_REPLAY_LIMIT {
+                h_truncated = true
+                break
+            }
+            let pre_insn: u64 = mut_m.cpu.insn_count
+            let pre_pc: u32 = mut_m.cpu.pc
+            let pre_cycle: u64 = mut_m.cycle()
+            if !mut_start_set && pre_insn >= effective_min {
+                mut_start_cycle = pre_cycle
+                mut_start_set = true
+            }
+            let pre_word: u32 = chip.Chip.peek32(mut_m.bus.chip, aligned)
+            if !mut_seen_start {
+                h_init_word = pre_word
+                mut_seen_start = true
+            }
+            mut_m.bus.hit = empty_watch_hit()
+            let sr: cpu.StepResult = mut_m.step(mut cache)
+            mut_guard += 1u64
+            let post_insn: u64 = mut_m.cpu.insn_count
+            let post_cycle: u64 = mut_m.cycle()
+            let post_word: u32 = chip.Chip.peek32(mut_m.bus.chip, aligned)
+            h_final_word = post_word
+            if sr.status != cpu.StepStatus.Ok && post_insn == pre_insn {
+                let st: str = match sr.status {
+                    .Gap => "Gap",
+                    .UnknownInstruction => "UnknownInstruction",
+                    .Truncated => "Truncated",
+                    .Fault => "Fault",
+                    .Ok => "Ok",
+                }
+                h_replay_error = "replay stopped with $st at pc ${hex32(sr.pc)} (instruction $post_insn)"
+                break
+            }
+            if post_insn > effective_min {
+                let hit: WatchHit = mut_m.bus.hit
+                let mem_target: bool = addr_in_ram_xip(mut_m, aligned)
+                let watch_changed: bool = hit.found && hit.kind == "who_wrote" && (!mem_target || post_word != pre_word)
+                if watch_changed {
+                    mut_hit = true
+                    mut_w_pc = hit.pc
+                    if mut_w_pc == 0u32 {
+                        mut_w_pc = pre_pc
+                    }
+                    mut_w_width = hit.width.to_u64()
+                    mut_w_value = hit.value
+                    mut_w_before = hex32(pre_word)
+                    mut_w_after = hex32(post_word)
+                    mut_w_cycle = post_cycle
+                    mut_w_insn = post_insn
+                } else if post_word != pre_word {
+                    mut_hit = true
+                    mut_w_pc = pre_pc
+                    mut_w_width = 4u64
+                    mut_w_value = post_word
+                    mut_w_before = hex32(pre_word)
+                    mut_w_after = hex32(post_word)
+                    mut_w_cycle = post_cycle
+                    mut_w_insn = post_insn
+                }
+            }
+        }
+        h_steps = mut_guard
+        if h_replay_error.is_empty() {
+            found = mut_hit
+            if mut_hit {
+                status = "found"
+                writer_pc = mut_w_pc
+                writer_width = mut_w_width
+                writer_value = mut_w_value
+                writer_before = mut_w_before
+                writer_after = mut_w_after
+                writer_cycle = mut_w_cycle
+                writer_insn = mut_w_insn
+            }
+        } else {
+            status = "replay_failed"
+        }
+        h_end = cur_cycle
+        h_start = mut_start_cycle
+        h_final_word = cur_word
+    }
+    if writer_pc != 0u32 {
+        let d: (str, str) = disasm_at_sym(mut m_cur, writer_pc, symbols)
+        writer_disasm = d.0
+        writer_form = d.1
+    }
+    let cycles_covered: u64 = if h_end >= h_start { h_end - h_start } else { 0u64 }
+    let addr_str: str = hex32(addr)
+    let final_value_str: str = hex32(h_final_word)
+    let init_value_str: str = hex32(h_init_word)
+    let pc_str: str = if found { format_addr_sym(writer_pc, symbols) } else { "" }
+    let mut_explanation: str = ""
+    if no_history {
+        mut_explanation = "No rewind history is retained for session '$name', so who_wrote cannot replay the past. The current 32-bit value at $addr_str is $final_value_str; the write may predate retained history. Rebuild the session from its log with 'fm1 replay <log>' or start a new session and rerun."
+    } else if found {
+        mut_explanation = "Core 0 wrote $writer_width byte(s) covering $addr_str from pc $pc_str (${writer_form}) at cycle $writer_cycle (instruction $writer_insn); the aligned 32-bit value went $writer_before -> $writer_after."
+    } else if status == "replay_failed" {
+        mut_explanation = "Could not finish replaying the retained history for $addr_str: $h_replay_error. The current value is $final_value_str; try a later snapshot or a smaller --horizon."
+    } else if h_truncated {
+        mut_explanation = "No write covering $addr_str was observed within the limited replay horizon cycles $h_start..$h_end ($h_steps step(s) replayed, replay capped at $REWIND_REPLAY_LIMIT). The current 32-bit value is $final_value_str; the write may lie before retained history. Rewind in smaller steps, use --horizon, or use named snapshots to reach further back."
+    } else if h_init_word != h_final_word {
+        mut_explanation = "The value at $addr_str changed from $init_value_str to $final_value_str during retained history cycles $h_start..$h_end ($h_steps step(s) replayed), but no CPU bus write was observed: a DMA/device or debugger edit may have changed it. If an expected instruction wrote it, check that it is within the replayed horizon."
+    } else {
+        mut_explanation = "No write covering $addr_str was observed during retained history cycles $h_start..$h_end ($h_steps step(s) replayed); the value stayed $final_value_str. If an earlier write is expected, it predates retained history or the replay horizon; use a larger --horizon, an earlier snapshot, or rebuild from the log to inspect earlier cycles."
+    }
+    let evidence = Vec.new<str>()
+    evidence.push("addr=$addr_str aligned=${hex32(aligned)} current=$final_value_str initial=$init_value_str".clone())
+    evidence.push("replay: session_insn=$cur_insn current_cycle=$cur_cycle retained_entries=${ring.entries.len()} horizon_cycles=$h_start..$h_end steps_replayed=$h_steps truncated=$h_truncated".clone())
+    if found {
+        evidence.push("write: pc=$pc_str form=${writer_form} width=$writer_width value=${hex_by_width(writer_value, writer_width)}".clone())
+        evidence.push("write: cycle=$writer_cycle instruction=$writer_insn aligned_before=${writer_before} aligned_after=${writer_after}".clone())
+        if !writer_disasm.is_empty() {
+            evidence.push("instruction: ${writer_disasm}".clone())
+        }
+    } else {
+        evidence.push("horizon: start_cycle=$h_start end_cycle=$h_end cycles_covered=$cycles_covered truncated=$h_truncated".clone())
+        if ring.entries.len() > 0u64 {
+            let first: RingEntry = ring.entries[0].clone()
+            let last: RingEntry = ring.entries[ring.entries.len() - 1u64].clone()
+            evidence.push("retained ring: ${ring.entries.len()} entries, cycles ${first.cycle}..${last.cycle}, instructions ${first.insn_count}..${last.insn_count}".clone())
+        }
+    }
+    // Read-only query: keep the session state bytes exactly as they were.
+    save_state(root, name, raw.view_of())?
+    save_meta(root, name, meta)?
+    let line: str = log_line(cur_cycle, "who_wrote", "addr=$addr_str found=$found status=$status write_cycle=$writer_cycle")
+    append_log(root, name, line)?
+    let next = Vec.new<str>()
+    if found {
+        next.push("disassemble --at ${hex32(writer_pc)}".clone())
+        next.push("state")
+        next.push("memory --addr ${hex32(aligned)} --len 4".clone())
+    } else {
+        next.push("memory --addr ${hex32(aligned)} --len 4".clone())
+        next.push("snapshot --list")
+        next.push("who_wrote --addr $addr_str --horizon ${cur_insn + 1u64}".clone())
+    }
+    WhoWroteResult {
+        session: name.clone(),
+        addr: addr_str,
+        found: found,
+        status: status,
+        value: if found { hex_by_width(writer_value, writer_width) } else { final_value_str },
+        before: writer_before,
+        after: writer_after,
+        width: writer_width,
+        pc: pc_str,
+        disasm: writer_disasm,
+        form: writer_form,
+        cycle: cur_cycle,
+        ms: cur_cycle.to_f64() / 240000.0,
+        write_cycle: writer_cycle,
+        write_insn: writer_insn,
+        profile: profile,
+        state_hash: hash,
+        horizon_start_cycle: h_start,
+        horizon_end_cycle: h_end,
+        cycles_covered: cycles_covered,
+        steps_replayed: h_steps,
+        horizon_truncated: h_truncated,
+        explanation: mut_explanation,
+        evidence: evidence,
+        next: next,
+    }
+}
+
+pub const WHO_WROTE_USAGE: str = "usage: fm1 who_wrote [--session S] --addr HEX [--horizon N] [--json]  (alias: who-wrote)\n  --session S          session name (may be omitted when exactly one session exists)\n  --addr HEX           memory or MMIO address to inspect (e.g. 0x01c40000)\n  --horizon N          only search the last N retired instructions (default: retained rewind history)\n  --json               print one JSON object\n  --help, -h           show this help\nReplays from the earliest retained rewind snapshot (or the snapshot before the horizon) on a copy with a write watch and reports the last instruction that changed the address. Read-only: state_hash is unchanged.\n"
+
+pub fn human_step_back(r: StepBackResult) -> str {
+    let s: str = "rewound: ${r.from_pc} -> ${r.pc} (${r.steps} instruction(s), ${r.replayed} replayed)\n"
+    s.push("summary: ${r.summary}\n")
+    s.push("session: ${r.session}, profile: ${r.profile}, cycle: ${r.cycle} (${r.ms} ms)\n")
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn step_back_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_step_back_args(args) {
+        StepBackParse.Help => {
+            let _ = say(STEP_BACK_USAGE)
+            0u8
+        }
+        StepBackParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 step: $message")
+            std.sys.Stdio.eprintln(STEP_BACK_USAGE)
+            2u8
+        }
+        StepBackParse.Go { options } => {
+            let json: bool = options.json
+            let res: StepBackResult = try { op_step_back(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 step: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<StepBackResult>(res)
+            } else {
+                let _ = say(human_step_back(res))
+            }
+            0u8
+        }
+    }
+}
+
+pub const STEP_BACK_USAGE: str = "usage: fm1 step --session S --back [--count N] [--json]\n  --back               move backwards in retained rewind history\n  --count N            instructions to rewind (default 1)\n  --session S          session name (may be omitted when exactly one session exists)\n  --json               print one JSON object\n  --help, -h           show this help\nRestores the latest retained rewind snapshot at or before the target instruction count and replays deterministically to it. Rewind ring keeps the initial snapshot and up to 32 command states; replay is capped at 2,000,000 instructions. Use snapshot --save/--restore for named checkpoints.\n"
+
+pub fn human_who_wrote(r: WhoWroteResult) -> str {
+    let s: str = "who_wrote ${r.session} ${r.addr}: ${r.status}"
+    if r.found {
+        s.push(" at pc ${r.pc} (${r.form}) cycle ${r.write_cycle} instruction ${r.write_insn}\n")
+        s.push("value: ${r.value} (width ${r.width}) aligned ${r.before} -> ${r.after}\n")
+        if !r.disasm.is_empty() {
+            s.push("instruction: ${r.disasm}\n")
+        }
+    } else {
+        s.push("\n")
+    }
+    s.push("${r.explanation}\n")
+    let i: u64 = 0u64
+    while i < r.evidence.len() {
+        s.push("  - ${r.evidence[i]}\n")
+        i += 1u64
+    }
+    s.push("state_hash: ${r.state_hash}\n")
+    s
+}
+
+pub fn who_wrote_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match parse_who_wrote_args(args) {
+        WhoWroteParse.Help => {
+            let _ = say(WHO_WROTE_USAGE)
+            0u8
+        }
+        WhoWroteParse.Usage { message } => {
+            std.sys.Stdio.eprintln("fm1 who_wrote: $message")
+            std.sys.Stdio.eprintln(WHO_WROTE_USAGE)
+            2u8
+        }
+        WhoWroteParse.Go { options } => {
+            let json: bool = options.json
+            let res: WhoWroteResult = try { op_who_wrote(SESSION_ROOT, options)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1 who_wrote: ${e.message()}")
+                return e.code()
+            } }
+            if json {
+                emit_json<WhoWroteResult>(res)
+            } else {
+                let _ = say(human_who_wrote(res))
+            }
+            0u8
+        }
+    }
+}
