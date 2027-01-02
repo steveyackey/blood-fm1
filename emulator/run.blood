@@ -1284,7 +1284,19 @@ fn looks_like_elf(file: str, bytes: [u8]) -> bool {
     bytes.len() >= 4u64 && bytes[0] == 0x7Fu8 && bytes[1] == 69u8 && bytes[2] == 76u8 && bytes[3] == 70u8
 }
 
-fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+fn run_env_flash_cut() -> u32 needs { std.sys.Env } {
+    match std.sys.Env.var("FM1_FLASH_CUT") {
+        .Some(raw) => {
+            match parse_u64_any(raw.trim()) {
+                .Some(v) => if v > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { v.to_u32() },
+                .None => 0u32,
+            }
+        }
+        .None => 0u32,
+    }
+}
+
+fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let bytes: Vec<u8> = try { std.sys.Fs.read(options.file)? } catch { e => {
         std.sys.Stdio.eprintln("fm1 run: cannot read '${options.file}': $e")
         return 2u8
@@ -1308,6 +1320,10 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                     mut_m.entry = options.entry
                     mut_m.cpu = cpu.Cpu.boot_recorded(0u8, options.entry)
                 }
+                let cut: u32 = run_env_flash_cut()
+                if cut != 0u32 {
+                    mut_m.bus.chip.set_flash_cut(cut)
+                }
                 execute_machine_syms(mut_m, options, symbols, lines)
             }
             .Err(e) => {
@@ -1328,6 +1344,10 @@ fn execute_cli(options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 if entry_override {
                     m.entry = entry_val
                     m.cpu = cpu.Cpu.boot_recorded(0u8, entry_val)
+                }
+                let cut: u32 = run_env_flash_cut()
+                if cut != 0u32 {
+                    m.bus.chip.set_flash_cut(cut)
                 }
                 execute_machine(move m, options)
             }
@@ -1398,7 +1418,7 @@ fn execute_machine_syms(
     code
 }
 
-pub fn run_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     match parse_run_args(args) {
         RunParse.Help => {
             say(RUN_USAGE)
