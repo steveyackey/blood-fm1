@@ -17,6 +17,64 @@
       forEach = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system} system);
       pkgCacheHash = "sha256-Unpsa7tw9RFnWZl5ysICuc188EoNPswnbmJ/mWwYH98=";
 
+      # Blood 0.0.30 confines external-package FFI C sources to the package
+      # root plus compiler/SDK header roots. Nix's llvmPackages.clang-unwrapped
+      # has no lib/clang in its bin prefix (resource headers live in clang.lib,
+      # runtime libs in compiler-rt-libc), and the Nix apple-sdk symlinks a few
+      # usr/include headers (cups, ncurses, libiconv) into other store paths.
+      # Wrap clang so its headers and runtime libraries live under one prefix
+      # and mirror the SDK's symlinked headers as real files under
+      # $out/include/fixups; SDKROOT points Blood at that SDK tree.
+      bloodClang =
+        pkgs:
+        let
+          clang = pkgs.llvmPackages_22.clang-unwrapped;
+          compilerRt = pkgs.llvmPackages_22.compiler-rt-libc;
+          sdk = "${pkgs.apple-sdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+          major = pkgs.lib.versions.major clang.version;
+        in
+        pkgs.runCommand "clang-${clang.version}-blood"
+          {
+            nativeBuildInputs = [ pkgs.makeWrapper ];
+            passthru = { inherit (clang) version; };
+          }
+          ''
+            mkdir -p $out/bin $out/lib/clang/${major} $out/include/fixups
+            cp -r ${clang.lib}/lib/clang/${major}/include $out/lib/clang/${major}/
+            chmod -R u+w $out/lib/clang/${major}/include
+            ln -s ${compilerRt}/lib $out/lib/clang/${major}/lib
+            # Dereference SDK headers that are store symlinks; preserve relative
+            # symlinks inside copied directories (e.g. ncurses -> .).
+            find "${sdk}/usr/include" -mindepth 1 -maxdepth 1 -type l -print | while IFS= read -r link; do
+              target=$(readlink "$link")
+              case "$target" in
+                /nix/store/*)
+                  name=$(basename "$link")
+                  if [ -d "$link" ]; then
+                    cp -R "$link/." "$out/include/fixups/$name/"
+                  else
+                    cp -L "$link" "$out/include/fixups/$name"
+                  fi
+                  ;;
+              esac
+            done
+            chmod -R u+w $out/include
+            makeWrapper "${clang}/bin/clang" $out/bin/clang \
+              --add-flags "-resource-dir=$out/lib/clang/${major}" \
+              --add-flags "-isysroot ${sdk}" \
+              --add-flags "-I$out/include/fixups"
+          '';
+      darwinClangOverrides =
+        pkgs: if pkgs.stdenv.hostPlatform.isDarwin then { clang = bloodClang pkgs; } else { };
+      darwinExtraEnv =
+        pkgs:
+        if pkgs.stdenv.hostPlatform.isDarwin then
+          {
+            SDKROOT = "${pkgs.apple-sdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk";
+          }
+        else
+          { };
+
       # Open pi32v2 LLVM toolchain (clang + ld.lld + picolibc), pinned release.
       # Used only to compile Blood's emitted LLVM IR for the FM-1; the emulator
       # itself does not depend on it.
@@ -66,7 +124,7 @@
       packages = forEach (
         pkgs: system:
         let
-          fm1 = blood-nix.lib.${system}.mkBloodPackage {
+          fm1 = blood-nix.lib.${system}.mkBloodPackage ({
             pname = "fm1-emulator";
             version = "0.1.0";
             src = ./.;
@@ -74,8 +132,8 @@
             # Host compiler: LLVM 22 (see docs/emulator/README.md, LLVM: stay current).
             llvmPackages = pkgs.llvmPackages_22;
             pkgCacheHash = pkgCacheHash;
-          };
-          window = blood-nix.lib.${system}.mkBloodPackage {
+          } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
+          window = blood-nix.lib.${system}.mkBloodPackage ({
             pname = "fm1-window";
             version = "0.1.0";
             src = ./.;
@@ -85,7 +143,7 @@
             # Workspace-wide lint currently has unrelated emulator warnings;
             # window itself lints clean (run `blood lint window`).
             doLint = false;
-          };
+          } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
           firmware-blink = pkgs.stdenvNoCC.mkDerivation {
             pname = "fm1-firmware-blink";
             version = "0.1.0";
@@ -124,14 +182,14 @@
 
       checks = forEach (
         pkgs: system: {
-          default = blood-nix.lib.${system}.mkBloodTest {
+          default = blood-nix.lib.${system}.mkBloodTest ({
             pname = "blood-fm1";
             version = "0.1.0";
             src = ./.;
             llvmPackages = pkgs.llvmPackages_22;
             pkgCacheHash = pkgCacheHash;
-          };
-          window = blood-nix.lib.${system}.mkBloodPackage {
+          } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
+          window = blood-nix.lib.${system}.mkBloodPackage ({
             pname = "fm1-window";
             version = "0.1.0";
             src = ./.;
@@ -141,13 +199,13 @@
             # Workspace-wide lint currently has unrelated emulator warnings;
             # window itself lints clean (run `blood lint window`).
             doLint = false;
-          };
+          } // darwinClangOverrides pkgs // { extraEnv = darwinExtraEnv pkgs; });
         }
       );
 
       devShells = forEach (
         pkgs: system: {
-          default = blood-nix.lib.${system}.mkShell {
+          default = blood-nix.lib.${system}.mkShell ({
             # Link the version-matched Blood agent skill into .claude/skills
             # and .agents/skills on shell entry.
             installSkill = true;
@@ -155,8 +213,8 @@
             packages = [ (pi32v2Llvm system) ];
             extraEnv = {
               FM1_PI32V2_LLVM = "${pi32v2Llvm system}";
-            };
-          };
+            } // darwinExtraEnv pkgs;
+          } // darwinClangOverrides pkgs);
         }
       );
 

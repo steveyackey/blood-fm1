@@ -26,21 +26,31 @@ atomically on exit and appended to the session log as `op=window`.
 
 ### Nix / devshell note
 
-- `nix build path:.#default` compiles `fm1` with the updated
-  `pkgCacheHash = sha256-Unpsa7tw9RFnWZl5ysICuc188EoNPswnbmJ/mWwYH98=`.
-  A plain `nix build .#default` needs `window/` committed/tracked by git (Nix
-  flakes only see tracked files) and currently trips over lint warnings in
-  other emulator members. `path:.#...` includes untracked files.
-- `blood lint window`, `blood check`, and `blood test window` are clean.
-- `nix build path:.#window` (and `blood build window.main` with Nix's LLVM 22
-  clang, including inside `nix develop`) currently fails inside Blood's
-  external-package FFI sandbox:
-  `refused external package ui (.../wayland_stubs.c): /nix/store/...-clang-22.1.8-lib/.../include/stdint.h is outside package root`.
-  Building with the system Apple clang works (the default outside
-  `nix develop`); inside `nix develop` use:
-  `env -u DEVELOPER_DIR -u SDKROOT -u NIX_CFLAGS_COMPILE -u NIX_LDFLAGS BLOOD_CC=/usr/bin/clang blood build window.main -o /tmp/fm1-window`.
-  This is a Blood 0.0.30 FFI include-sandbox limitation with Nix clang
-  resource headers, not a window-code error.
+- `blood check`, `blood lint` (0 findings), `blood test window` (16 tests), and
+  the full `blood test` (199 tests) pass inside `nix develop` with Nix's LLVM 22
+  clang; `blood build window.main -o /tmp/fm1-window` works there directly (no
+  `BLOOD_CC` override is needed).
+- Root `package.blood` sets `entry: "emulator.main"` so the emulator remains a
+  program root (`std.sys.Host` wiring in `emulator.main`) even though `window`
+  depends on its library. Without it, workspace-wide `blood check` refuses
+  `provide { std.sys.Host }` in `emulator.main`.
+- `flake.nix` wraps `llvmPackages_22.clang-unwrapped` so Blood 0.0.30's
+  external-package FFI sandbox accepts the `ui` package's C sources: clang
+  resource headers and compiler-rt runtime libs live under the wrapper prefix
+  (`$out/lib/clang/22`), and the nix apple-sdk's symlinked `usr/include` headers
+  (cups, ncurses, libiconv) are mirrored as real files in
+  `$out/include/fixups`; `SDKROOT` points at that same SDK for `nix develop`
+  and flake builds/tests. Root cause: Blood only admits headers canonicalized
+  under the compiler prefix (`lib/clang`, `include`) or `SDKROOT`, while Nix
+  splits clang headers/libs across store outputs and symlinks some SDK headers
+  outside the SDK path.
+- `nix build path:.#default` (updated
+  `pkgCacheHash = sha256-Unpsa7tw9RFnWZl5ysICuc188EoNPswnbmJ/mWwYH98=`) and
+  `nix build path:.#window` pass, including the window tests.
+  `nix flake check path:. -L` passes on this working tree. A plain
+  `nix build .#window` / `nix flake check -L` needs all files, including this
+  branch's new root `package.blood`, committed/tracked by git (Nix flakes only
+  see tracked files); `path:.#...` includes untracked files.
 
 ## Controls
 
