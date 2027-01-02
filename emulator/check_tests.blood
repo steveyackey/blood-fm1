@@ -82,6 +82,45 @@ fn ct_draw_image() -> Vec<u8> {
     p
 }
 
+fn ct_append_loop(mut p: Vec<u8>) {
+    // add.rrr r1 = r1 + r1; bnez r0, -4 (r0 boot value is nonzero).
+    p.push(0x19u8)
+    p.push(0x1Cu8)
+    p.push(0xF0u8)
+    p.push(0x5Eu8)
+}
+
+/// Stores one word to an unmapped address, then loops.
+fn ct_unknown_access_image() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    ct_emit_store(mut p, 0x30000000u32, 0x1234u32)
+    ct_append_loop(mut p)
+    p
+}
+
+/// Misaligned 32-bit store in RAM (delayed misaligned exception), then loops.
+fn ct_exception_image() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    ct_emit_store(mut p, chip.RAM_BASE + 1u32, 0x1234u32)
+    ct_append_loop(mut p)
+    p
+}
+
+/// P33 soft-reset write (PR_PWR bit 4), so every boot resets the chip.
+fn ct_soft_reset_image() -> Vec<u8> {
+    let p = Vec.new<u8>()
+    ct_emit_store(mut p, 0x13E08u32, 1u32) // CON select
+    ct_emit_store(mut p, 0x13E0Cu32, 0x00u32) // cmd write, addr hi 0
+    ct_emit_store(mut p, 0x13E08u32, 0x11u32) // CON start pulse
+    ct_emit_store(mut p, 0x13E0Cu32, 0xA0u32) // PR_PWR low addr
+    ct_emit_store(mut p, 0x13E08u32, 0x11u32)
+    ct_emit_store(mut p, 0x13E0Cu32, 0x10u32) // soft reset bit
+    ct_emit_store(mut p, 0x13E08u32, 0x11u32)
+    ct_emit_store(mut p, 0x13E08u32, 0u32) // deselect
+    ct_append_loop(mut p)
+    p
+}
+
 fn ct_sample_entry(pkg: str) -> CatalogEntry {
     CatalogEntry {
         id: "tiny",
@@ -274,7 +313,7 @@ test "check catalog audio hash match mismatch short partial updated two-core" {
         audio: good_hash.clone(),
         audio_bytes: pcm.len(),
     }
-    let ok: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    let ok: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, false)
     assert ok.status == "match"
     assert ok.hash == good_hash
     assert ok.hash_bytes == 8u64
@@ -289,7 +328,7 @@ test "check catalog audio hash match mismatch short partial updated two-core" {
     let slack_words: [u32; 6] = [0x00000100u32, 0xFFFFFF00u32, 0x00000200u32, 0xFFFFFF00u32, 0x00000300u32, 0x00000400u32]
     let slack_pcm: Vec<u8> = pcm_from_words(slack_words)
     let slack_an: PcmAnalysis = analyze_pcm(slack_pcm.view_of())
-    let slack: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, slack_an, slack_pcm.view_of(), 0u64, 2u64, 6u64, 0u64, false)
+    let slack: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, slack_an, slack_pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 6u64, 0u64, false)
     assert slack.status == "match"
     assert slack.hash == good_hash && slack.hash_bytes == 8u64
     assert slack.bytes == 12u64 && slack.frames == 3u64
@@ -301,10 +340,10 @@ test "check catalog audio hash match mismatch short partial updated two-core" {
         audio: "0000000000000000",
         audio_bytes: pcm.len(),
     }
-    let bad: CheckAudioInfo = evaluate_check_audio(bad_info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    let bad: CheckAudioInfo = evaluate_check_audio(bad_info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, false)
     assert bad.status == "mismatch"
     assert bad.reason.contains("!=")
-    let bad_slack: CheckAudioInfo = evaluate_check_audio(bad_info, "pkgprefix", 8000u64, slack_an, slack_pcm.view_of(), 0u64, 2u64, 6u64, 0u64, false)
+    let bad_slack: CheckAudioInfo = evaluate_check_audio(bad_info, "pkgprefix", 8000u64, slack_an, slack_pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 6u64, 0u64, false)
     assert bad_slack.status == "mismatch"
     assert bad_slack.reason.contains("hashed first 8 of 12 bytes")
     assert bad_slack.reason.contains("3 frames")
@@ -317,27 +356,337 @@ test "check catalog audio hash match mismatch short partial updated two-core" {
         audio: good_hash.clone(),
         audio_bytes: 12u64,
     }
-    let short: CheckAudioInfo = evaluate_check_audio(short_info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    let short: CheckAudioInfo = evaluate_check_audio(short_info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, false)
     assert short.status == "mismatch"
     assert short.reason.contains("audio short")
 
-    let partial: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 200u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    let partial: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 200u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, false)
     assert partial.status == "unchecked"
     assert partial.reason.contains("partial run")
     assert partial.hash == good_hash
 
-    let updated: CheckAudioInfo = evaluate_check_audio(info, "otherprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    let updated: CheckAudioInfo = evaluate_check_audio(info, "otherprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, false)
     assert updated.status == "unchecked"
     assert updated.reason.contains("differs from cataloged")
 
-    let two: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, true)
+    let two: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, true)
     assert two.status == "unchecked"
     assert two.reason.contains("two-core")
 
-    let unlisted: CheckAudioInfo = evaluate_check_audio(no_check_catalog_info(), "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
+    let unlisted: CheckAudioInfo = evaluate_check_audio(no_check_catalog_info(), "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 0u64, 0u64, 2u64, 4u64, 0u64, false)
     assert unlisted.status == "unchecked"
     assert unlisted.reason.contains("no catalog entry")
     assert unlisted.hash == good_hash
+}
+
+test "check gates expected silence dropouts unknown resets exceptions" {
+    let sc = blank_check_screen()
+    sc.ok = true
+    sc.status = "ok"
+    sc.hash = "0x1111111111111111"
+    sc.nonblack_pixels = 1u64
+    sc.frames = 1u64
+
+    // All-zero PCM at the full catalog length: the catalog hash is the
+    // silence oracle, so a match is expected silence and passes the gate.
+    let silence: Vec<u8> = Vec.filled<u8>(CHECK_MIN_AUDIO_BYTES, 0u8)
+    let an: PcmAnalysis = analyze_pcm(silence.view_of())
+    assert an.silent && an.nonzero_samples == 0u64
+    let silence_hash: str = sha256_prefix(silence.view_of())
+    let info = CheckCatalogInfo {
+        present: true,
+        id: "tiny",
+        package: "pkgprefix",
+        audio: silence_hash.clone(),
+        audio_bytes: CHECK_MIN_AUDIO_BYTES,
+    }
+    let empty = Vec.new<str>()
+    let ok_audio: CheckAudioInfo = evaluate_check_audio(
+        info,
+        "pkgprefix",
+        8000u64,
+        an,
+        silence.view_of(),
+        0u64,
+        0u64,
+        0u64,
+        2u64,
+        4u64,
+        0u64,
+        false,
+    )
+    assert ok_audio.status == "match"
+    assert ok_audio.silent && ok_audio.silent_expected
+    assert ok_audio.reason.contains("expected silence")
+    let ok_gate: str = check_gate_reasons(
+        sc,
+        ok_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        0u64,
+        0u8,
+        0u64,
+        "",
+    )
+    assert ok_gate.is_empty()
+
+    // Updated packages have no catalog hash oracle: silent stays a failure.
+    let upd_audio: CheckAudioInfo = evaluate_check_audio(
+        info,
+        "otherprefix",
+        8000u64,
+        an,
+        silence.view_of(),
+        0u64,
+        0u64,
+        0u64,
+        2u64,
+        4u64,
+        0u64,
+        false,
+    )
+    assert upd_audio.status == "unchecked"
+    assert upd_audio.silent && !upd_audio.silent_expected
+    let upd_gate: str = check_gate_reasons(
+        sc,
+        upd_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        0u64,
+        0u8,
+        0u64,
+        "",
+    )
+    assert upd_gate.contains("silent audio")
+    assert upd_gate.contains("no catalog hash oracle")
+
+    // Pinned silent mismatch fails on the catalog hash itself.
+    let bad_info = CheckCatalogInfo {
+        present: true,
+        id: "tiny",
+        package: "pkgprefix",
+        audio: "0000000000000000",
+        audio_bytes: CHECK_MIN_AUDIO_BYTES,
+    }
+    let bad_audio: CheckAudioInfo = evaluate_check_audio(
+        bad_info,
+        "pkgprefix",
+        8000u64,
+        an,
+        silence.view_of(),
+        0u64,
+        0u64,
+        0u64,
+        2u64,
+        4u64,
+        0u64,
+        false,
+    )
+    assert bad_audio.status == "mismatch" && !bad_audio.silent_expected
+    let bad_gate: str = check_gate_reasons(
+        sc,
+        bad_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        0u64,
+        0u8,
+        0u64,
+        "",
+    )
+    assert bad_gate.contains("!=")
+    assert !bad_gate.contains("no catalog hash oracle")
+
+    // Partial runs do not apply the full-run silence gate.
+    let partial_audio: CheckAudioInfo = evaluate_check_audio(
+        info,
+        "pkgprefix",
+        200u64,
+        an,
+        silence.view_of(),
+        0u64,
+        0u64,
+        0u64,
+        2u64,
+        4u64,
+        0u64,
+        false,
+    )
+    assert partial_audio.status == "unchecked" && partial_audio.silent
+    let partial_gate: str = check_gate_reasons(
+        sc,
+        partial_audio,
+        200u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        0u64,
+        0u8,
+        0u64,
+        "",
+    )
+    assert partial_gate.is_empty()
+
+    // Dropouts fail even when the hash matched, with count/cycle/half.
+    let drop_audio: CheckAudioInfo = evaluate_check_audio(
+        info,
+        "pkgprefix",
+        8000u64,
+        an,
+        silence.view_of(),
+        21u64,
+        4242u64,
+        1u64,
+        2u64,
+        4u64,
+        0u64,
+        false,
+    )
+    assert drop_audio.status == "match" && drop_audio.dropouts == 21u64
+    assert drop_audio.dropout_last_cycle == 4242u64 && drop_audio.dropout_next_half == 1u64
+    let drop_gate: str = check_gate_reasons(
+        sc,
+        drop_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        0u64,
+        0u8,
+        0u64,
+        "",
+    )
+    assert drop_gate.contains("audio dropouts: 21")
+    assert drop_gate.contains("last half cycle 4242")
+    assert drop_gate.contains("next half 1")
+
+    // Unknown accesses, resets and exceptions are all explicit gate failures.
+    let sample = Vec.new<str>()
+    sample.push("write 0x00000010 = 0x00000001 at 0x02000100")
+    sample.push("read 0x00000020 at 0x02000120")
+    let unknown_gate: str = check_gate_reasons(
+        sc,
+        ok_audio,
+        8000u64,
+        silence.len(),
+        2u64,
+        "write 0x00000010 = 0x00000001 at 0x02000100",
+        sample.view_of(),
+        0u64,
+        0u8,
+        0u64,
+        "",
+    )
+    assert unknown_gate.contains("unknown memory access: 2")
+    assert unknown_gate.contains("write 0x00000010 = 0x00000001 at 0x02000100")
+    assert unknown_gate.contains("2 distinct logged")
+
+    let reset_gate: str = check_gate_reasons(
+        sc,
+        ok_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        2u64,
+        chip.P33_RST_WDT,
+        0u64,
+        "",
+    )
+    assert reset_gate.contains("chip reset during run: 2")
+    assert reset_gate.contains("watchdog")
+    assert check_reset_name(chip.P33_RST_SOFT) == "soft"
+
+    let exc_gate: str = check_gate_reasons(
+        sc,
+        ok_audio,
+        8000u64,
+        silence.len(),
+        0u64,
+        "",
+        empty.view_of(),
+        0u64,
+        0u8,
+        1u64,
+        "misaligned-32: misaligned 32-bit access at 0x01c00001 by pc 0x02000120",
+    )
+    assert exc_gate.contains("CPU exception(s): 1")
+    assert exc_gate.contains("misaligned-32")
+}
+
+test "check runner gates unknown access reset and exception" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1gate")?
+        defer std.test.TempDir.close_quiet(move t)
+        let entries: Vec<CatalogEntry> = Vec.new<CatalogEntry>()
+        let out_dir: str = std.path.join(t.path(), "out")
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        // Unmapped store: CPU keeps running but the unknown access fails the gate.
+        let unk_file: Vec<u8> = ct_wrap(ct_unknown_access_image().view_of())?
+        let unk_path: str = std.path.join(t.path(), "unknown_acc.fwsc")
+        ct_write_file(unk_path, unk_file.view_of())?
+        let ids1 = Vec.new<str>()
+        ids1.push(unk_path.clone())
+        let plan1 = ct_plan(move ids1, 5u64)
+        plan1.out = .Some(out_dir.clone())
+        let s1: CheckSummary = check_execute(plan1, "", entries.view_of())
+        let r1: CheckPackageResult = s1.results[0]
+        assert r1.status == "fail"
+        assert r1.unknown_accesses >= 1u64
+        assert r1.unknown_first.contains("write 0x30000000")
+        assert r1.unknown_sample.len() >= 1u64
+        assert r1.reason.contains("unknown memory access")
+        assert s1.fail == 1u64 && s1.pass == 0u64 && check_exit_code(s1) == 1u8
+        assert s1.unknown_packages == 1u64
+        assert s1.unknown_accesses == r1.unknown_accesses
+        let out_file: str = check_result_path(out_dir, unk_path)
+        let out_text: str = std.sys.Fs.read_text(out_file)?
+        assert out_text.contains("\"unknown_sample\"")
+        assert out_text.contains("\"unknown_accesses\"")
+        assert out_text.contains("\"dropouts\"")
+        assert out_text.contains("\"silent_expected\"")
+
+        // P33 soft reset restarts the core: reported and fails.
+        let rst_file: Vec<u8> = ct_wrap(ct_soft_reset_image().view_of())?
+        let rst_path: str = std.path.join(t.path(), "soft_reset.fwsc")
+        ct_write_file(rst_path, rst_file.view_of())?
+        let ids2 = Vec.new<str>()
+        ids2.push(rst_path.clone())
+        let s2: CheckSummary = check_execute(ct_plan(move ids2, 5u64), "", entries.view_of())
+        let r2: CheckPackageResult = s2.results[0]
+        assert r2.status == "fail"
+        assert r2.resets >= 1u64
+        assert r2.reset_name == "soft"
+        assert r2.reset_cause == chip.P33_RST_SOFT.to_u64()
+        assert r2.reason.contains("chip reset during run")
+        assert s2.reset_packages == 1u64
+
+        // Misaligned store raises a delayed exception: reported and fails.
+        let exc_file: Vec<u8> = ct_wrap(ct_exception_image().view_of())?
+        let exc_path: str = std.path.join(t.path(), "exception.fwsc")
+        ct_write_file(exc_path, exc_file.view_of())?
+        let ids3 = Vec.new<str>()
+        ids3.push(exc_path.clone())
+        let s3: CheckSummary = check_execute(ct_plan(move ids3, 5u64), "", entries.view_of())
+        let r3: CheckPackageResult = s3.results[0]
+        assert r3.status == "fail"
+        assert r3.exceptions >= 1u64
+        assert r3.exception_first.contains("misaligned")
+        assert r3.reason.contains("CPU exception")
+        assert s3.exception_packages == 1u64
+    }
 }
 
 test "check runner on tiny synthetic firmware packages" {

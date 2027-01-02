@@ -6,7 +6,7 @@
 
 namespace emulator
 
-pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalog package id (from the cache) or path to a .fwsc package\n  --all                check every catalog package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz, stopped on guest cycles (default 8000; the catalog script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz, captured from the first ALNK0 half).\nA package whose cached hash differs from the catalog (updated/rebuild) is run but its catalog audio hash is unchecked.\nTwo-core packages (core 1 released) are reported not_ready; core 1 is not modeled at step 4.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match (not silent), no fault/unknown/gap.\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, two-core not_ready, or nothing checked.\n"
+pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalog package id (from the cache) or path to a .fwsc package\n  --all                check every catalog package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz, stopped on guest cycles (default 8000; the catalog script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz, captured from the first ALNK0 half).\nA package whose cached hash differs from the catalog (updated/rebuild) is run but its catalog audio hash is unchecked.\nTwo-core packages (core 1 released) are reported not_ready; core 1 is not modeled at step 4.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match, no dropouts,\n      no unknown memory accesses, no chip resets, no CPU exceptions, no fault/gap.\n      Silent audio passes only when the pinned catalog hash matches silence (silent_expected=true).\n      Silent updated/unlisted packages (no catalog hash oracle) and silent pinned mismatches fail.\n      Unknown accesses are always a failure (strict by default; no --allow-unknown option).\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, two-core not_ready, or nothing checked.\n"
 
 pub const CHECK_FULL_MS: u64 = 8000u64
 pub const CHECK_DEFAULT_MS: u64 = CHECK_FULL_MS
@@ -587,10 +587,13 @@ pub struct CheckAudioInfo {
     pub peak: f64,
     pub peak_raw: u32,
     pub silent: bool,
+    pub silent_expected: bool,
     pub nonzero_samples: u64,
     pub zero_crossings: u64,
     pub clipped_samples: u64,
     pub dropouts: u64,
+    pub dropout_last_cycle: u64,
+    pub dropout_next_half: u64,
     pub halves: u64,
     pub words: u64,
     pub overwritten: u64,
@@ -616,9 +619,16 @@ pub struct CheckPackageResult {
     pub wall_ms: f64,
     pub state_hash: str,
     pub resets: u64,
+    pub reset_cause: u64,
+    @std.Json(omit_empty) pub reset_name: str,
     pub unknown_accesses: u64,
     @std.Json(omit_empty) pub unknown_first: str,
+    @std.Json(omit_empty) pub unknown_sample: Vec<str>,
     pub exceptions: u64,
+    @std.Json(omit_empty) pub exception_first: str,
+    pub dropouts: u64,
+    pub silent: bool,
+    pub silent_expected: bool,
     pub screen: CheckScreenInfo,
     pub audio: CheckAudioInfo,
 }
@@ -645,8 +655,14 @@ pub struct CheckSummary {
     pub audio_match: u64,
     pub audio_mismatch: u64,
     pub audio_unchecked: u64,
+    pub audio_silent_expected: u64,
     pub screen_ok: u64,
     pub screen_blank: u64,
+    pub unknown_packages: u64,
+    pub unknown_accesses: u64,
+    pub dropout_packages: u64,
+    pub reset_packages: u64,
+    pub exception_packages: u64,
     pub failures: Vec<CheckFailure>,
     pub failures_total: u64,
     pub results: Vec<CheckPackageResult>,
@@ -686,10 +702,13 @@ pub fn blank_check_audio(status: str, reason: str) -> CheckAudioInfo {
         peak: 0.0,
         peak_raw: 0u32,
         silent: true,
+        silent_expected: false,
         nonzero_samples: 0u64,
         zero_crossings: 0u64,
         clipped_samples: 0u64,
         dropouts: 0u64,
+        dropout_last_cycle: 0u64,
+        dropout_next_half: 0u64,
         halves: 0u64,
         words: 0u64,
         overwritten: 0u64,
@@ -745,6 +764,121 @@ fn analyze_check_screen(m: Machine) -> CheckScreenInfo {
     }
 }
 
+pub fn check_reset_name(cause: u8) -> str {
+    if cause == chip.P33_RST_WDT {
+        "watchdog"
+    } else if cause == chip.P33_RST_SOFT {
+        "soft"
+    } else {
+        "chip"
+    }
+}
+
+pub fn check_exception_text(ex: cpu.PendingException) -> str {
+    "${exception_name(ex.kind)}: ${exception_reason(ex)}"
+}
+
+fn check_pending_exception_text(ex: cpu.PendingException) -> str {
+    "${exception_name(ex.kind)} (pending): ${exception_reason(ex)}"
+}
+
+fn check_unknown_text(u: chip.UnknownAccess) -> str {
+    if u.write {
+        "write 0x${hex_width(u.addr.to_u64(), 8u64)} = 0x${hex_width(u.value.to_u64(), 8u64)} at 0x${hex_width(u.pc.to_u64(), 8u64)}"
+    } else {
+        "read 0x${hex_width(u.addr.to_u64(), 8u64)} at 0x${hex_width(u.pc.to_u64(), 8u64)}"
+    }
+}
+
+/// First few distinct recorded unknown accesses (the chip keeps up to 64).
+pub fn check_unknown_sample(m: Machine, limit: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < m.bus.chip.unknown.len() && out.len() < limit {
+        let text: str = check_unknown_text(m.bus.chip.unknown[i])
+        let dup: bool = false
+        let j: u64 = 0u64
+        while j < out.len() {
+            if out[j] == text {
+                dup = true
+            }
+            j += 1u64
+        }
+        if !dup {
+            out.push(text)
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn check_join_parts(parts: [str], sep: str) -> str {
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 {
+            s.push(sep)
+        }
+        s.push(parts[i])
+        i += 1u64
+    }
+    s
+}
+
+/// All catalog gate failures for a completed run, joined with "; ".
+/// Empty means the run passed the screen/audio/CPU-event gates.
+pub fn check_gate_reasons(
+    screen: CheckScreenInfo,
+    audio: CheckAudioInfo,
+    requested_ms: u64,
+    pcm_bytes: u64,
+    unknown_count: u64,
+    unknown_first: str,
+    unknown_sample: [str],
+    resets: u64,
+    reset_cause: u8,
+    exceptions: u64,
+    exception_first: str,
+) -> str {
+    let reasons = Vec.new<str>()
+    if !screen.ok {
+        reasons.push("screen ${screen.status} (hash ${screen.hash}, nonblack ${screen.nonblack_pixels}, frames ${screen.frames})")
+    }
+    if audio.status == "mismatch" {
+        reasons.push(audio.reason.clone())
+    } else if requested_ms >= CHECK_FULL_MS && pcm_bytes < CHECK_MIN_AUDIO_BYTES {
+        reasons.push("short audio: got ${pcm_bytes} bytes (< $CHECK_MIN_AUDIO_BYTES)")
+    } else if requested_ms >= CHECK_FULL_MS && audio.silent && !audio.silent_expected {
+        if audio.status == "unchecked" {
+            let note: str = if audio.reason.is_empty() { "" } else { " (${audio.reason})" }
+            reasons.push("silent audio: no non-zero samples in ${pcm_bytes} bytes (no catalog hash oracle)${note}")
+        } else {
+            reasons.push("silent audio: no non-zero samples in ${pcm_bytes} bytes")
+        }
+    }
+    if audio.dropouts > 0u64 {
+        reasons.push("audio dropouts: ${audio.dropouts} half-buffer(s) not refilled (last half cycle ${audio.dropout_last_cycle}, next half ${audio.dropout_next_half})")
+    }
+    if unknown_count > 0u64 {
+        let first: str = if unknown_first.is_empty() { "unknown access" } else { unknown_first }
+        let sample_note: str = if unknown_sample.len() > 1u64 {
+            " (${unknown_sample.len()} distinct logged: ${check_join_parts(unknown_sample, "; ")})"
+        } else {
+            ""
+        }
+        reasons.push("unknown memory access: ${unknown_count} access(es); first: ${first}${sample_note}")
+    }
+    if resets > 0u64 {
+        let rn: str = check_reset_name(reset_cause)
+        reasons.push("chip reset during run: ${resets} reset(s) (last cause ${rn} 0x${hex_width(reset_cause.to_u64(), 2u64)})")
+    }
+    if exceptions > 0u64 {
+        let first: str = if exception_first.is_empty() { "unspecified" } else { exception_first }
+        reasons.push("CPU exception(s): ${exceptions} (first: ${first})")
+    }
+    check_join_parts(reasons.view_of(), "; ")
+}
+
 /// Compare captured raw PCM with the catalog entry's expected audio hash.
 pub fn evaluate_check_audio(
     info: CheckCatalogInfo,
@@ -753,6 +887,8 @@ pub fn evaluate_check_audio(
     analysis: PcmAnalysis,
     pcm: [u8],
     dropouts: u64,
+    dropout_last_cycle: u64,
+    dropout_next_half: u64,
     halves: u64,
     words: u64,
     overwritten: u64,
@@ -762,6 +898,7 @@ pub fn evaluate_check_audio(
     let reason: str = ""
     let hash: str = ""
     let hash_bytes: u64 = 0u64
+    let silent_expected: bool = false
     let expected: str = if info.present && !(core1_released && info.package != actual_package) {
         info.audio.clone()
     } else {
@@ -807,7 +944,14 @@ pub fn evaluate_check_audio(
             hash_bytes = cut
             if hash == info.audio {
                 status = "match"
-                reason = ""
+                if analysis.silent {
+                    // The catalog hash is SHA-256 of all-zero PCM: silence is
+                    // the recorded expectation, so the hash oracle is authoritative.
+                    silent_expected = true
+                    reason = "catalog hash matches expected silence"
+                } else {
+                    reason = ""
+                }
             } else {
                 status = "mismatch"
                 reason = "audio hash $hash != expected ${info.audio} (hashed first $cut of ${pcm.len()} bytes; ${analysis.frames} frames, $halves halves, peak ${analysis.peak}, $dropouts dropouts, $overwritten overwritten)"
@@ -826,10 +970,13 @@ pub fn evaluate_check_audio(
         peak: analysis.peak,
         peak_raw: analysis.peak_raw,
         silent: analysis.silent,
+        silent_expected: silent_expected,
         nonzero_samples: analysis.nonzero_samples,
         zero_crossings: analysis.zero_crossings,
         clipped_samples: analysis.clipped_samples,
         dropouts: dropouts,
+        dropout_last_cycle: dropout_last_cycle,
+        dropout_next_half: dropout_next_half,
         halves: halves,
         words: words,
         overwritten: overwritten,
@@ -857,9 +1004,16 @@ fn check_missing_result(label: str, reason: str, info: CheckCatalogInfo) -> Chec
         wall_ms: 0.0,
         state_hash: "",
         resets: 0u64,
+        reset_cause: 0u64,
+        reset_name: "",
         unknown_accesses: 0u64,
         unknown_first: "",
+        unknown_sample: Vec.new<str>(),
         exceptions: 0u64,
+        exception_first: "",
+        dropouts: 0u64,
+        silent: true,
+        silent_expected: false,
         screen: blank_check_screen(),
         audio: blank_check_audio("unchecked", "package missing"),
     }
@@ -894,9 +1048,16 @@ fn check_fail_simple(parts: CheckFailParts) -> CheckPackageResult {
         wall_ms: 0.0,
         state_hash: "",
         resets: 0u64,
+        reset_cause: 0u64,
+        reset_name: "",
         unknown_accesses: 0u64,
         unknown_first: "",
+        unknown_sample: Vec.new<str>(),
         exceptions: 0u64,
+        exception_first: "",
+        dropouts: 0u64,
+        silent: true,
+        silent_expected: false,
         screen: blank_check_screen(),
         audio: blank_check_audio("unchecked", parts.reason),
     }
@@ -952,6 +1113,7 @@ fn check_run_machine(
     let stop_fault_addr: u32 = 0u32
     let retired: u64 = 0u64
     let exceptions: u64 = 0u64
+    let exception_first: str = ""
     let halted: bool = false
     while m.cycle() < limit_cycles && !halted {
         let inner: u64 = 0u64
@@ -984,7 +1146,12 @@ fn check_run_machine(
                 break
             }
             match sr.exception {
-                .Some(_ex) => { exceptions += 1u64 }
+                .Some(ex) => {
+                    exceptions += 1u64
+                    if exception_first.is_empty() {
+                        exception_first = check_exception_text(ex)
+                    }
+                }
                 .None => {}
             }
             inner += 1u64
@@ -1005,6 +1172,9 @@ fn check_run_machine(
     let wall_ms: f64 = wall_ns.to_f64() / 1000000.0
     let pending_ex: u64 = m.cpu.exceptions.len()
     let exceptions_total: u64 = exceptions + pending_ex
+    if exception_first.is_empty() && pending_ex > 0u64 {
+        exception_first = check_pending_exception_text(m.cpu.exceptions[0])
+    }
 
     let core1_released: bool = m.bus.chip.cpu1_release
     let cores: u64 = if core1_released { 2u64 } else { 1u64 }
@@ -1018,11 +1188,19 @@ fn check_run_machine(
         analysis,
         pcm.view_of(),
         aud.dropouts,
+        aud.last_half_cycle,
+        aud.next_slot.to_u64(),
         aud.halves,
         aud.total_words,
         aud.overwritten,
         core1_released,
     )
+    let unknown_count: u64 = m.unknown_count()
+    let unknown_first: str = m.unknown_first()
+    let unknown_sample: Vec<str> = check_unknown_sample(m, 3u64)
+    let resets: u64 = m.bus.chip.resets.to_u64()
+    let reset_cause: u8 = m.bus.chip.reset_cause
+    let reset_name: str = if resets > 0u64 { check_reset_name(reset_cause) } else { "" }
 
     let status: str = "pass"
     let reason: str = ""
@@ -1044,26 +1222,29 @@ fn check_run_machine(
     } else if core1_released {
         status = "not_ready"
         reason = "two-core firmware: core 1 released, core 1 not modeled at step 4"
-    } else if !screen_info.ok {
-        status = "fail"
-        reason = "screen ${screen_info.status} (hash ${screen_info.hash}, nonblack ${screen_info.nonblack_pixels}, frames ${screen_info.frames})"
-    } else if audio_info.status == "mismatch" {
-        status = "fail"
-        reason = audio_info.reason.clone()
-    } else if requested_ms >= CHECK_FULL_MS && pcm.len() < CHECK_MIN_AUDIO_BYTES {
-        status = "fail"
-        reason = "short audio: got ${pcm.len()} bytes (< $CHECK_MIN_AUDIO_BYTES)"
-    } else if requested_ms >= CHECK_FULL_MS && audio_info.silent {
-        status = "fail"
-        reason = "silent audio: no non-zero samples in ${pcm.len()} bytes"
+    } else {
+        let gates: str = check_gate_reasons(
+            screen_info,
+            audio_info,
+            requested_ms,
+            pcm.len(),
+            unknown_count,
+            unknown_first,
+            unknown_sample.view_of(),
+            resets,
+            reset_cause,
+            exceptions_total,
+            exception_first,
+        )
+        if !gates.is_empty() {
+            status = "fail"
+            reason = gates
+        }
     }
 
     let pc_str: str = hex32(m.cpu.pc)
     let cycle: u64 = m.cycle()
     let ms: f64 = cycle.to_f64() / 240000.0
-    let unknown_count: u64 = m.unknown_count()
-    let unknown_first: str = m.unknown_first()
-    let resets: u64 = m.bus.chip.resets.to_u64()
     let halt_pc: u32 = m.cpu.pc
     let st: MachineState = MachineState {
         machine: m,
@@ -1091,9 +1272,16 @@ fn check_run_machine(
         wall_ms: wall_ms,
         state_hash: state_hash,
         resets: resets,
+        reset_cause: reset_cause.to_u64(),
+        reset_name: reset_name,
         unknown_accesses: unknown_count,
         unknown_first: unknown_first,
+        unknown_sample: unknown_sample,
         exceptions: exceptions_total,
+        exception_first: exception_first,
+        dropouts: audio_info.dropouts,
+        silent: audio_info.silent,
+        silent_expected: audio_info.silent_expected,
         screen: screen_info,
         audio: audio_info,
     }
@@ -1243,8 +1431,14 @@ pub fn check_execute(
     let audio_match: u64 = 0u64
     let audio_mismatch: u64 = 0u64
     let audio_unchecked: u64 = 0u64
+    let audio_silent_expected: u64 = 0u64
     let screen_ok: u64 = 0u64
     let screen_blank: u64 = 0u64
+    let unknown_packages: u64 = 0u64
+    let unknown_accesses: u64 = 0u64
+    let dropout_packages: u64 = 0u64
+    let reset_packages: u64 = 0u64
+    let exception_packages: u64 = 0u64
     let failures_all = Vec.new<CheckFailure>()
     let failures: Vec<CheckFailure> = Vec.new<CheckFailure>()
     let shown = Vec.new<CheckPackageResult>()
@@ -1277,10 +1471,26 @@ pub fn check_execute(
             } else {
                 audio_unchecked += 1u64
             }
+            if r.audio.silent_expected {
+                audio_silent_expected += 1u64
+            }
             if r.screen.ok {
                 screen_ok += 1u64
             } else {
                 screen_blank += 1u64
+            }
+            if r.unknown_accesses > 0u64 {
+                unknown_packages += 1u64
+                unknown_accesses += r.unknown_accesses
+            }
+            if r.dropouts > 0u64 {
+                dropout_packages += 1u64
+            }
+            if r.resets > 0u64 {
+                reset_packages += 1u64
+            }
+            if r.exceptions > 0u64 {
+                exception_packages += 1u64
             }
         }
         if i < CHECK_RESULT_CAP {
@@ -1325,8 +1535,14 @@ pub fn check_execute(
         audio_match: audio_match,
         audio_mismatch: audio_mismatch,
         audio_unchecked: audio_unchecked,
+        audio_silent_expected: audio_silent_expected,
         screen_ok: screen_ok,
         screen_blank: screen_blank,
+        unknown_packages: unknown_packages,
+        unknown_accesses: unknown_accesses,
+        dropout_packages: dropout_packages,
+        reset_packages: reset_packages,
+        exception_packages: exception_packages,
         failures: failures,
         failures_total: failures_total,
         results: shown,
@@ -1340,7 +1556,8 @@ pub fn check_execute(
 
 fn human_check_line(r: CheckPackageResult) -> str {
     if r.status == "pass" {
-        "pass ${r.id}: screen=${r.screen.status} audio=${r.audio.status} (${r.ms} ms, ${r.steps} steps, ${r.wall_ms} ms wall)\n"
+        let silent_note: str = if r.silent_expected { " silent=expected" } else { "" }
+        "pass ${r.id}: screen=${r.screen.status} audio=${r.audio.status}${silent_note} (${r.ms} ms, ${r.steps} steps, ${r.wall_ms} ms wall)\n"
     } else if r.status == "missing" {
         "missing ${r.id}: ${r.reason}\n"
     } else if r.status == "gap" {
@@ -1366,7 +1583,11 @@ pub fn human_check_summary(summary: CheckSummary) -> str {
         s.push("... ${summary.failures_total - summary.failures.len()} more failure(s) omitted\n")
     }
     s.push("check: ${summary.pass}/${summary.total} pass, ${summary.fail} fail, ${summary.gaps} gaps, ${summary.not_ready} not_ready, ${summary.missing} missing; checked ${summary.checked}; shard ${summary.shard}, ms ${summary.requested_ms}\n")
-    s.push("audio: ${summary.audio_match} match, ${summary.audio_mismatch} mismatch, ${summary.audio_unchecked} unchecked; screen: ${summary.screen_ok} ok, ${summary.screen_blank} blank\n")
+    s.push("audio: ${summary.audio_match} match (${summary.audio_silent_expected} expected silence), ${summary.audio_mismatch} mismatch, ${summary.audio_unchecked} unchecked; screen: ${summary.screen_ok} ok, ${summary.screen_blank} blank\n")
+    if summary.unknown_packages > 0u64 || summary.dropout_packages > 0u64
+        || summary.reset_packages > 0u64 || summary.exception_packages > 0u64 {
+        s.push("gates: unknown ${summary.unknown_packages} pkg (${summary.unknown_accesses} accesses), dropouts ${summary.dropout_packages} pkg, resets ${summary.reset_packages} pkg, exceptions ${summary.exception_packages} pkg\n")
+    }
     if !summary.out.is_empty() {
         s.push("out: ${summary.out}\n")
     }
@@ -1426,7 +1647,7 @@ pub fn check_run(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Std
                 emit_json<CheckSummary>(summary)
             } else if plan.quiet {
                 let s: str = ""
-                s.push("check: ${summary.pass}/${summary.total} pass, ${summary.fail} fail, ${summary.gaps} gaps, ${summary.not_ready} not_ready, ${summary.missing} missing; audio: ${summary.audio_match} match, ${summary.audio_mismatch} mismatch, ${summary.audio_unchecked} unchecked; screen: ${summary.screen_ok} ok, ${summary.screen_blank} blank; shard ${summary.shard}, ms ${summary.requested_ms}\n")
+                s.push("check: ${summary.pass}/${summary.total} pass, ${summary.fail} fail, ${summary.gaps} gaps, ${summary.not_ready} not_ready, ${summary.missing} missing; audio: ${summary.audio_match} match (${summary.audio_silent_expected} expected silence), ${summary.audio_mismatch} mismatch, ${summary.audio_unchecked} unchecked; screen: ${summary.screen_ok} ok, ${summary.screen_blank} blank; unknown ${summary.unknown_packages} pkg, dropouts ${summary.dropout_packages} pkg, resets ${summary.reset_packages} pkg, exceptions ${summary.exception_packages} pkg; shard ${summary.shard}, ms ${summary.requested_ms}\n")
                 let fi: u64 = 0u64
                 while fi < summary.failures.len() {
                     s.push("fail ${summary.failures[fi].id}: ${summary.failures[fi].reason}\n")
