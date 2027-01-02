@@ -1,0 +1,9 @@
+{
+  "bug_function_entry": "0x02000200",
+  "bad_instruction_pc": "0x02000212",
+  "wrong_base": "0x01c5a004",
+  "expected_base": "0x01c5a000",
+  "actual_value": "0x0000005a",
+  "expected_value": "0x00000064",
+  "reason": "The sum routine at 0x02000200 initializes its input pointer r6 with the constant 0x01C5A004 instead of 0x01C5A000. It therefore sums the four words at 0x01C5A004..0x01C5A010 (20+30+40+0 = 90 = 0x5A) rather than 0x01C5A000..0x01C5A00C (10+20+30+40 = 100 = 0x64), storing 0x5A at 0x01C5A020."
+}

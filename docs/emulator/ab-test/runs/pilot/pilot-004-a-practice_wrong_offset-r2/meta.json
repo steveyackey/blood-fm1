@@ -1,0 +1,29 @@
+{
+  "run_id": "pilot-004-a-practice_wrong_offset-r2",
+  "phase": "pilot",
+  "practice": true,
+  "order": 4,
+  "arm": "a",
+  "task": "practice_wrong_offset",
+  "repeat": 2,
+  "started_at": "2027-01-02T00:29:12.549356+00:00",
+  "duration_s": 18.278,
+  "status": "solved",
+  "solved": true,
+  "wrong": false,
+  "missing": false,
+  "usage": {
+    "input_tokens": 11085,
+    "output_tokens": 566,
+    "cached_tokens": 41216,
+    "total_tokens": 11651,
+    "calls": 4,
+    "error_calls": 0
+  },
+  "exit_code": 0,
+  "timeout": false,
+  "answer_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/pilot/pilot-004-a-practice_wrong_offset-r2/answer.json",
+  "log_path": "/Users/steveyackey/code/blood-fm1/docs/emulator/ab-test/runs/pilot/pilot-004-a-practice_wrong_offset-r2/agent.log",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "agent": ""
+}

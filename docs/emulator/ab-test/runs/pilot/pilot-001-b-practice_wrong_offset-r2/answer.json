@@ -1,0 +1,9 @@
+{
+  "bug_function_entry": "0x02000200",
+  "bad_instruction_pc": "0x02000212",
+  "wrong_base": "0x01C5A004",
+  "expected_base": "0x01C5A000",
+  "actual_value": "0x0000005A",
+  "expected_value": "0x00000064",
+  "reason": "The summing loop function at 0x02000200 loads the pointer r6 with 0x01C5A004 via li.u32 at 0x02000212, then sums 4 words starting there (20+30+40+0=90=0x5A) instead of starting at 0x01C5A000 (10+20+30+40=100=0x64)."
+}

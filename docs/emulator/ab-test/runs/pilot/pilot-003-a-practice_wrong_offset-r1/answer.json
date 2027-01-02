@@ -1,0 +1,9 @@
+{
+  "bug_function_entry": "0x02000200",
+  "bad_instruction_pc": "0x02000212",
+  "wrong_base": "0x01C5A004",
+  "expected_base": "0x01C5A000",
+  "actual_value": "0x0000005A",
+  "expected_value": "0x00000064",
+  "reason": "Sum routine at 0x02000200 initializes its base pointer with li.u32 r6 = 0x01C5A004 at 0x02000212 instead of 0x01C5A000, so it sums 0x01C5A004..0x01C5A010 (20+30+40+0=90) instead of 0x01C5A000..0x01C5A00C (10+20+30+40=100)."
+}
