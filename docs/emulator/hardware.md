@@ -9,8 +9,8 @@ Revisions read on 2027-01-01. Pin what you generate from.
 
 | Short name | Where | Best for |
 | --- | --- | --- |
-| isa | [tidelands/pi32v2-isa](https://github.com/tidelands/pi32v2-isa) `afcf24b` | Encodings, behaviour, chip recordings |
-| emu | [joakimeriksson/fm1-emu](https://github.com/joakimeriksson/fm1-emu) `80943d6` | Devices, boot, test catalogue |
+| isa | [tidelands/pi32v2-isa](https://github.com/tidelands/pi32v2-isa) `afcf24b` | Encodings, behavior, chip recordings |
+| emu | [joakimeriksson/fm1-emu](https://github.com/joakimeriksson/fm1-emu) `80943d6` | Devices, boot, test catalog |
 | wiki | [fm1-dev/wiki](https://github.com/fm1-dev/wiki) | Background, each fact tagged by evidence |
 | bsp | [hugelton/felucca-bsp](https://github.com/hugelton/felucca-bsp) | How firmware uses each device |
 | report | [fm1-emu report](https://joakimeriksson.github.io/fm1-emu/fm1-emu-report.pdf) | Emulator compared with a real unit |
@@ -48,7 +48,7 @@ Instructions are 2, 4 or 6 bytes. The table `isa/pi32v2.toml` has 1,171 forms, 1
 
 **Use three things from `isa` together:**
 
-1. `isa/pi32v2.toml`: encodings and syntax. Format in `docs/TABLE-FORMAT.md`. Its text describes behaviour in prose only.
+1. `isa/pi32v2.toml`: encodings and syntax. Format in `docs/TABLE-FORMAT.md`. Its text describes behavior in prose only.
 2. `tools/hwtest/semantics/*.py`: about 2,500 lines of runnable models that agree with the chip recordings.
 3. `hw/`: the recordings, to turn into tests.
 
@@ -82,7 +82,7 @@ From emu's `crates/fm1-soc/src/lib.rs` unless noted. Model them in the order of 
 | `0x10800` | TIMER4: free-running 24 MHz | | 3 |
 | `0x10900` | TIMER5: firmware tick, usually 10 kHz, from 6 MHz | 63 | 3 |
 | `0x11800` | USB device | | 6 |
-| `0x11900` | Analogue and PLL. Mostly stored values | | 3 |
+| `0x11900` | Analog and PLL. Mostly stored values | | 3 |
 | `0x11C00` | SPI0: flash chip | | 4 |
 | `0x11D00` | SPI1: screen | 16 | 3 |
 | `0x11E00` | SPI2: stock firmware's key scan, by DMA | 37 | 6 |

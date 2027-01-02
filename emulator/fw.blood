@@ -8,7 +8,7 @@ namespace emulator
 // the user shards with the pinned open pi32v2 LLVM toolchain, links them with
 // firmware/platform/crt0.S and fm1.ld, and writes fw.elf + fw.bin.
 
-pub const FW_USAGE: str = "usage: fm1 fw build <ENTRY> [options]\n  ENTRY                Blood entry function, e.g. firmware.blink.entry\n  -o, --out DIR        output directory (default: build/fw)\n  --blood BIN          Blood compiler to run (default: $$FM1_BLOOD or 'blood')\n  --toolchain DIR      pi32v2 LLVM toolchain root (default: $$FM1_PI32V2_LLVM)\n  --opt LEVEL          clang optimisation (default: 2)\n  --fwsc               also write DIR/fw.fwsc (an installable FM-1 app package)\n  --quiet              suppress progress lines\n  --help, -h           show this help\nOutputs DIR/fw.elf and DIR/fw.bin (load fw.bin with 'fm1 run --raw --entry 0x02000120').\nWith --fwsc also writes DIR/fw.fwsc (load with 'fm1 run DIR/fw.fwsc').\n"
+pub const FW_USAGE: str = "usage: fm1 fw build <ENTRY> [options]\n  ENTRY                Blood entry function, e.g. firmware.blink.entry\n  -o, --out DIR        output directory (default: build/fw)\n  --blood BIN          Blood compiler to run (default: $$FM1_BLOOD or 'blood')\n  --toolchain DIR      pi32v2 LLVM toolchain root (default: $$FM1_PI32V2_LLVM)\n  --opt LEVEL          clang optimization (default: 2)\n  --fwsc               also write DIR/fw.fwsc (an installable FM-1 app package)\n  --quiet              suppress progress lines\n  --help, -h           show this help\nOutputs DIR/fw.elf and DIR/fw.bin (load fw.bin with 'fm1 run --raw --entry 0x02000120').\nWith --fwsc also writes DIR/fw.fwsc (load with 'fm1 run DIR/fw.fwsc').\n"
 
 pub enum FwParse {
     Help

@@ -2,7 +2,7 @@ namespace package
 
 // Pure .fwsc package reader and flash builder for the FM-1 emulator.
 //
-// The format and edge-case behaviour follow fm1-emu crates/fm1-soc/src/fwsc.rs at
+// The format and edge-case behavior follow fm1-emu crates/fm1-soc/src/fwsc.rs at
 // pinned commit 80943d6 (MIT, Joakim Eriksson). This file keeps the small pure
 // primitives and data types; fwsc.blood holds the container/flash parser.
 // Boot info, USR patch-bank defaults and the SMK-37 trim record are board/chip steps:

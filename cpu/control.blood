@@ -452,7 +452,7 @@ pub fn exec<B: cpu.Bus>(mut st: cpu.Cpu, mut bus: B, dec: isa.Decoded) -> cpu.Ou
     }
         7u8 => {
         // AC791N application observation: illegal-instruction exception with
-        // EMU_MSG bit 1. The original delayed path is not modelled yet.
+        // EMU_MSG bit 1. The original delayed path is not modeled yet.
         st.schedule_exception(cpu.EXC_ILLEGAL, 0u32, 0u32, st.pc, 0u32)
         return cpu.Outcome.Continue
     }

@@ -2,7 +2,7 @@ namespace chip
 
 // P33 power-domain byte-serial port (0x13E08 CON, 0x13E0C DAT), watchdog
 // (WDT_CON 0x80), soft reset (PR_PWR 0xA0) and reset cause (RST_SRC 0x12).
-// Modelled from fm1-emu's p33.rs: a transfer is three byte exchanges with
+// Modeled from fm1-emu's p33.rs: a transfer is three byte exchanges with
 // CON bit 0 (chip select) held and bit 4 pulsing the start.
 
 pub const P33_CON: u32 = 0x13E08

@@ -6,7 +6,7 @@ run notes are in [firmware/demos/README.md](../../firmware/demos/README.md).
 
 | Demo | What it proves |
 | --- | --- |
-| `screen_bars` | SPI1 BUF/CNT + PC8 D/C -> ST7789 command parser, 240x240 RGB565 framebuffer, 8 colour bars |
+| `screen_bars` | SPI1 BUF/CNT + PC8 D/C -> ST7789 command parser, 240x240 RGB565 framebuffer, 8 color bars |
 | `led_blink` | GPIO port A/H LED pins, 74HC595 shift/latch columns, key-matrix row scan, key map |
 | `audio_tone` | ALNK0 stereo DMA halves, pending-bit poll/refill loop, zero dropouts |
 | `button_tone` | Matrix scan gates ALNK0 tone; silent with no key, audible at 0.375 peak with C4 held |

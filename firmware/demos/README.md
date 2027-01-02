@@ -5,7 +5,7 @@ through `firmware.mmio` (no hosted `std`, no module-level constants):
 
 | Demo | Entry | Hardware exercised |
 | --- | --- | --- |
-| `screen_bars.blood` | `firmware.demos.screen_bars.entry` | SPI1 BUF/CNT DMA + PC8 D/C -> ST7789 240x240 RGB565, 8 colour bars |
+| `screen_bars.blood` | `firmware.demos.screen_bars.entry` | SPI1 BUF/CNT DMA + PC8 D/C -> ST7789 240x240 RGB565, 8 color bars |
 | `led_blink.blood` | `firmware.demos.led_blink.entry` | GPIO LEDs PA9/PA10/PH6/PH9, 74HC595 key columns (PA4/PA3/PA1), row inputs (PA0/PA5-8/PB7), key map, status in RAM |
 | `audio_tone.blood` | `firmware.demos.audio_tone.entry` | ALNK0 stereo DMA double buffer, half-complete polling/refill, ~2.2 kHz square wave |
 | `button_tone.blood` | `firmware.demos.button_tone.entry` | Key-matrix scan gating ALNK0 square-wave output (silence until a key is held) |

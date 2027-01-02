@@ -173,7 +173,7 @@ Reset:
   cycle counter reads `cycles` only when DBG_CON (0x1EEE344) bits 0..2 are
   set (0 otherwise); guards/DBG words store; guard enforcement exceptions,
   PC-window checks, bus-invalid cause bits and SRAM2/cache RAM/0x01F00000 are
-  not modelled yet. PLL0 reset words are set to the bootloader values
+  not modeled yet. PLL0 reset words are set to the bootloader values
   `0x45400203`/`0x3F503026`.
 - SPI0 flash at `0x00011C00` (CON +0, BUF +8; CS = GPIO PD0 at `0x000500C0`,
   active low) drives a 1 MiB SPI NOR chip image, following fm1-emu's
@@ -200,7 +200,7 @@ Reset:
   image show `flash` at `XIP_FLASH_OFFSET + offset` (XIP 0x02000000 is flash
   offset `0x4000`), zero-padding at the flash end.
 - SFC `0x00040200..40` is store-only (fm1-emu does not map it). SFCENC
-  `0x00040300..0F` is modelled as in fm1-emu: `0x40300` CON (bit 0 decrypt,
+  `0x00040300..0F` is modeled as in fm1-emu: `0x40300` CON (bit 0 decrypt,
   bit 1 enable plain window), `0x4030C` UNENC_L, `0x40308` UNENC_H; with a
   chip key (`set_sfc_key`/`sfc_boot`, key `0x980F`) XIP blocks that show the
   chip are unscrambled in 32-byte blocks with `key ^ ((off - 0x4000) >> 2)`
@@ -228,7 +228,7 @@ Reset:
   and one bulk IN poll per frame. IRQs: SOF 8 and SIE/control 9, selected in
   the shared priority order per core bank; acknowledged through CON0 bit 12
   (SOF) and SIE register reads/writes. Chip reset replaces the controller
-  (keeping the cable plugged). USB audio recording is not modelled yet.
+  (keeping the cable plugged). USB audio recording is not modeled yet.
 - Bluetooth region returns 0 except the `0x2FC44` window word.
   HWDSP/EQ/SRC (FFT etc) are not mapped yet and log as unknown.
 - EMU_CON (0x1EEF0D0) and EMU_MSG (0x1EEF0D4) are mirrored in `emu_con_reg`,

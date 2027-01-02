@@ -2,7 +2,7 @@ namespace cpu
 
 // Memory/stack group replay checks plus directed tests for the fixture cases
 // whose hardware expectation depends on state the compact fixture does not
-// carry (neighbouring batch code for npc-relative loads, and the boot ROM's
+// carry (neighboring batch code for npc-relative loads, and the boot ROM's
 // usp/ssp/icfg/reti baseline for push.srmask).
 
 fn mem_fixture_load() -> ReplayFixture needs { std.sys.Fs } fails { std.sys.IoError, FixtureError } {

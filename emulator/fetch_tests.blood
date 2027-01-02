@@ -1,9 +1,9 @@
 namespace emulator
 
-test "catalogue has 527 entries and known manifests" {
-    let entries = load_catalogue()?
+test "catalog has 527 entries and known manifests" {
+    let entries = load_catalog()?
     assert entries.len() == 527u64
-    assert CATALOGUE_COUNT == 527u64
+    assert CATALOG_COUNT == 527u64
     match find_entry_index(entries, "386dx") {
         .Some(i) => {
             assert entries[i].package == "2ba90c24c0586c75"
@@ -147,8 +147,8 @@ test "parse fetch arguments" {
     }
 }
 
-fn sample_entry() -> CatalogueEntry {
-    CatalogueEntry {
+fn sample_entry() -> CatalogEntry {
+    CatalogEntry {
         id: "felucca",
         name: "Felucca",
         version: "1.8.5",
@@ -259,6 +259,6 @@ test "curl capture splitting, hub URL, filename and updated status" {
     assert updated.path == "/tmp/felucca-65e71cbb4c46e25f.fwsc"
     assert updated.bytes == 612216u64
     assert updated.reason.contains("version 1.8.6")
-    assert updated.reason.contains("catalogue audio hash unchecked")
+    assert updated.reason.contains("catalog audio hash unchecked")
     assert updated.reason.contains("https://thefirmwarehub.com/fw/felucca-1.8.6.fwsc")
 }

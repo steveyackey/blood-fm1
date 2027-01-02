@@ -1,5 +1,5 @@
 {
- "note": "FM-1 catalogue manifest, generated 2027-01-01 from fm1-emu (github.com/joakimeriksson/fm1-emu, commit 80943d6, MIT) web/firmwares.json and tests/catalog.json. The package hash is the first 16 hex digits of SHA-256 of the .fwsc bytes; audio is the first 16 hex of SHA-256 of the first audio_bytes bytes of raw s16le 44.1 kHz stereo output under catalog_check.py's script. Do not commit firmware packages.",
+ "note": "FM-1 catalog manifest, generated 2027-01-01 from fm1-emu (github.com/joakimeriksson/fm1-emu, commit 80943d6, MIT) web/firmwares.json and tests/catalog.json. The package hash is the first 16 hex digits of SHA-256 of the .fwsc bytes; audio is the first 16 hex of SHA-256 of the first audio_bytes bytes of raw s16le 44.1 kHz stereo output under catalog_check.py's script. Do not commit firmware packages.",
  "source": {
   "repo": "https://github.com/joakimeriksson/fm1-emu",
   "commit": "80943d6",

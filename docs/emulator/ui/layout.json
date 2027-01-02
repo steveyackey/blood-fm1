@@ -46,7 +46,7 @@
     },
     "pixel_format": "RGB565, high byte first, 240x240, origin top-left",
     "backlight_pin": "PA2, active low",
-    "render": "nearest-neighbour; draw the 240x240 framebuffer unmodified (no UI text on the LCD)",
+    "render": "nearest-neighbor; draw the 240x240 framebuffer unmodified (no UI text on the LCD)",
     "placeholder_svg_id": "lcd-placeholder",
     "lcd_region_svg_id": "lcd-region"
   },

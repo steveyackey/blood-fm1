@@ -1,6 +1,6 @@
 // Audio helpers for `fm1 check` and `fm1 audio --wav`: convert the FM-1
 // ALNK0 32-bit words (24-bit signed sample in the low bits) to s16le, write
-// 44.1 kHz stereo WAV, hash raw PCM for the catalogue, and summarize a stream.
+// 44.1 kHz stereo WAV, hash raw PCM for the catalog, and summarize a stream.
 //
 // The sample conversion matches fm1-emu's `((w as i32) >> 8).clamp(-32768, 32767)`
 // (crates/fm1-soc/src/lib.rs): one 32-bit ALNK word becomes one i16 sample;

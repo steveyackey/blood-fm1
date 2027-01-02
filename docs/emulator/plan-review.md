@@ -7,7 +7,7 @@ below are the changes needed to keep the checks honest and to avoid rework.
 
 ## Blockers for Steve
 
-1. **Repository licence — resolved 2027-01-01.** Steve chose MIT: `LICENSE` (MIT, Copyright
+1. **Repository license — resolved 2027-01-01.** Steve chose MIT: `LICENSE` (MIT, Copyright
    2027 Steve Yackey) and `THIRD_PARTY_NOTICES.md` (fm1-emu MIT, pi32v2-isa CC0/MIT-0, FM-1
    wiki CC BY-SA 4.0 facts restated) are in the repo root. Do not copy anything from
    Felucca/fm1-base (MPL-2.0) or Felucca itself (GPL-3.0).
@@ -72,19 +72,19 @@ below are the changes needed to keep the checks honest and to avoid rework.
   option for a dev command; whichever is chosen, keep `fm1 fetch` out of hermetic builds/tests
   and verify package SHA-256 after download, with retries and a resumable cache.
 
-## Catalogue and tests
+## Catalog and tests
 
 - **"Makes the sound its script asks for" and "draws its screen" have no oracle.** The only
-  stored catalogue data is `tests/catalog.json` (package hash, byte count, first 16 hex of
+  stored catalog data is `tests/catalog.json` (package hash, byte count, first 16 hex of
   SHA-256 of audio). fm1-emu's `firmware_shots.py` produces screenshots but not golden hashes.
   Define the gate: for audio use the catalog hash or a recorded, explained difference (as the
   plan says), plus semantic checks (non-silent, expected pitch/peak, zero dropouts); for the
   screen require a non-blank frame whose hash matches a stored golden generated from
   fm1-emu/the reference, or explicitly accept "frame produced, no SPI protocol error, one
   reference screenshot reviewed". Without this, "527/527 draw their screen" is unmeasurable.
-- **`nix flake check` is offline and cannot fetch the catalogue.** Keep hermetic unit tests
+- **`nix flake check` is offline and cannot fetch the catalog.** Keep hermetic unit tests
   (synthetic tiny fixtures, table examples, replay vectors that fit in the repo) in the Nix
-  check; put the 527-package catalogue in a separate `fm1 check --all` integration run with a
+  check; put the 527-package catalog in a separate `fm1 check --all` integration run with a
   local cache and shard support. Do not commit firmware packages. `tests/catalog.json` and the
   package URL manifest can be committed as data (MIT, with notice).
 - **"Ten packages" are unspecified.** Name the ten for the step 0 check, and include at least
@@ -98,20 +98,20 @@ below are the changes needed to keep the checks honest and to avoid rework.
   two-core audio can differ between JIT and interpreter while `catalog_check.py` requires them
   to match. Settle this before step 6 makes V15's hash binding; until then treat two-core hashes
   as informational.
-- **Catalogue package fallback, already stale on 2027-01-01.** fm1-emu's fetcher falls back to
+- **Catalog package fallback, already stale on 2027-01-01.** fm1-emu's fetcher falls back to
   newer builds when the original URL disappears, and hashes then stop matching. Checked today:
-  `felucca-1.8.5.fwsc` (the catalogued hash) is HTTP 404 and the Hub now serves 1.8.6
-  (`65e71cbb…`, catalogued `c4d82ec1…`); `67-0.2-beta.fwsc` is 404 and the Hub serves
-  0.3-beta (`73c8660b…`, catalogued `e2279905…`); `386dx-2.0.fwsc` still matches. So the step 0
-  check must name ten packages that still match today, and the catalogue gate must report
+  `felucca-1.8.5.fwsc` (the cataloged hash) is HTTP 404 and the Hub now serves 1.8.6
+  (`65e71cbb…`, cataloged `c4d82ec1…`); `67-0.2-beta.fwsc` is 404 and the Hub serves
+  0.3-beta (`73c8660b…`, cataloged `e2279905…`); `386dx-2.0.fwsc` still matches. So the step 0
+  check must name ten packages that still match today, and the catalog gate must report
   missing/rebuilt packages as unchecked (fm1-emu's `--max-unchecked` pattern) rather than fail
   or silently accept the new build. Step 3's Felucca check should use a fetched current
   package with semantic screen/audio checks, not the 1.8.5 audio hash. Long-term reproducibility
   needs an archive/mirror of the hashed packages. A full `fm1 fetch --all` on 2027-01-01 now
-  resolves **525 of 527** packages: **416** match the catalogued pinned hash, **108** are stale
-  pinned URLs replaced by the Hub's current build (`updated`, actual hash recorded, catalogue
+  resolves **525 of 527** packages: **416** match the cataloged pinned hash, **108** are stale
+  pinned URLs replaced by the Hub's current build (`updated`, actual hash recorded, catalog
   audio hash unchecked), **1** is the embedded installer (`april`, pinned hash matches), and
-  **2** (`pitoresq`, `vcsfm1`) are unavailable (404, absent from the Hub). The catalogue gate's
+  **2** (`pitoresq`, `vcsfm1`) are unavailable (404, absent from the Hub). The catalog gate's
   real denominator is therefore "hashed packages still available" plus a Hub-fallback/archive
   plan; report the counts separately, and expect audio hashes to be checked only for the 416.
 
@@ -160,7 +160,7 @@ below are the changes needed to keep the checks honest and to avoid rework.
   in one place; update after step 0.
 - `debug` in the architecture diagram should say "pure (no Fs/Clock)".
 - The `run` `until` list should include a guest cycle condition if tests need exact stops;
-  `until: ms` is enough for the catalogue script, but exact checkpoint comparison benefits
+  `until: ms` is enough for the catalog script, but exact checkpoint comparison benefits
   from `cycle`.
 - `input` with a time earlier than the current session cycle should be defined (error, or
   rewind and replay); silence is ambiguous.
@@ -175,9 +175,9 @@ Built in subagents, one milestone at a time, with the check for each step review
 next starts. Parallelism only within a step and only on disjoint files/members:
 
 1. Step 0: (a) workspace members, caps, flake rename; (b) LLVM 22 change in blood-nix and Mac
-   verification; (c) `fm1 fetch` + catalogue manifest; then run the step 0 checks.
+   verification; (c) `fm1 fetch` + catalog manifest; then run the step 0 checks.
 2. Step 1: (a) `.fwsc` reader/flash image; (b) decode table generator + disassembler; then
-   checks on all table examples and catalogue unpack.
+   checks on all table examples and catalog unpack.
 3. Step 2: CPU semantics (port from pi32v2-isa models) in slices, replay tests, `fm1 run` JSON
    and canonical state hash.
 4. Step 2b onward as written, with the blockers above resolved first.

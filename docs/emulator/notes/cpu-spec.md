@@ -50,7 +50,7 @@ cycle is part of the machine state, so include it in the snapshot/hash header.
 `Machine::start` (`machine.rs:1386-1413`) starts `pc=entry`, `r0=BOOT_PARAMS=0x01C7FC00` (header at
 `+0x18`, `fwsc-spec.md` §5), other registers/flags/icfg 0, and `user=true`; `stock_boot` writes the boot
 object (`fm1-soc/lib.rs:1718-1754`). Keep the boot object address and initial register block as a
-`BootState` parameter; default user-facing boots to the recording, with an emu-compat option for catalogue
+`BootState` parameter; default user-facing boots to the recording, with an emu-compat option for catalog
 hashes. Do not hard-code the address. Also note emu's `RAM_SIZE=1<<20` (`machine.rs:1304`) while the plan
 and wiki say 512 KiB; make `ram_size` configurable, default 512 KiB (boot params fit in 512 KiB).
 
@@ -113,7 +113,7 @@ and wiki say 512 KiB; make `ram_size` configurable, default 512 KiB (boot params
 
 ## 3. Instruction semantics
 
-Authoritative behaviour: `isa/tools/hwtest/semantics/*.py` (~2,500 lines, checked against all hw
+Authoritative behavior: `isa/tools/hwtest/semantics/*.py` (~2,500 lines, checked against all hw
 captures; especially `p.py` arithmetic/logic/shifts/constants/bitops, `r.py` multiply/DSP, `s.py`
 float/divide, `m2.py` memory/rmw, `b2.py` branches, `v3.py` blocks/pairs/rep, `k2.py` stack/special
 registers, `q.py` DSP saturating/abs, `d2.py` memory multiply). When sources disagree, replay hardware
@@ -169,7 +169,7 @@ and is not safe for bit-exact floats.
   range end by input sign; rounding modes even/trunc/ceil/floor. `ftof` rounds float to whole float
   (rounding modes), NaN → sign|`0x7FC00000`, inf unchanged.
 - `ftof.half` (f32→binary16 in low half, preserves upper half) and `ftof.full` (binary16 low half→f32)
-  preserve NaN class/sign, drop payload: half NaN = `0x7E00`/`0x7C01` (quiet/signalling), full NaN =
+  preserve NaN class/sign, drop payload: half NaN = `0x7E00`/`0x7C01` (quiet/signaling), full NaN =
   `0x7FC00000`/`0x7F800001`; infinities `0x7C00`/`0x7F800000`. `itof` signed, `utof` unsigned.
 - `copex` values use the documented formulas (`COPEX.md`) within ≈2.5e-7 relative/absolute (integer
   products/logs looser); modes 15/31 are history-dependent and not deterministic from visible state.
@@ -206,7 +206,7 @@ RAM/XIP slices and an optional device callback, and have `chip` wrap it without 
 
 Step-2 address map (rest from `hardware.md`/`fm1-soc/lib.rs` for later steps):
 
-| Region | Range | Behaviour in step 2 |
+| Region | Range | Behavior in step 2 |
 | --- | --- | --- |
 | RAM | `0x01C00000 + 0..ram_size` (512 KiB default) | fast path LE byte/half/word; `0x01C7FC00`/boot object inside; invalidate predecode on writes to RAM code |
 | XIP | `0x02000000 + xip[..]` | read-only flash window/code; `fetch32` and loads; writes recorded as unknown/flash-write fault |

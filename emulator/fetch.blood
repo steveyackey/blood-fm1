@@ -1,6 +1,6 @@
 namespace emulator
 
-pub const FETCH_USAGE: str = "usage: fm1 fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n  ID...       catalogue package ids to fetch\n  --all       fetch every catalogue package\n  --cache DIR cache directory (default: $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --json      print machine-readable JSON summary and results\nStale pinned URLs fall back to The Firmware Hub's current package. Such 'updated' packages are stored under their actual hash prefix and their catalogue audio hash is unchecked.\n"
+pub const FETCH_USAGE: str = "usage: fm1 fetch [ID ...] [--all] [--cache DIR] [--json] [--help]\n  ID...       catalog package ids to fetch\n  --all       fetch every catalog package\n  --cache DIR cache directory (default: $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --json      print machine-readable JSON summary and results\nStale pinned URLs fall back to The Firmware Hub's current package. Such 'updated' packages are stored under their actual hash prefix and their catalog audio hash is unchecked.\n"
 
 pub const HUB_ORIGIN: str = "https://thefirmwarehub.com"
 pub const HUB_CATALOG_URL: str = "https://thefirmwarehub.com/catalog.json"
@@ -108,7 +108,7 @@ pub fn parse_fetch_args(args: [str]) -> FetchParse {
     FetchParse.Fetch { ids: ids, all: all, json: json, cache: cache }
 }
 
-pub fn find_entry_index(entries: [CatalogueEntry], id: str) -> Option<u64> {
+pub fn find_entry_index(entries: [CatalogEntry], id: str) -> Option<u64> {
     let i = 0u64
     let n = entries.len()
     while i < n {
@@ -134,7 +134,7 @@ pub fn cache_file_name_for(id: str, prefix: str) -> str {
     "${id}-${prefix}.fwsc"
 }
 
-fn cache_file_name(entry: CatalogueEntry) -> str {
+fn cache_file_name(entry: CatalogEntry) -> str {
     cache_file_name_for(entry.id, entry.package)
 }
 
@@ -246,7 +246,7 @@ pub fn decode_embedded_base64(payload: str) -> Option<Vec<u8>> {
 }
 
 fn make_result(
-    entry: CatalogueEntry,
+    entry: CatalogEntry,
     status: str,
     path: str,
     bytes: u64,
@@ -270,12 +270,12 @@ pub fn updated_reason(pinned_reason: str, url: str, version: str) -> str {
     if !version.is_empty() {
         reason.push(" (version $version)")
     }
-    reason.push("; catalogue audio hash unchecked")
+    reason.push("; catalog audio hash unchecked")
     reason
 }
 
 pub fn make_updated(
-    entry: CatalogueEntry,
+    entry: CatalogEntry,
     path: str,
     bytes: u64,
     actual: str,
@@ -311,7 +311,7 @@ fn remove_if_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn unknown_id_reason(entries: [CatalogueEntry], id: str) -> str {
+fn unknown_id_reason(entries: [CatalogEntry], id: str) -> str {
     let msg = "unknown package id '$id'."
     let n = entries.len()
     let i = 0u64
@@ -422,7 +422,7 @@ fn ensure_hub_loaded(mut state: HubState) needs { std.sys.Process } {
 }
 
 fn fetch_embedded(
-    entry: CatalogueEntry,
+    entry: CatalogEntry,
     cache_dir: str,
     final_path: str,
 ) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
@@ -473,7 +473,7 @@ fn fetch_embedded(
 }
 
 fn fetch_hub_updated(
-    entry: CatalogueEntry,
+    entry: CatalogEntry,
     cache_dir: str,
     mut hub: HubState,
     pinned_reason: str,
@@ -556,7 +556,7 @@ fn fetch_hub_updated(
 }
 
 pub fn fetch_one_with_hub(
-    entry: CatalogueEntry,
+    entry: CatalogEntry,
     cache_dir: str,
     mut hub: HubState,
 ) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
@@ -632,7 +632,7 @@ pub fn fetch_one_with_hub(
     make_result(entry, "failed", final_path, 0u64, "", reason)
 }
 
-pub fn fetch_one(entry: CatalogueEntry, cache_dir: str) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
+pub fn fetch_one(entry: CatalogEntry, cache_dir: str) -> FetchResult needs { std.sys.Fs, std.sys.Process } {
     let hub = new_hub_state()
     fetch_one_with_hub(entry, cache_dir, mut hub)
 }
@@ -658,7 +658,7 @@ pub fn say(s: str) -> bool needs { std.sys.Stdio } {
 }
 
 fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let cat_result = try load_catalogue()
+    let cat_result = try load_catalog()
     match cat_result {
         .Ok(entries) => {
             let results = Vec.new<FetchResult>()
@@ -723,7 +723,7 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
                 k = k + 1u64
             }
             let note = if updated > 0u64 {
-                "updated packages come from The Firmware Hub; their catalogue audio hash is unchecked"
+                "updated packages come from The Firmware Hub; their catalog audio hash is unchecked"
             } else {
                 ""
             }
@@ -774,7 +774,7 @@ fn fetch_with_cache(plan: FetchPlan, cache_dir: str) -> u8 needs { std.sys.Fs, s
             0u8
         }
         .Err(e) => {
-            std.sys.Stdio.eprintln("fm1 fetch: cannot load built-in catalogue: $e")
+            std.sys.Stdio.eprintln("fm1 fetch: cannot load built-in catalog: $e")
             1u8
         }
     }

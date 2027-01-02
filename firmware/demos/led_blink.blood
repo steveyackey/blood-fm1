@@ -66,7 +66,7 @@ fn select_column(col: u32) needs { firmware.mmio.Mmio } {
     latch_columns()
 }
 
-// Busy wait that keeps a real volatile read so it cannot be optimised away.
+// Busy wait that keeps a real volatile read so it cannot be optimized away.
 @overflow(wrap)
 fn delay(iterations: u32) needs { firmware.mmio.Mmio } {
     let i: u32 = 0u32

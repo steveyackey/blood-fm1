@@ -59,7 +59,7 @@ background process can hold the same session later without changing the commands
 ```sh
 fm1 run felucca --ms 3000 --keys "2000:C4,2500:C4^" --out run/ --json
 fm1 run build/app.elf --until fault --json
-fm1 check --all --shard 1/8 --json        # catalogue
+fm1 check --all --shard 1/8 --json        # catalog
 fm1 disasm app.fwsc --at 0x02000120 --count 40
 fm1 compare felucca --with trace.txt      # first difference from a reference trace
 fm1 replay run/session.json               # exact repeat of an earlier run
@@ -70,7 +70,7 @@ fm1 run --session s1 --until sound --max-ms 500 --json
 fm1 screen --session s1                   # prints the PNG's path
 ```
 
-A firmware is a catalogue id, `.fwsc`, `.bin` or `.elf`. With `--out`, a run writes `result.json`, `screen.png`,
+A firmware is a catalog id, `.fwsc`, `.bin` or `.elf`. With `--out`, a run writes `result.json`, `screen.png`,
 `audio.wav` and `session.json`. Exit codes: 0 reached its goal, 1 the firmware failed, 2 bad usage, 3 emulator gap.
 Code 3 matters: it separates "your firmware is broken" from "we have not built that yet".
 

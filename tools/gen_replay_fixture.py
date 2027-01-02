@@ -16,9 +16,9 @@ DIR defaults to $PI32V2_ISA, else ~/.cache/blood-fm1/refs/isa.  The table
 git checkout its HEAD must be the pinned commit.  `--check` regenerates in memory,
 verifies the expected counts/size, and compares with the committed FILE.
 
-Source licence: the pi32v2 table and hardware recordings are CC0-1.0
+Source license: the pi32v2 table and hardware recordings are CC0-1.0
 (Julius Vitkauskas / tidelands/pi32v2-isa).  The filter and pair-partner encoding
-restate the MIT-0 `tools/hw_replay.py` / `tools/hwtest/gen.py` behaviour.
+restate the MIT-0 `tools/hw_replay.py` / `tools/hwtest/gen.py` behavior.
 
 File format (version 1, all integers little-endian, offsets u32 from file start):
 

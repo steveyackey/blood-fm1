@@ -34,11 +34,11 @@ unit).
 | --- | --- | --- |
 | Top edge strip | `y = 0..24` | Room for port nubs that protrude above the body top edge |
 | Body | `x=0, y=24, w=1000, h=590, rx=32` | Aspect `1000:590 = 1.695`; reference photo body ~1748 x 1030 px (1.70) |
-| Body material | pearl-grey plastic, light top bevel (`y=24..48`), soft bottom shade, 1.6-unit edge stroke | Own palette, flat vector |
-| Screen glass | `x=258, y=62, w=236, h=240, rx=26` | 23.6% of body width, centred at x=376, y=182 |
+| Body material | pearl-gray plastic, light top bevel (`y=24..48`), soft bottom shade, 1.6-unit edge stroke | Own palette, flat vector |
+| Screen glass | `x=258, y=62, w=236, h=240, rx=26` | 23.6% of body width, centerd at x=376, y=182 |
 | LCD active rect | `x=288, y=94, w=176, h=176` | Square for 240x240 px; **0.73333 units/LCD px**; glass margins 30 left/right, 32 top/bottom |
 | Keyboard well | `x=37, y=363, w=929, h=217, rx=24` | Dark slate-blue recess; 92.9% of body width |
-| OCT well | `x=61, y=278, w=146, h=46, rx=9` | Two buttons, 56 x 32, centres y=302 |
+| OCT well | `x=61, y=278, w=146, h=46, rx=9` | Two buttons, 56 x 32, centers y=302 |
 | Button grid well | `x=530, y=187, w=404, h=138, rx=14` | 6 x 2 buttons, 54 x 48, rx=8 |
 | Top-edge ports | power switch, power LED, USB-C, MIDI TRS, phones | See section 5 |
 
@@ -51,7 +51,7 @@ x=128..1876, y=44..1074. Design mapping: `x_d = (x_px - 128) * 0.572`,
 1. **Body**: 1748 x 1030 px -> 1000 x 590 units; corner radius 32. Reserve
    24 units above the body top for the top-edge ports, giving 1000 x 620.
 2. **Screen**: glass 575..988 px, 110..525 px -> 236 x 240 units at
-   (258, 62), radius 26. LCD window inside: 176 x 176 at (288, 94), centred
+   (258, 62), radius 26. LCD window inside: 176 x 176 at (288, 94), centerd
    (30/32 unit margins). Do not make the LCD non-square for 240x240 pixels.
 3. **Left encoders + MASTER**: 2x2 cluster. Top row baseline label y=72,
    knobs cy=108: MASTER (68,108) r=27, SELECT (177,108) r=24. Lower row label
@@ -59,7 +59,7 @@ x=128..1876, y=44..1074. Design mapping: `x_d = (x_px - 128) * 0.572`,
 4. **Right encoders**: four in a row, cy=108, r=24, cx = 564, 679, 794, 909;
    labels KNOB1..KNOB4 baseline y=72. Faint 12-tick index ring around every
    knob (own design, radius r+4.5..r+7.5).
-5. **OCT pair**: recessed well (61,278,146,46); buttons 56 x 32 at centres
+5. **OCT pair**: recessed well (61,278,146,46); buttons 56 x 32 at centers
    (93,302) "OCT-" and (175,302) "OCT+".
 6. **Button grid**: recessed well (530,187,404,138); columns
    `cx = 569 + 65.4*i` (569, 634.4, 699.8, 765.2, 830.6, 896), rows cy=222
@@ -114,7 +114,7 @@ SELECT/PRESETS/ALGORITHM (E0/E1/E6) is provisional (see section 9).
 
 ### Buttons (controls 0..13)
 
-| Control | Label | x | y | w | h | rx | Matrix row, col | LED colour |
+| Control | Label | x | y | w | h | rx | Matrix row, col | LED color |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
 | 0 | OCT- | 65 | 286 | 56 | 32 | 7 | PA8, 0 | warm white |
 | 1 | OCT+ | 147 | 286 | 56 | 32 | 7 | PA8, 1 | warm white |
@@ -132,8 +132,8 @@ SELECT/PRESETS/ALGORITHM (E0/E1/E6) is provisional (see section 9).
 | 13 | REC | 869 | 262 | 54 | 48 | 8 | PA6, 7 | red |
 
 Each button's LED is under its cap and backlights its legend (there is no
-separate LED window on the button face). The printed legend colour is
-muted when unlit (green for PLAY/STOP, red for REC, pale grey otherwise) and
+separate LED window on the button face). The printed legend color is
+muted when unlit (green for PLAY/STOP, red for REC, pale gray otherwise) and
 becomes emissive with duty. The id-to-label order 2..13 is a provisional
 row-major convention; the `(row, col)` pair for each id is exact from
 `hardware.md`. See section 9.
@@ -188,10 +188,10 @@ tiny printed labels on the top bevel.
 | Element | Geometry in layout.json | Purpose / state |
 | --- | --- | --- |
 | Power slide switch | base x=186..242, y=10..27; slider 24 x 17, off x=190, on x=214; hit rect (182,4,64,40) | Horizontal drag/toggle; feeds emulator power state. Left = off, right = on |
-| Power LED | circle centre (170,34), r=4.2 on the top bevel | Off `#36423c`, on `#57f08c` with glow; optional low-battery amber `#ffb020` |
-| USB-C | capsule centre (304,17), 40 x 12 | Decoration/hit note; USB device, power, recovery |
-| MIDI TRS | circle centre (456,19), r=8.5 | 3.5 mm TRS MIDI in (UART1); optional activity blink is UI-only |
-| Phones | circle centre (532,19), r=8.5 | 3.5 mm stereo headphones/line out; jack switch PB5 |
+| Power LED | circle center (170,34), r=4.2 on the top bevel | Off `#36423c`, on `#57f08c` with glow; optional low-battery amber `#ffb020` |
+| USB-C | capsule center (304,17), 40 x 12 | Decoration/hit note; USB device, power, recovery |
+| MIDI TRS | circle center (456,19), r=8.5 | 3.5 mm TRS MIDI in (UART1); optional activity blink is UI-only |
+| Phones | circle center (532,19), r=8.5 | 3.5 mm stereo headphones/line out; jack switch PB5 |
 | Bevel labels | y=39.6, 7.4 units, bold, `#7c8794` | POWER (214), USB-C (304), MIDI (456), PHONES (532) |
 
 Bevel labels and port positions are estimates from the teardown board photos.
@@ -199,9 +199,9 @@ No logo or brand text appears anywhere on the panel or bevel.
 
 ## 5. Palette and materials
 
-`ui/palette.json` holds every named colour. Key values:
+`ui/palette.json` holds every named color. Key values:
 
-| Material | Colours |
+| Material | Colors |
 | --- | --- |
 | Shell | top `#eef1f4`, mid `#dadfe5`, low `#c6cdd6`, edge `#98a2ad`; bevel highlight white 90% -> 0 |
 | Printed shell labels | `#2e3641` (10.5 units, bold, letter-spacing 1.5); bevel labels `#7c8794` |
@@ -215,28 +215,28 @@ No logo or brand text appears anywhere on the panel or bevel.
 | Interaction (UI overlay) | hover `#59b8ff` at 75%, 1.6-unit stroke; pressed shade ~18% darker |
 
 The palette is our own. It was chosen for a clean flat-vector look close to
-the real light-grey shell and dark slate wells; it was not sampled pixel by
+the real light-gray shell and dark slate wells; it was not sampled pixel by
 pixel from any photo.
 
 ## 6. Visual states
 
 Numeric parameters also live under `states` in `layout.json`.
 
-| State | Behaviour |
+| State | Behavior |
 | --- | --- |
 | Idle | `panel.svg`: power off (switch left, power LED off), screen placeholder dark, all key/button LEDs unlit, encoders at rest angles |
 | Active | `panel_active.svg`: power on (switch right, green power LED), sample LCD art, graded LED duties, one pressed key, rotated encoders; shows the intended look |
 | Hover | UI overlay: stroke hovered control's hit shape with `#59b8ff`, width 1.6 units, opacity 0.75; only while the pointer is inside the hit region |
 | Pressed key | Translate key content down 1.6 units, switch to pressed gradient, highlight fades to 4%; LED window follows the key |
 | Pressed button | Translate content down 1.4 units, pressed gradient; legend LED follows |
-| Key LED | Duty `d` in 0..1 from emulated column duty. Core colour `mix(#465062, #fff6e6, 0.25 + 0.75*d)`; glow rect `#ffe9c4`, opacity `0.55 + 0.45*d`, Gaussian blur sd 3.4, group opacity `0.35 + 0.65*d` |
-| Button LED | Duty `d > 0`: emissive legend redrawn in glow colour with Gaussian blur, group opacity `0.35 + 0.65*d`, plus 14% cap tint; `d = 0`: muted printed legend only |
+| Key LED | Duty `d` in 0..1 from emulated column duty. Core color `mix(#465062, #fff6e6, 0.25 + 0.75*d)`; glow rect `#ffe9c4`, opacity `0.55 + 0.45*d`, Gaussian blur sd 3.4, group opacity `0.35 + 0.65*d` |
+| Button LED | Duty `d > 0`: emissive legend redrawn in glow color with Gaussian blur, group opacity `0.35 + 0.65*d`, plus 14% cap tint; `d = 0`: muted printed legend only |
 | LED off / power off | All LEDs unlit; if powered but brightness 0, draw unlit bases only |
 | Encoder rotation | Pointer rotates clockwise from 12 o'clock by accumulated relative steps; no absolute state, no press state |
 | MASTER | Pointer angle clamped to -135..+135 deg and mapped linearly to ADC 0..1023 (10-bit). Pointer is longer and thicker than encoder pointers |
 | Power LED | Off dark green; on `#57f08c` with glow; optional low-battery amber |
 | Screen backlight | PA2 low = lit. Backlight off: draw `#05070b` over the LCD rect, keep glass gloss (optional 0.35..1.0 dim multiplier later) |
-| Screen content | Only the emulated 240x240 framebuffer, nearest-neighbour, unmodified. No UI text on the LCD. `panel_active.svg`'s "FM SYNTH" screen is our own sample artwork marked "SAMPLE UI", not firmware |
+| Screen content | Only the emulated 240x240 framebuffer, nearest-neighbor, unmodified. No UI text on the LCD. `panel_active.svg`'s "FM SYNTH" screen is our own sample artwork marked "SAMPLE UI", not firmware |
 
 `panel_active.svg` demonstrates graded duties: keys F3 0.35, A3 0.65, C4 1.0
 (pressed), E4 0.80, G4 0.50, C5 0.20; buttons PLAY/STOP 1.0, ENV 0.55, GLO
@@ -246,7 +246,7 @@ MASTER 20 deg.
 ## 7. Input mapping
 
 - **Controls 0..40**: `layout.json.controls[control]` gives `kind`, rect
-  `x,y,w,h,rx`, centre, `hit_pad`, matrix `{row, col}` (PA5..PA8, 0..10) and
+  `x,y,w,h,rx`, center, `hit_pad`, matrix `{row, col}` (PA5..PA8, 0..10) and
   LED descriptor. Hit test = point inside rect inflated by `hit_pad` (keys
   2.0, buttons 3.0 units). Feed the matrix `(row, col)`, not a semantic
   action: the firmware's key-scan table decides meaning.
@@ -256,7 +256,7 @@ MASTER 20 deg.
   suggest 14 units vertical travel or 22 degrees circular travel per step.
   Emit quadrature transitions (A/B contacts) via the board's encoder model;
   the UI only accumulates its own pointer angle for drawing.
-- **MASTER**: drag angle relative to knob centre, clockwise from 12 o'clock,
+- **MASTER**: drag angle relative to knob center, clockwise from 12 o'clock,
   clamped to -135..+135 deg -> ADC `round((deg + 135) / 270 * 1023)`.
 - **Power switch**: hit rect (182,4,64,40), drag horizontally or click to
   toggle; off = left, on = right.
@@ -295,7 +295,7 @@ SVG structure: layers `layer-ports`, `layer-body`, `layer-encoders`,
 
 ## 9. Reference uncertainties
 
-1. **Button id order 2..13**: the wiki says the labelled-button ids follow
+1. **Button id order 2..13**: the wiki says the labeled-button ids follow
    each firmware's own table. We adopt row-major (`FX=2, SEL=3, ENV=4, LFO=5,
    EDIT=6, GLO=7, HOME=8, SAVE=9, ARP=10, SEQ=11, PLAY=12, REC=13`). The
    matrix `(row, col)` for each id is exact. Consequence: if a firmware's
@@ -308,7 +308,7 @@ SVG structure: layers `layer-ports`, `layer-body`, `layer-encoders`,
 3. **Top-edge port positions**: estimated from board photos; the front photo
    hides the edge. Order (power switch, USB-C, MIDI, phones) is from the
    teardown; exact x offsets are ±20 units.
-4. **Exact dimensions in millimetres** are not published; all proportions
+4. **Exact dimensions in millimeters** are not published; all proportions
    are photo-derived. The body aspect 1.695 matches the front photo (1.70).
 5. **Speaker grille**: none on the front; the speaker is internal in the rear
    shell (~28 mm, behind the left side as seen from the back).
@@ -330,7 +330,7 @@ SVG structure: layers `layer-ports`, `layer-body`, `layer-encoders`,
       PNG, JSON).
 - [x] No stock firmware UI, screenshot, icon, font file or manual artwork is
       copied. The "FM SYNTH" screen in `panel_active.svg` is original sample
-      art drawn in this file's own primitives and labelled "SAMPLE UI".
+      art drawn in this file's own primitives and labeled "SAMPLE UI".
 - [x] Text uses a generic system font stack (Helvetica Neue / Helvetica /
       Arial), no embedded or copied font data.
 - [x] Printed words are functional control names only (OCT-, OCT+, FX, SEL,
@@ -340,7 +340,7 @@ SVG structure: layers `layer-ports`, `layer-body`, `layer-encoders`,
 - [x] Layout and control arrangement are functional facts (not protectable
       expression); the visual rendering, shading, palette, icons, tick rings
       and sample UI are original.
-- [x] Project licence is MIT; art files carry no third-party licence
+- [x] Project license is MIT; art files carry no third-party license
       obligation. `THIRD_PARTY_NOTICES.md` needs no addition for these files.
 - [x] Optional user skins stay user-supplied local files, never committed or
       shipped.
@@ -365,12 +365,12 @@ background, under the gloss.
 
 **LCD inset.** The emulator produces a 240x240 RGB565 framebuffer. Upload or
 copy it unchanged into a 240x240 texture and draw it at design rect
-(288, 94, 176, 176) with nearest-neighbour sampling. At window scale `s`,
+(288, 94, 176, 176) with nearest-neighbor sampling. At window scale `s`,
 the LCD covers `176*s` device pixels; to keep LCD pixels crisp choose
 `s = n * 240 / 176` (n = integer LCD pixel scale): n=1 gives a 1364 x 846
 window with a 240 px LCD; n=3 gives ~4091 x 2536 device px (2045 x 1268
 logical at 2x Retina) with a 720 px LCD. On resize, fit
-`s_fit = min(win_w/1000, win_h/620)`, letterbox centred, and snap to the
+`s_fit = min(win_w/1000, win_h/620)`, letterbox centerd, and snap to the
 nearest allowed `n*240/176` within a small tolerance if crisp LCD is
 wanted; otherwise use `s_fit` with nearest sampling. Never smooth or tint
 the LCD buffer in the panel. Backlight (PA2) gates display: when off, fill
@@ -403,7 +403,7 @@ and slides the switch left. Power on reverses it. Keep backlight independent
 | Milestone | Use of this design |
 | --- | --- |
 | U0 | This document, `layout.json`, `palette.json`, SVG/PNG mockups; Steve approves the close-illustration direction |
-| U1 | Window shell: draw body, glass and LCD rect only (no controls needed); nearest-neighbour 240x240 LCD from a loaded `.fwsc`; `s` math and letterboxing implemented; compare screenshot to the glass/LCD placement here |
+| U1 | Window shell: draw body, glass and LCD rect only (no controls needed); nearest-neighbor 240x240 LCD from a loaded `.fwsc`; `s` math and letterboxing implemented; compare screenshot to the glass/LCD placement here |
 | U2 | Full panel skin from `layout.json`: 27 keys, 14 buttons, OCT pair, 7 encoders, MASTER, power switch; hit regions and matrix/ADC/encoder feeding; LED duty overlays; hover/pressed states; headless hit tests on all 41 controls + 8 rotary + power |
 | U3 | No art change needed; optional USB/MIDI activity hints on ports must remain UI-level and never alter emulation. Audio/MIDI events stay cycle-stamped as planned |
 | U4 | Debug overlays draw above the panel, leaving panel art untouched; screen capture can export the LCD only (240x240) or the composed panel; status bar sits outside or over the top strip without shifting panel geometry |
@@ -412,7 +412,7 @@ and slides the switch left. Power on reverses it. Keep backlight independent
 **Testing hooks.** Headless: JSON schema/consistency check (41 controls,
 27 keys, 14 buttons, 7 encoders, all matrix entries unique and matching
 `hardware.md`), hit tests at 1x/2x/3x (including boundaries and registered
-keys/buttons), LED duty -> colour/opacity mapping, MASTER angle -> ADC
+keys/buttons), LED duty -> color/opacity mapping, MASTER angle -> ADC
 endpoints, encoder step direction. Visual: golden renders of `panel.svg`
 and `panel_active.svg` at 2x; compare against committed PNGs; confirm no
 `<image>` element, no external URL and no brand strings in the SVGs.

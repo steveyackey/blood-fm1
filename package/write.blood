@@ -4,7 +4,7 @@ namespace package
 //
 // The package layout follows the MIT-0 reference tools/hwtest/fm1app.py
 // (`app.fwsc --from-elf app.elf`) with the boot-area records that the FM-1
-// catalogue packages and this package's reader require:
+// catalog packages and this package's reader require:
 //
 //   * 20-container-block header (`FM-1_901` default identity), UFW header and
 //     one type-0 entry named `flash.bin`, both masked with 0xFFFF;
@@ -113,7 +113,7 @@ fn put_name(mut dst: Vec<u8>, at: u64, name: str) {
 // A 32-byte package record/head: crc16(+2..32) at +0, data CRC at +2,
 // address/offset at +4, length/size at +8, attribute/flags at +12, 0xFF at
 // +13, last flag at +14, 16-byte NUL-padded name at +16. Matches fm1app.py's
-// `record` and the catalogue directory heads.
+// `record` and the catalog directory heads.
 fn make_record(name: str, address: u32, length: u32, attribute: u8, data_crc: u16, last: bool) -> Vec<u8> {
     let h = Vec.filled(32u64, 0u8)
     h.put_u16_le(2u64, data_crc)

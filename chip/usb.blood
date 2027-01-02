@@ -2,7 +2,7 @@ namespace chip
 
 // AC791N full-speed USB device controller (Mentor MUSB FS byte map behind
 // JieLi's register window at 0x11800) and a deterministic host on the other
-// end of the cable, modelled on fm1-emu's `crates/fm1-soc/src/usb.rs`.
+// end of the cable, modeled on fm1-emu's `crates/fm1-soc/src/usb.rs`.
 //
 // Register window: 0x11800..0x1183f (16 words).
 //   0x11800 CON0  bit 0 on, bit 2 SIE out of reset, bits 10/11 SOF/SIE IRQ

@@ -116,7 +116,7 @@ Visual states:
   intensity = emulated column duty. All 41 tactile controls are clickable;
   encoders drag circularly/vertically to emit relative steps; MASTER is a
   rotary drag producing the 10-bit ADC value.
-- **Screen:** nearest-neighbour upscale of the emulated RGB565 framebuffer
+- **Screen:** nearest-neighbor upscale of the emulated RGB565 framebuffer
   (with optional smoothing toggle later). Backlight state gates brightness.
   Nothing is drawn on the LCD by the UI itself.
 - **Power:** power switch reflects emulator power state; power LED shows on,
@@ -161,7 +161,7 @@ emulator core / session layer (shared with fm1 CLI)
   `emulator` if needed. `ui` is added with `blood pkg add ui`; `flake.nix`
   gets the generated `package.lock`/`pkgCacheHash` and builds the window
   program alongside `fm1`.
-- **Shared session layer:** live play already has a defined lock behaviour
+- **Shared session layer:** live play already has a defined lock behavior
   (`agent-api.md`: live play needs one long process holding the session lock;
   other commands are told so). The window is that long process: it loads a
   session, steps the machine under the lock, and saves/checkpoints

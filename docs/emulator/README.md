@@ -18,13 +18,13 @@ from research only: no emulator code exists yet.
 
 | Gate | Passes when |
 | --- | --- |
-| Catalogue | Every FM-1 package in fm1-emu's `web/firmwares.json` with a hash in `tests/catalog.json` (527 on 2026-12-23) boots, draws its screen, and makes the sound its script asks for, with no unknown instruction |
-| Stock | M-VAVE V15 is in that catalogue. V16 also passes, from a copy the user supplies |
+| Catalog | Every FM-1 package in fm1-emu's `web/firmwares.json` with a hash in `tests/catalog.json` (527 on 2026-12-23) boots, draws its screen, and makes the sound its script asks for, with no unknown instruction |
+| Stock | M-VAVE V15 is in that catalog. V16 also passes, from a copy the user supplies |
 | Our own | Everything built from `firmware/` runs too, including builds that are broken on purpose |
 | Agent | An agent using only the documented tools finds the cause of a planted crash, a planted audio dropout and a planted memory overwrite |
 
-Always report the catalogue result as a count, such as "412 of 527". List each failure with its reason.
-A firmware that needs Wi-Fi, Bluetooth or an SD card must still boot and play. Those devices are not modelled at first.
+Always report the catalog result as a count, such as "412 of 527". List each failure with its reason.
+A firmware that needs Wi-Fi, Bluetooth or an SD card must still boot and play. Those devices are not modeled at first.
 
 Not in scope: the SMK-37 (same chip, other board), plugins (VST/AU), a browser build. Keep the board separate
 from the chip so they stay possible.
@@ -32,7 +32,7 @@ from the chip so they stay possible.
 ## Decisions
 
 1. **Write it in Blood, and learn from fm1-emu.** [fm1-emu](https://github.com/joakimeriksson/fm1-emu) (Rust, MIT)
-   already runs this catalogue. Port its knowledge with the MIT notice, and use it as the reference to compare with.
+   already runs this catalog. Port its knowledge with the MIT notice, and use it as the reference to compare with.
    Our reason to exist is debugging, which it lacks: its remote API has no breakpoints, memory, registers or
    snapshots, and its plan lists a GDB stub as not started.
 2. **Agent control comes first, not last.** The first CPU milestone already ships `fm1 run` with JSON output. The
@@ -63,9 +63,9 @@ The [background document](https://claude.ai/artifact/JStHnpoHXqUBA4QxKM4Gft) is 
 | It says | We do | Why |
 | --- | --- | --- |
 | Get Tide on real hardware first | Emulator first | That is the current goal |
-| Check against one small firmware | Check against the whole catalogue | Success is any firmware |
+| Check against one small firmware | Check against the whole catalog | Success is any firmware |
 | Debugger after the core, GDB protocol first | Debug API with the core, GDB last | Agents are the first users |
-| Generate the decoder from `pi32v2-isa` | Same, and take the instruction behaviour from there too | It has runnable models checked on the chip, which the document does not mention |
+| Generate the decoder from `pi32v2-isa` | Same, and take the instruction behavior from there too | It has runnable models checked on the chip, which the document does not mention |
 
 ## LLVM: stay current
 
@@ -150,14 +150,14 @@ Each step has a check. Do not start the next until it passes. Write the result i
 
 **0. Ground work.** Move the host to LLVM 22. Add the workspace members with `caps`. Rename the built program from
 `fm1-emulator` to `fm1` in `flake.nix` and `.gitignore`. Add `fm1 fetch`, which downloads
-catalogue packages into a cache outside the repo and verifies each hash.
+catalog packages into a cache outside the repo and verifies each hash.
 *Check:* `blood check`, `blood test` and `nix flake check` pass. Ten packages fetch with matching hashes.
 
 **1. Packages and disassembler.** Read `.fwsc`, build the 1 MiB flash image and the code window. Generate the decode
 table from `isa/pi32v2.toml`.
-*Check:* every example in the table disassembles to its listed text. Every catalogue package unpacks with good CRCs.
+*Check:* every example in the table disassembles to its listed text. Every catalog package unpacks with good CRCs.
 
-**2. CPU, with `fm1 run` and JSON output.** Implement instruction behaviour and exceptions. Import the chip recordings as
+**2. CPU, with `fm1 run` and JSON output.** Implement instruction behavior and exceptions. Import the chip recordings as
 tests. Define the canonical `Machine` state/hash format and the result JSON contract here, so step 2b does not
 retrofit them. Use bit-exact integer/softfloat operations for pi32v2 floats, not host `f32`.
 *Check:* all replayable single-instruction recordings match (about 14,000 exist). Each exception is listed with a
@@ -172,7 +172,7 @@ Breakpoints, memory, registers, disassembly, trace, snapshots and screen in [age
 *Check:* Felucca boots to its home screen, plays a note from a key press, and an agent does both using
 only the chosen interface. A smaller A/B repeat with screen and audio tasks confirms the choice.
 
-**4. Single-core catalogue.** UART MIDI, the ADC, flash reads and writes, CRC unit, watchdog, resets.
+**4. Single-core catalog.** UART MIDI, the ADC, flash reads and writes, CRC unit, watchdog, resets.
 *Check:* report the count. Audio hashes match `tests/catalog.json` for single-core firmwares, or the first
 difference is explained.
 
@@ -183,7 +183,7 @@ difference is explained.
 *Check:* M-VAVE V15 boots, plays and keeps both cores running for 60 seconds.
 
 **7. The long tail.** FFT and vector engine, EQ, resampler, `copex`, then whatever the failure list says.
-*Check:* the whole catalogue gate, run on a schedule in shards.
+*Check:* the whole catalog gate, run on a schedule in shards.
 
 **8. Live use and real timing.** Window, sound, MIDI devices, then the `device` timing profile. The window is drawn
 with Blood's `ui` package in its own member, laid out like an FM-1 with original art; see [ui-plan.md](ui-plan.md).
@@ -202,11 +202,11 @@ Agents debug and test without a window, so it comes last. If live play matters s
 - **Do not chase hashes blindly.** An audio hash pins fm1-emu's timing choices as well as its correctness. A firmware
   that boots, draws and plays correctly passes the gate even if its hash differs, once the reason is written down.
 
-## Licences
+## Licenses
 
-This is a reading of the licence files, not legal advice.
+This is a reading of the license files, not legal advice.
 
-| Source | Licence | Use |
+| Source | License | Use |
 | --- | --- | --- |
 | fm1-emu | MIT | Port code and the hash list. Keep the notice |
 | pi32v2-isa table and docs | CC0 | Generate from it freely |
@@ -226,7 +226,7 @@ still-open meaning of `firmware/`.
 - fm1-emu was read, not built or run. Its speeds and results are its author's.
 - None of the emulator design has been tried. Only the Blood checks named above were run, on x86-64 Linux.
 - fm1-emu's `docs/stock-firmware.md` says two-core audio can differ between its JIT and interpreter, while its
-  catalogue check requires them to match. Settle which holds before trusting two-core hashes.
+  catalog check requires them to match. Settle which holds before trusting two-core hashes.
 - How opencode passes an image from an MCP tool to the model is not documented. Every screen result therefore also
   gives a file path. Its docs do say the read tool passes PNG files to the model.
 - The sizes and limits in the A/B test are estimates. The pilot should correct them before the full run.

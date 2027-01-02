@@ -665,7 +665,7 @@ pub fn copex_pair(mode_in: u32, x: u32, y: u32) -> (u32, u32) {
         let by: i64 = bit_len64(ay).to_i64()
         let p: i64 = xi * yi
         let neg: bool = p < 0i64
-        // Powers of two affect the recorded normalisation by one.
+        // Powers of two affect the recorded normalization by one.
         let p2x: bool = (ax & (ax - 1u64)) == 0u64
         let p2y: bool = (ay & (ay - 1u64)) == 0u64
         let s: i64 = 27i64 - bx - by
@@ -937,7 +937,7 @@ small_s = sa
     let sign: u32 = if sum < 0i64 { 1u32 } else { 0u32 }
     let mant: u64 = abs64(sum).to_u64()
     let expf: i64 = big_e
-    // Normalise to [0x800000, 0x1000000)
+    // Normalize to [0x800000, 0x1000000)
     let bl: u32 = bit_len64(mant)
     if bl > 24u32 {
         let shl: u32 = bl - 24u32

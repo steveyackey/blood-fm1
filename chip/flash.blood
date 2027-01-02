@@ -1,7 +1,7 @@
 namespace chip
 
 // SPI0 (0x11C00) + external 1 MiB SPI NOR flash + SFCENC unscrambling of the
-// XIP window. Modelled from fm1-emu `crates/fm1-soc/src/spiflash.rs` and the
+// XIP window. Modeled from fm1-emu `crates/fm1-soc/src/spiflash.rs` and the
 // SFCENC path in `lib.rs`:
 //
 //   * chip select is GPIO PD0 (port D bit 0, 0x500C0), active low;
@@ -14,7 +14,7 @@ namespace chip
 //     02 page program (commits on CS release), C7 chip erase (on release).
 //
 // Erase and page program complete at once (status never reports WIP busy);
-// they update `Chip.flash` in place and synchronise the XIP window / SFCENC
+// they update `Chip.flash` in place and synchronize the XIP window / SFCENC
 // view. Power-loss injection: `flash_cut_at` (1-based op number, 0 = off)
 // cuts that erase/program half way and makes later ops no-ops, as
 // FM1_FLASH_CUT does in fm1-emu.
@@ -401,7 +401,7 @@ priv fn xip_block(mut c: Chip, blk: u32) {
     }
 }
 
-/// Synchronise the XIP window with the last flash change ([lo, hi)). With a
+/// Synchronize the XIP window with the last flash change ([lo, hi)). With a
 /// chip key set, whole 32-byte blocks that show the flash are decoded
 /// through SFCENC and remembered for later SFCENC rereads.
 pub fn Chip.sync_xip(mut c: Chip) {

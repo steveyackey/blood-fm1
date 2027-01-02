@@ -105,7 +105,7 @@ inside the pin-event list.
 ## Approximations / missing
 
 - Key analog velocity/pressure pills and row divider resistances are not
-  modelled: channels 0/1/2 read `row_analog` (default 1023 open).
+  modeled: channels 0/1/2 read `row_analog` (default 1023 open).
 - Encoder debounce/detent filtering is left to firmware; the board supplies
   raw Gray contacts and a simple timed transition queue (one transition per
   2 ms at 240 MHz, configurable).

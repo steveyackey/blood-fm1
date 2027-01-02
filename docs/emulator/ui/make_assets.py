@@ -5,7 +5,7 @@ Outputs (all in this directory):
   panel.svg         idle front panel (original vector art, screen placeholder)
   panel_active.svg  powered-on mockup with sample screen art and lit LEDs
   layout.json       machine-readable geometry, hit regions, matrix mapping
-  palette.json      palette / material colours
+  palette.json      palette / material colors
 
 This script is original work for the blood-fm1 project (MIT). Numbers come
 from public hardware facts (240x240 LCD, 27 keys F3..G5, 14 buttons, 7
@@ -90,7 +90,7 @@ def mat(cid):
 
 # ---------------------------------------------------------------- buttons
 BUTTONS = [
-    # id, label lines, group, cx, cy, w, h, rx, led colour, legend printed colour
+    # id, label lines, group, cx, cy, w, h, rx, led color, legend printed color
     dict(id=0, lines=["OCT\u2212"], group="oct", cx=93, cy=302, w=56, h=32, rx=7,
          led="white", printed="btn_legend", label="OCT-"),
     dict(id=1, lines=["OCT+"], group="oct", cx=175, cy=302, w=56, h=32, rx=7,
@@ -130,7 +130,7 @@ for i, n in enumerate(NOTE_NAMES):
     if "#" not in n:
         WHITE_SLOT[i] = float(wi)
         wi += 1
-# black keys sit on the half slot between neighbouring whites
+# black keys sit on the half slot between neighboring whites
 BLACK_SLOT = {}
 for i, n in enumerate(NOTE_NAMES):
     if "#" in n:
@@ -778,7 +778,7 @@ def build_layout():
                                          bottom=(GLASS["y"] + GLASS["h"]) - (LCD["y"] + LCD["h"])),
             "pixel_format": "RGB565, high byte first, 240x240, origin top-left",
             "backlight_pin": "PA2, active low",
-            "render": "nearest-neighbour; draw the 240x240 framebuffer unmodified (no UI text on the LCD)",
+            "render": "nearest-neighbor; draw the 240x240 framebuffer unmodified (no UI text on the LCD)",
             "placeholder_svg_id": "lcd-placeholder",
             "lcd_region_svg_id": "lcd-region",
         },
@@ -885,7 +885,7 @@ def main():
             "note": "Own palette for the original vector panel art; not sampled from photos or firmware UI.",
             "colors": P,
             "materials": {
-                "body": "cool pearl-grey plastic, light top bevel, darker bottom edge",
+                "body": "cool pearl-gray plastic, light top bevel, darker bottom edge",
                 "well": "dark slate-blue recessed plastic",
                 "keycaps": "graphite pill keys with translucent LED slot",
                 "buttons": "graphite rounded-square caps with backlit legends",

@@ -127,7 +127,7 @@ in package order; require `offset!=0`, `size!=0`, `size%0x1000==0`, `base%0x1000
 `LDR_DATA_LO=max(FL_APP_END,0x97000)`), never the data area. Raw bytes, no commit record; loader
 writes first sector last, skips unchanged sectors, keeps regions whose flash CRC-16 equals the
 entry CRC-16, aborts if a sector carries saved-object marker `X0X0`. For a fresh image, lay each
-valid region at `base` after 101. To match fm1-emu byte-for-byte on the catalogue omit 102 and log
+valid region at `base` after 101. To match fm1-emu byte-for-byte on the catalog omit 102 and log
 when present; implement it behind a flag until a gate package needs it.
 
 ## 5. Flash build and boot state
@@ -169,7 +169,7 @@ MAC). `flash_key` (`fwsc.rs:264-288`) walks directory from 0x20, returns the fir
 
 **Address discrepancy:** recording `r0=0x01C7FE08` (header `0x01C7FE20`) vs fm1-emu
 `BOOT_PARAMS=0x01C7FC00` (header `0x01C7FC18`). Layout is identical and stock apps read via `r0`.
-Keep the address a parameter; match the recording in Blood unless a catalogue firmware depends on
+Keep the address a parameter; match the recording in Blood unless a catalog firmware depends on
 the fixed address.
 
 ## 6. Web `fwsc.js` vs Rust `fwsc.rs`
@@ -179,8 +179,8 @@ not `blocks`); requires a **CRC-checked** `isd_config.ini` (no unchecked fallbac
 flags `0x81`; finds `app.bin` only with `flags==0x82`; trims trailing `0xFF` from its size and
 returns just app bytes (no `PRCT`/`EXT_RESERVED`, no 101/102 resources, no `xip`/flash).
 `flashFromPackage` returns the raw type-0 image. Rust accepts `app.bin` by name regardless of
-flags and keeps the full size. Use Rust semantics for catalogue parity; log any difference.
-`tools/fwsc_extract.mjs` wraps `appFromPackage`; `web/fwsc.test.mjs` tests Hub/catalogue fetching.
+flags and keeps the full size. Use Rust semantics for catalog parity; log any difference.
+`tools/fwsc_extract.mjs` wraps `appFromPackage`; `web/fwsc.test.mjs` tests Hub/catalog fetching.
 
 ## 7. Errors and edge cases (return errors, never panic)
 
@@ -226,11 +226,11 @@ Write a small independent fixture builder (do not copy the Rust test helper) and
 10. **Flash/boot**: `full_flash` fills `0xFF`; 101 laid; blank USR gets 8 voices + `INIT VOICE`
     and zero settings while written USR stays; SMK trim defaults/marker; `write_boot_info` words
     and unmasked head, no key -> chip 0; `sfc_boot` registers for `app_end` above/below 0x4000.
-11. **Catalogue smoke**: fixture 1 wrapped with a fake `tests/catalog.json` hash/byte entry.
+11. **Catalog smoke**: fixture 1 wrapped with a fake `tests/catalog.json` hash/byte entry.
 
-## 9. Catalogue package sanity conditions
+## 9. Catalog package sanity conditions
 
-Catalogue = `web/firmwares.json` (528 firmware entries, 1 `byo`, plus 3 skipped IDs) intersected
+Catalog = `web/firmwares.json` (528 firmware entries, 1 `byo`, plus 3 skipped IDs) intersected
 with `tests/catalog.json` (527 on 2026-12-23). Every package must satisfy:
 1. File exists; size `>= 20*0x30` and `<= 8 MiB`.
 2. `SHA-256(file)` first 16 lowercase hex == `catalog[id].package`; mismatch is
