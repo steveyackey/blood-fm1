@@ -8,7 +8,7 @@ Hardware facts are in [hardware.md](../emulator/hardware.md). How Blood becomes 
 
 ## Goal
 
-**An instrument to play and sample into an MPC for lofi tracks, with great pads and textures.**
+**An instrument to play and sample into an Akai MPC Sample for lofi tracks, with great pads and textures.**
 
 - Pads and textures come first. The MPC already has plenty of drums.
 - It should do "all kinds of stuff too", so it holds several sound engines behind one interface.
@@ -80,31 +80,47 @@ the key contacts with no added hardware. That can follow as an option, off by de
 These are what set it apart from a general synth:
 
 - **Hold.** Latch a chord and keep both hands for the knobs and the MPC.
-- **Chord.** One key plays a chord, in a chosen scale. This suits sampling one pad hit per chord.
-- **Drone.** The sound never ends and its movement repeats on an exact number of bars, so a sampled loop joins cleanly.
+- **Chord.** One key plays a chord, in a chosen scale. The MPC Sample holds one sample per pad and has no keyboard
+  instrument of its own, so one chord per pad is the natural way to use it. This is a main feature, not an extra.
+- **Drone.** The sound never ends and its movement repeats every 1, 2, 4 or 8 bars. The MPC Sample can record for
+  exactly the length of its sequence, so the loop joins cleanly with no trimming.
 - **Dry.** One button bypasses space and bed, to sample a clean note and add effects on the MPC.
 - **Repeatable.** Every note can restart its phases and noise from the same seed, so retakes match. Off by default,
   because drifting is the nicer sound.
 - **Clock.** Wow, LFOs and drones can follow MIDI clock from the MPC.
 
-Notes from the MPC play the engine, so the MPC can also step through keys while it records.
+- **Pad notes.** The MPC Sample's empty pads can send MIDI. Let each incoming note trigger a stored chord or note, and
+  learn the note numbers by pressing a pad, because the manual does not list them.
 
-## Connecting to the MPC
+## Connecting to the MPC Sample
+
+Facts here are from Akai's [user guide](https://cdn.inmusicbrands.com/akai/sample/MPC%20Sample%20-%20User%20Guide%20-%20v1.0.pdf) (version 1.0)
+and [FAQ](https://support.akaipro.com/en/support/solutions/articles/69000876967-mpc-sample-frequently-asked-questions).
+Nothing has been tried on a unit.
 
 | Route | What it needs | Status |
 | --- | --- | --- |
-| Line out to MPC input, MPC MIDI out to FM-1 TRS MIDI in | Cables, possibly a DIN to TRS adapter | **First.** The FM-1 has TRS MIDI in only, no out |
-| USB MIDI both ways | Our USB device code | Later. Lets the FM-1 keys play the MPC |
-| USB audio | USB code plus an audio interface descriptor | Later. Clean digital recording |
+| Sound: FM-1 headphone jack to the MPC's rear inputs | A cable from one 3.5 mm stereo plug to two 1/4" mono plugs | **First.** Records 24-bit, 44.1 kHz stereo |
+| Notes and clock: MPC MIDI OUT to FM-1 MIDI in | A 3.5 mm TRS MIDI cable | **First** |
+| FM-1 keys playing the MPC | The FM-1 has no MIDI out jack, so this needs USB and a computer between them | Not planned |
+| USB audio into the MPC | A computer between them | Not planned for the MPC. See below |
 
-USB audio looks possible. Akai says MPCs support class-compliant interfaces
-([support page](https://support.akaipro.com/en/support/solutions/articles/69000859194-mpc-series-class-compliant-audio-interface-support)),
-and its MPC X manual asks for [44.1 kHz and a 128-sample buffer](https://www.manualslib.com/manual/3354237/Akai-Mpc-X.html?page=490).
-[fm-1-control](https://github.com/benja0496-cmd/fm-1-control) already brings another FM-1 firmware's USB audio and
-MIDI onto an MPC. Its author tested one MPC Live III. Learn from its findings, but do not copy its code: it is GPL.
+Settings on the MPC Sample:
 
-Two cautions. Before relying on USB audio, check whether the MPC keeps its own outputs while the FM-1 is the
-selected interface. The FM-1's audio clock runs at 44,117.6 Hz, so USB must send an extra frame about every 8.5 ms.
+- SHIFT + SAMPLE: Source `Rear`, and Rec Length `Seq` for loops. Set the level with REC GAIN.
+- SHIFT + PAD 8: MIDI Port `External`, Pad MIDI Out `Empty`, MIDI Sync Out `Midi Clock`.
+
+The MPC Sample comes with a Type A MIDI adapter. We found no source for which wiring type the FM-1's jack uses. If a
+plain TRS cable passes no notes, try one that swaps tip and ring.
+
+**USB between the two is unlikely to work.** Akai describes the MPC Sample's USB-C port only as something you plug
+into a computer, tablet or phone. The FM-1 is that kind of device too, and two such devices cannot talk directly.
+Larger MPCs do accept USB audio interfaces, and [fm-1-control](https://github.com/benja0496-cmd/fm-1-control) (GPL, do
+not copy its code) uses that on an MPC Live III, but it does not carry over. The FM-1 can act as the USB host with
+other firmware, so that is worth a try much later, and not a reason to plan around.
+
+USB is still useful for recording the FM-1 on the Mac. Its audio clock runs at 44,117.6 Hz, so USB must send an extra
+frame about every 8.5 ms.
 
 ## blood-sound
 
@@ -114,7 +130,8 @@ Blood also ships a smaller `audio` package with buffers, filters and a compact s
 
 ### Use it today, with no firmware
 
-It renders WAV files that load straight into an MPC. This was tried on Linux, and each of ten pads rendered in
+It renders WAV files for the MPC Sample, which imports 16 or 24-bit WAV at 44.1, 48 or 96 kHz. Copy them to a microSD
+card in the MPC, in `MPC-Sample/Samples`. This was tried on Linux, and each of ten pads rendered in
 about a second:
 
 ```sh
@@ -280,9 +297,9 @@ Each step ends with a check that someone else can repeat. Emulator checks go in 
 | 4 | **RAM app on a real FM-1**, after the backup | Screen, keys, knobs and sound work. Flash read back afterwards is identical. The measured cycle count goes in `hardware.md` |
 | 5 | `safe`, `store`, presets | Emulator: cutting power at every write keeps the old or the new preset. A planted crash reaches the safe screen |
 | 6 | **Flash install**, after the rehearsal | Installed, used, returned to stock, and installed again |
-| 7 | TRS MIDI in, clock, hold, chord, drone, `bed` | **First real use.** Steve plays it from the MPC and samples a pad into a track |
+| 7 | TRS MIDI in, clock, hold, chord, drone, `bed` | **First real use.** Steve plays it from the MPC Sample's empty pads and samples a four-bar drone that loops cleanly |
 | 8 | `keys` and `grain`, more presets | Each engine fits the budget and has eight presets worth keeping |
-| 9 | USB MIDI, then USB audio | The MPC sees both. Ten minutes of recording has no dropouts |
+| 9 | USB MIDI, then USB audio, for the Mac | The Mac sees both. Ten minutes of recording has no dropouts. Optional: nothing for the MPC Sample depends on it |
 | 10 | Standalone: sequencer, then drums | Gets its own plan, after step 7 shows what is fun |
 
 Steps 1 and 2 can run side by side. Step 1 needs nothing from the FM-1, so it is the quickest way to hear whether
@@ -304,7 +321,7 @@ This repo is MIT.
 
 ## Not known yet
 
-- Which MPC Steve has, which decides the cables and whether USB audio is worth it.
+- Which TRS MIDI wiring the FM-1 uses, and which notes the MPC Sample's pads send. Step 7 answers both.
 - Which flash chip, stock version and panel Steve's FM-1 has.
 - How much slower real hardware is than one cycle per instruction. Step 4 answers it.
 - Whether anything here sounds good. Step 1 answers it.
