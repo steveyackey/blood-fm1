@@ -1,0 +1,20 @@
+{
+  "name": "DEEP SPACE",
+  "engine": "pad",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.42,
+    "movement": 0.85,
+    "attack": 0.65,
+    "release": 0.85,
+    "tape": 0.35,
+    "space": 0.9,
+    "bed": 0.1
+  },
+  "description": "Slow, wide and wet.",
+  "tags": [
+    "builtin",
+    "pad"
+  ]
+}

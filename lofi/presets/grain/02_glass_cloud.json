@@ -1,0 +1,20 @@
+{
+  "name": "GLASS CLOUD",
+  "engine": "grain",
+  "variant": 2,
+  "dry": false,
+  "macros": {
+    "tone": 0.68,
+    "movement": 0.35,
+    "attack": 0.2,
+    "release": 0.75,
+    "tape": 0.35,
+    "space": 0.62,
+    "bed": 0.06
+  },
+  "description": "Bright glass partials drifting.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

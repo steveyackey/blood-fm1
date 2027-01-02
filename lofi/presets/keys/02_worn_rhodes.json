@@ -1,0 +1,20 @@
+{
+  "name": "WORN RHODES",
+  "engine": "keys",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.5,
+    "movement": 0.55,
+    "attack": 0.1,
+    "release": 0.6,
+    "tape": 0.78,
+    "space": 0.4,
+    "bed": 0.12
+  },
+  "description": "Softer, moving, heavy tape and a little vinyl.",
+  "tags": [
+    "builtin",
+    "keys"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "DRY INIT",
+  "engine": "pad",
+  "variant": 0,
+  "dry": true,
+  "macros": {
+    "tone": 0.55,
+    "movement": 0.0,
+    "attack": 0.2,
+    "release": 0.5,
+    "tape": 0.0,
+    "space": 0.0,
+    "bed": 0.0
+  },
+  "description": "Clean, quick pad for sampling into the MPC.",
+  "tags": [
+    "builtin",
+    "pad"
+  ]
+}

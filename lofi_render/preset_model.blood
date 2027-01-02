@@ -1,0 +1,575 @@
+// Preset JSON model, validation and deterministic JSON formatting shared by
+// the lofi_render preset CLI and its tests. Mirrors tools/gen_lofi_presets.py.
+
+namespace lofi_render.preset_model
+
+pub const ENGINE_PAD: u8 = 0u8
+pub const ENGINE_KEYS: u8 = 1u8
+pub const ENGINE_GRAIN: u8 = 2u8
+
+pub const MACRO_NAMES: [str; 7] = [
+    "tone",
+    "movement",
+    "attack",
+    "release",
+    "tape",
+    "space",
+    "bed",
+]
+
+pub struct Preset {
+    pub name: str
+    pub engine: u8
+    pub variant: u8
+    pub dry: bool
+    pub macros: [f32; 7]
+    pub description: str
+    pub tags: Vec<str>
+    pub source: str
+    pub file: str
+}
+
+pub struct PresetError {
+    pub message: str
+}
+
+pub fn engine_name(engine: u8) -> str {
+    if engine == ENGINE_KEYS {
+        "keys"
+    } else if engine == ENGINE_GRAIN {
+        "grain"
+    } else {
+        "pad"
+    }
+}
+
+pub fn engine_from_name(s: str) -> i32 {
+    if s == "pad" {
+        0i32
+    } else if s == "keys" {
+        1i32
+    } else if s == "grain" {
+        2i32
+    } else {
+        -1i32
+    }
+}
+
+pub fn variant_max(engine: u8) -> i32 {
+    if engine == ENGINE_KEYS {
+        2i32
+    } else if engine == ENGINE_GRAIN {
+        3i32
+    } else {
+        0i32
+    }
+}
+
+pub fn is_name_char(c: u8) -> bool {
+    (c >= 65u8 && c <= 90u8)
+        || (c >= 48u8 && c <= 57u8)
+        || c == 32u8
+        || c == 45u8
+        || c == 46u8
+        || c == 58u8
+        || c == 47u8
+}
+
+fn upper_ascii(c: u8) -> u8 {
+    if c >= 97u8 && c <= 122u8 {
+        c - 32u8
+    } else {
+        c
+    }
+}
+
+pub fn normalize_name(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = upper_ascii(s.byte(i))
+        let one: [u8; 1] = [b]
+        let part: str = std.text.from_utf8_lossy(one)
+        out.push(part)
+        i += 1u64
+    }
+    out
+}
+
+pub fn check_name(name: str) -> str fails { PresetError } {
+    if name.len() < 1u64 || name.len() > 16u64 {
+        fail PresetError { message: "name must be 1..16 characters" }
+    }
+    if name.byte(0u64) == 32u8 || name.byte(name.len() - 1u64) == 32u8 {
+        fail PresetError { message: "name must not start or end with a space" }
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c: u8 = name.byte(i)
+        if !is_name_char(c) {
+            fail PresetError {
+                message: "name may only use uppercase A-Z, 0-9, space, and - . : /"
+            }
+        }
+        i += 1u64
+    }
+    ""
+}
+
+/// Validate a preset's fields and build the model with empty source/file.
+pub fn validate_fields(
+    name: str,
+    engine_name_text: str,
+    variant: i32,
+    dry: bool,
+    macros: [f32; 7],
+    description: str,
+    move tags: Vec<str>,
+) -> Preset fails { PresetError } {
+    let _ = check_name(name)?
+    let eng_i: i32 = engine_from_name(engine_name_text)
+    if eng_i < 0i32 {
+        fail PresetError {
+            message: "engine must be one of pad, keys, grain"
+        }
+    }
+    let engine: u8 = eng_i.to_u8()
+    let vmax: i32 = variant_max(engine)
+    if variant < 0i32 || variant > vmax {
+        fail PresetError {
+            message: "variant ${variant} out of range for ${engine_name_text} (0..${vmax})"
+        }
+    }
+    if description.len() > 512u64 {
+        fail PresetError { message: "description must be at most 512 characters" }
+    }
+    if tags.len() > 16u64 {
+        fail PresetError { message: "at most 16 tags are allowed" }
+    }
+    let ti: u64 = 0u64
+    while ti < tags.len() {
+        if tags[ti].is_empty() {
+            fail PresetError { message: "tags must be non-empty strings" }
+        }
+        ti += 1u64
+    }
+    let m: [f32; 7] = [0.0f32; 7]
+    let mi: u64 = 0u64
+    while mi < 7u64 {
+        let v: f32 = macros[mi]
+        if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 {
+            fail PresetError {
+                message: "macro '${MACRO_NAMES[mi]}' must be a finite number in [0, 1]"
+            }
+        }
+        m[mi] = v
+        mi += 1u64
+    }
+    Preset {
+        name: name.clone()
+        engine: engine
+        variant: variant.to_u8()
+        dry: dry
+        macros: m
+        description: description.clone()
+        tags: tags
+        source: ""
+        file: ""
+    }
+}
+
+fn bytes_eq_str(raw: [u8], s: str) -> bool {
+    if raw.len() != s.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] != s.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn json_key(raw: [u8]) -> str {
+    try { std.text.from_utf8_slice(raw)? } catch { std.Malformed { .. } => "<invalid>" }
+}
+
+fn parse_fields(text: str) -> Preset fails { PresetError, std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cur: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let first_opt: Option<std.json.Cursor> = cur.next_doc()?
+    if first_opt is .None {
+        fail PresetError { message: "empty JSON" }
+    }
+    let doc: std.json.Cursor = first_opt ?? cur
+    if cur.next_doc()? is .Some {
+        fail PresetError { message: "trailing content after JSON object" }
+    }
+    if !(doc.kind()? is .Object) {
+        fail PresetError { message: "top level must be a JSON object" }
+    }
+    // Reject unknown fields (strict schema: typos should fail).
+    let it: std.json.Cursor = doc
+    while it.next_field()? is .Some(f) {
+        let key: str = json_key(f.key_raw)
+        let ok: bool = key == "name" || key == "engine" || key == "variant"
+            || key == "dry" || key == "macros" || key == "description" || key == "tags"
+        if !ok {
+            fail PresetError { message: "unknown field '${key}'" }
+        }
+    }
+    let name_opt: Option<std.json.Cursor> = doc.get_field("name")?
+    let engine_opt: Option<std.json.Cursor> = doc.get_field("engine")?
+    let macros_opt: Option<std.json.Cursor> = doc.get_field("macros")?
+    if name_opt is .None {
+        fail PresetError { message: "missing required field 'name'" }
+    }
+    if engine_opt is .None {
+        fail PresetError { message: "missing required field 'engine'" }
+    }
+    if macros_opt is .None {
+        fail PresetError { message: "missing required field 'macros'" }
+    }
+    let nc: std.json.Cursor = name_opt ?? doc
+    let ec: std.json.Cursor = engine_opt ?? doc
+    let mc: std.json.Cursor = macros_opt ?? doc
+    if !(nc.kind()? is .Str) {
+        fail PresetError { message: "'name' must be a string" }
+    }
+    if !(ec.kind()? is .Str) {
+        fail PresetError { message: "'engine' must be a string" }
+    }
+    let name: str = nc.as_str()?
+    let engine_text: str = ec.as_str()?
+    if engine_from_name(engine_text) < 0i32 {
+        fail PresetError {
+            message: "engine must be one of pad, keys, grain (got '${engine_text}')"
+        }
+    }
+    let variant_opt: Option<i64> = doc.opt_i64("variant")?
+    let mut_variant: i32 = 0i32
+    if variant_opt is .Some(v) {
+        if v < -2147483648i64 || v > 2147483647i64 {
+            fail PresetError { message: "'variant' out of range" }
+        }
+        mut_variant = v.to_i32()
+    }
+    let dry_opt: Option<bool> = doc.opt_bool("dry")?
+    let dry: bool = dry_opt ?? false
+    if !(mc.kind()? is .Object) {
+        fail PresetError { message: "'macros' must be an object with keys tone, movement, attack, release, tape, space, bed" }
+    }
+    let seen: [bool; 7] = [false; 7]
+    let macros: [f32; 7] = [0.0f32; 7]
+    let mit: std.json.Cursor = mc
+    while mit.next_field()? is .Some(mf) {
+        let mut_found: i32 = -1i32
+        let ki: u64 = 0u64
+        while ki < 7u64 {
+            if bytes_eq_str(mf.key_raw, MACRO_NAMES[ki]) {
+                mut_found = ki.to_i32()
+                break
+            }
+            ki += 1u64
+        }
+        if mut_found < 0i32 {
+            fail PresetError { message: "unknown macro key '${json_key(mf.key_raw)}'" }
+        }
+        let idx: u64 = mut_found.to_u64()
+        if seen[idx] {
+            fail PresetError { message: "duplicate macro key '${MACRO_NAMES[idx]}'" }
+        }
+        if !(mf.value.kind()? is .Number) {
+            fail PresetError { message: "macro '${MACRO_NAMES[idx]}' must be a number in [0, 1]" }
+        }
+        let fv: f64 = mf.value.as_f64()?
+        if !std.f64.is_finite(fv) || fv < 0.0 || fv > 1.0 {
+            fail PresetError { message: "macro '${MACRO_NAMES[idx]}' must be a finite number in [0, 1]" }
+        }
+        seen[idx] = true
+        macros[idx] = std.f64.to_f32(fv)
+    }
+    let mi: u64 = 0u64
+    while mi < 7u64 {
+        if !seen[mi] {
+            fail PresetError { message: "missing macro key '${MACRO_NAMES[mi]}'" }
+        }
+        mi += 1u64
+    }
+    let desc_opt: Option<str> = doc.opt_str("description")?
+    let description: str = desc_opt ?? ""
+    let tags: Vec<str> = Vec.new<str>()
+    let tags_opt: Option<std.json.Cursor> = doc.get_field("tags")?
+    if tags_opt is .Some(tc) {
+        if !(tc.kind()? is .Array) {
+            fail PresetError { message: "'tags' must be a list of strings" }
+        }
+        let tit: std.json.Cursor = tc
+        while tit.next_elem()? is .Some(elem) {
+            if !(elem.kind()? is .Str) {
+                fail PresetError { message: "'tags' must be a list of strings" }
+            }
+            let tag: str = elem.as_str()?
+            tags.push(tag)
+        }
+    }
+    validate_fields(name, engine_text, mut_variant, dry, macros, description, move tags)?
+}
+
+pub fn parse_preset(text: str) -> Preset fails { PresetError } {
+    try {
+        parse_fields(text)?
+    } catch {
+        std.json.Bad { .. } => {
+            fail PresetError { message: "invalid JSON or field type" }
+        }
+        PresetError { message } => {
+            fail PresetError { message: message }
+        }
+    }
+}
+
+/// Parse a comma-separated macro assignment list "tone=0.6,space=0.2".
+/// Unspecified macros keep the values in `out`.
+pub fn apply_macro_assignments(text: str, mut out: [f32; 7]) -> [f32; 7] fails { PresetError } {
+    let parts: Vec<str> = text.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() {
+        let piece: str = parts[i].trim()
+        if !piece.is_empty() {
+            let eq: u64 = try { piece.find("=")? } catch { std.NotFound { .. } => {
+                fail PresetError { message: "macro '${piece}' must look like name=value" }
+            } }
+            let key: str = piece[0..eq].trim()
+            let val_text: str = piece[eq + 1u64..piece.len()].trim()
+            let mut_found: i32 = -1i32
+            let ki: u64 = 0u64
+            while ki < 7u64 {
+                if key == MACRO_NAMES[ki] {
+                    mut_found = ki.to_i32()
+                    break
+                }
+                ki += 1u64
+            }
+            if mut_found < 0i32 {
+                fail PresetError {
+                    message: "unknown macro '${key}'; use tone, movement, attack, release, tape, space, bed"
+                }
+            }
+            let v: f32 = try { std.num.parse_f32(val_text)? } catch { e => {
+                fail PresetError { message: "bad macro value '${val_text}' for '${key}'" }
+            } }
+            if !std.f32.is_finite(v) || v < 0.0f32 || v > 1.0f32 {
+                fail PresetError { message: "macro '${key}' must be in [0, 1]" }
+            }
+            out[mut_found.to_u64()] = v
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn fmt_f32(v_in: f32) -> str {
+    let v: f32 = if v_in != v_in {
+        0.0f32
+    } else if v_in < 0.0f32 {
+        0.0f32
+    } else if v_in > 1.0f32 {
+        1.0f32
+    } else {
+        v_in
+    }
+    let scaled: u32 = (v * 1000000.0f32 + 0.5f32).to_u32()
+    let whole: u32 = scaled / 1000000u32
+    let frac: u32 = scaled % 1000000u32
+    let s: str = "${whole}."
+    let div: u32 = 100000u32
+    while div > 0u32 {
+        let digit: u32 = (frac / div) % 10u32
+        let one: [u8; 1] = [(48u32 + digit).to_u8()]
+        let part: str = std.text.from_utf8_lossy(one)
+        s.push(part)
+        div /= 10u32
+    }
+    let mut_n: u64 = s.len()
+    while mut_n > 3u64 && s.byte(mut_n - 1u64) == 48u8 {
+        mut_n -= 1u64
+    }
+    s[0..mut_n].clone()
+}
+
+fn json_escape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else if b == 9u8 {
+            out.push("\\t")
+        } else if b < 32u8 {
+            out.push(" ")
+        } else {
+            let one: [u8; 1] = [b]
+            let part: str = std.text.from_utf8_lossy(one)
+            out.push(part)
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn json_quote(s: str) -> str {
+    "\"${json_escape(s)}\""
+}
+
+fn macros_json(macros: [f32; 7]) -> str {
+    let out: str = "{"
+    let i: u64 = 0u64
+    while i < 7u64 {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push("\"${MACRO_NAMES[i]}\":${fmt_f32(macros[i])}")
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+fn tags_json(tags: Vec<str>) -> str {
+    let out: str = "["
+    let i: u64 = 0u64
+    while i < tags.len() {
+        if i > 0u64 {
+            out.push(",")
+        }
+        out.push(json_quote(tags[i]))
+        i += 1u64
+    }
+    out.push("]")
+    out
+}
+
+/// One-line JSON object for `show`/`list`/`sysex`/`new`.
+pub fn preset_json(p: Preset, include_source: bool) -> str {
+    let out: str = "{\"name\":${json_quote(p.name)},\"engine\":\"${engine_name(p.engine)}\",\"variant\":${p.variant.to_u32()},\"dry\":${if p.dry { "true" } else { "false" }},\"macros\":${macros_json(p.macros)}"
+    if !p.description.is_empty() || !include_source {
+        out.push(",\"description\":${json_quote(p.description)}")
+    }
+    out.push(",\"tags\":${tags_json(p.tags)}")
+    if include_source {
+        out.push(",\"source\":${json_quote(p.source)},\"file\":${json_quote(p.file)}")
+    }
+    out.push("}")
+    out
+}
+
+/// Deterministic JSON file content (the format read by the generator).
+pub fn preset_file_json(p: Preset) -> str {
+    let out: str = "{\n"
+    out.push("  \"name\": ${json_quote(p.name)},\n")
+    out.push("  \"engine\": \"${engine_name(p.engine)}\",\n")
+    out.push("  \"variant\": ${p.variant.to_u32()},\n")
+    out.push("  \"dry\": ${if p.dry { "true" } else { "false" }},\n")
+    out.push("  \"macros\": {\n")
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let comma: str = if i < 6u64 { "," } else { "" }
+        out.push("    \"${MACRO_NAMES[i]}\": ${fmt_f32(p.macros[i])}${comma}\n")
+        i += 1u64
+    }
+    out.push("  },\n")
+    out.push("  \"description\": ${json_quote(p.description)},\n")
+    out.push("  \"tags\": ${tags_json(p.tags)}\n")
+    out.push("}\n")
+    out
+}
+
+pub fn slugify(name: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c: u8 = name.byte(i)
+        if (c >= 65u8 && c <= 90u8) {
+            let one: [u8; 1] = [c + 32u8]
+            let part: str = std.text.from_utf8_lossy(one)
+            out.push(part)
+        } else if c >= 48u8 && c <= 57u8 {
+            let one: [u8; 1] = [c]
+            let part: str = std.text.from_utf8_lossy(one)
+            out.push(part)
+        } else if out.len() > 0u64 && out.byte(out.len() - 1u64) != 95u8 {
+            out.push("_")
+        }
+        i += 1u64
+    }
+    let mut_n: u64 = out.len()
+    while mut_n > 0u64 && out.byte(mut_n - 1u64) == 95u8 {
+        mut_n -= 1u64
+    }
+    if mut_n == 0u64 {
+        "preset"
+    } else {
+        out[0..mut_n].clone()
+    }
+}
+
+test "preset model parses canonical json and reports errors" {
+    let text: str = "{\n  \"name\": \"MY PAD\",\n  \"engine\": \"pad\",\n  \"variant\": 0,\n  \"dry\": false,\n  \"macros\": {\"tone\": 0.7, \"movement\": 0.8, \"attack\": 0.4, \"release\": 0.7, \"tape\": 0.5, \"space\": 0.6, \"bed\": 0.1},\n  \"description\": \"test\",\n  \"tags\": [\"custom\", \"pad\"]\n}\n"
+    let p: Preset = parse_preset(text)?
+    assert p.name == "MY PAD"
+    assert p.engine == 0u8 && p.variant == 0u8 && !p.dry
+    assert p.macros[0] > 0.699f32 && p.macros[0] < 0.701f32
+    assert p.macros[6] > 0.099f32 && p.macros[6] < 0.101f32
+    assert p.description == "test"
+    assert p.tags.len() == 2u64 && p.tags[0] == "custom"
+    // Defaults for optional variant/dry/description/tags.
+    let p2: Preset = parse_preset("{\"name\":\"MINI\",\"engine\":\"grain\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}")?
+    assert p2.variant == 0u8 && !p2.dry && p2.description.is_empty() && p2.tags.len() == 0u64
+    // Round-trip through canonical file JSON.
+    let back: Preset = parse_preset(preset_file_json(p))?
+    assert back.name == p.name && back.engine == p.engine
+    assert back.macros[0] == p.macros[0] && back.macros[6] == p.macros[6]
+    // Validation failures.
+    let bads: [str; 12] = [
+        "{\"name\":\"lower\",\"engine\":\"pad\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"TOO LONG PRESET NAME X\",\"engine\":\"pad\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"NO ENGINE\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"BAD ENG\",\"engine\":\"drums\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"BAD VAR\",\"engine\":\"keys\",\"variant\":3,\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"BAD MACRO\",\"engine\":\"pad\",\"macros\":{\"tone\":1.1,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"engine\":\"pad\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"MISSING MACRO\",\"engine\":\"pad\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0}}",
+        "{\"name\":\"EXTRA KEY\",\"engine\":\"pad\",\"extra\":1,\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"BAD DRY\",\"engine\":\"pad\",\"dry\":\"no\",\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "{\"name\":\"BAD TAGS\",\"engine\":\"pad\",\"tags\":10,\"macros\":{\"tone\":0,\"movement\":0,\"attack\":0,\"release\":0,\"tape\":0,\"space\":0,\"bed\":0}}",
+        "not json",
+    ]
+    let bi: u64 = 0u64
+    while bi < 12u64 {
+        let mut_bad: bool = false
+        try { let _ = parse_preset(bads[bi])? } catch { lofi_render.preset_model.PresetError { .. } => { mut_bad = true } }
+        assert mut_bad
+        bi += 1u64
+    }
+    // Macro assignments and name helpers.
+    let base: [f32; 7] = [0.5f32; 7]
+    let m2: [f32; 7] = apply_macro_assignments("tone=0.2, bed=0.9", mut base)?
+    assert m2[0] > 0.199f32 && m2[6] > 0.899f32 && m2[1] == 0.5f32
+    assert normalize_name("my pad!") == "MY PAD!"
+    assert slugify("MY PAD") == "my_pad"
+    assert slugify("  ") == "preset"
+    assert fmt_f32(0.6f32) == "0.6"
+    assert fmt_f32(0.0f32) == "0.0"
+    assert fmt_f32(1.0f32) == "1.0"
+    assert fmt_f32(0.123456f32) == "0.123456"
+}

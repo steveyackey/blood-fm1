@@ -1,0 +1,20 @@
+{
+  "name": "FROZEN STRINGS",
+  "engine": "grain",
+  "variant": 1,
+  "dry": false,
+  "macros": {
+    "tone": 0.55,
+    "movement": 0.15,
+    "attack": 0.35,
+    "release": 0.7,
+    "tape": 0.42,
+    "space": 0.52,
+    "bed": 0.08
+  },
+  "description": "Nearly frozen cloud over the string loop.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

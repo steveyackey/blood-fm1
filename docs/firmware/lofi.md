@@ -7,7 +7,10 @@ Step 7 (MIDI, chord, hold, drone, bed, GLO) are preserved; Step 8 adds the
 engine; Step 9 adds composite USB-MIDI + UAC1 24-bit stereo 44.1 kHz USB
 audio for the Mac (and emulator capture). Full module/API details are in
 [`lofi/README.md`](../../lofi/README.md), [`sound/README.md`](../../sound/README.md)
-and [`fw/README.md`](../../fw/README.md).
+and [`fw/README.md`](../../fw/README.md). Built-in preset data is now
+data-driven from `lofi/presets/**/*.json` (defaults unchanged), with a host
+preset tool and live SysEx loading over TRS/USB-MIDI: see
+[`presets.md`](presets.md) and `.claude/skills/lofi-presets/SKILL.md`.
 
 ## What exists
 
@@ -27,7 +30,8 @@ and [`fw/README.md`](../../fw/README.md).
   - CC 1 = Movement macro, CC 74 = Tone macro, CC 64 = sustain/hold
     (>=64 on, <64 off), CC 120/123 = all sound/notes off (panic);
   - MIDI clock `F8`, Start `FA`, Continue `FB`, Stop `FC`, Reset `FF`
-    (panic); SysEx and system common are ignored;
+    (panic); lofi live-preset SysEx is parsed by `lofi.core` (see
+    [`presets.md`](presets.md)); other SysEx and system common are ignored;
   - MIDI bytes are drained from the UART ring at 128-frame block boundaries
     (<=2.9 ms poll quantization), then fed to the same pure parser as the host.
 - **MIDI clock follow** (GLO `CLK FOL`, default MIDI/on): clock pulses update
@@ -539,3 +543,59 @@ Artifacts under `build/lofi/` (gitignored): `step9_enum_usb.json/wav`,
   muted flash erase can drain the 36 ms FIFO only if the host is streaming
   during a save (save is only armed when silent; 18 ms erase fits in ~20 ms
   prefill, hardware timing still to check).
+
+## Custom presets and live SysEx (data-driven presets)
+
+Built-in presets are generated from `lofi/presets/{pad,keys,grain}/*.json`
+plus optional `lofi/presets/custom/*.json` (appended after the 8 defaults of
+their engine) by `python3 tools/gen_lofi_presets.py --write` into
+`lofi/preset_data.blood` (`--check` verifies the committed table). The default
+24 presets keep their names, values, order, variants and dry flags; user slots
+remain at indices `COUNT..COUNT+15` (`COUNT = MAX_PER_ENGINE`, 8 by default;
+custom presets raise the base to the largest per-engine count). `lofi.preset`
+now provides `count_of(engine)` and quantize helpers and reads the generated
+tables.
+
+Host tool (`lofi_render/preset.blood`, package entry unchanged for
+`lofi_render.main`):
+
+```sh
+blood run lofi_render.preset.main -- list|show|new|validate|render|sysex ...
+```
+
+- `list`/`show`/`new`/`validate` manage JSON definitions with strict schema,
+  range, duplicate and engine-vs-directory validation (`--json`, exit 1 on
+  invalid, 2 on usage).
+- `render FILE|NAME --out WAV [--seconds N] [--script ...] [--dry]` uses the
+  same deterministic `lofi.core.Core`/WAV path as parity rendering.
+- `sysex FILE|NAME [--slot N] [--json]` emits lowercase hex ready for
+  `fm1 input ... "100:m<HEX>"` (TRS) or `"100:u<HEX>"` (USB-MIDI).
+
+Live SysEx protocol (7-bit, `F0 7D 4C 4F 46 49 ... F7`, 48 bytes load / 49
+bytes load+store): command `0x01` loads engine, variant, dry, 16-byte ASCII
+name and 7 macros (u16 fixed point packed 3×7-bit) into the running Core;
+command `0x03` also sets a slot override `0x00..0x0F` and requests the
+existing idle-gated `fw.store` save (`SAVE: WAIT` -> `SAVE: OK`, ALNK muted,
+two-copy CRC flash) into that user slot while the source stays live until
+committed. `Core.midi_byte` assembles SysEx for both TRS (`fw.midi` UART1) and
+USB-MIDI (`fw.usb` now handles CIN 4/5/6/7 into the same raw MIDI ring).
+Malformed, truncated, oversized or non-lofi SysEx is ignored; realtime bytes
+inside SysEx pass through. Live load is RAM-only, sets status 25
+(`PRESET: LIVE`), shows `LIVE` on the main page, and stores the 16-byte name
+in `Core.live_name`; diagnostics now publish 53 words (212 bytes) at
+`0x01C55400`: word 48 = live flag, words 49..52 = packed live name, original
+48 words unchanged.
+
+Emulator verification: `lofi/emulator_preset_check.sh` (generator + Python
+tests, host tool, TRS live load, USB live load + store to slot 3 and
+reselect, temporary custom firmware bake with keys count 9 selected by EDIT
+and WAV checks, sizes/symbols). `lofi/preset_sysex.blood` and
+`lofi/preset_tests.blood` add pure encode/decode/parser/live-load/store/
+malformed/limit tests; `tools/test_gen_lofi_presets.py` tests generator
+merge/validation; `lofi_render/preset_model.blood` tests JSON/strict
+validation/round-trip. Current default build after the feature: `.bin`
+220,988 B, `.fwsc` 242,708 B, stack estimate ~219.5 KiB, no double/soft-float
+or allocator symbols. `blood test lofi lofi_render fw` passes; Step 5/7/8/9
+emulator checks and Step 5/7/8 parity hashes remain unchanged
+(`79fff44f...`/105 blocks, `3bed1a69...`/226, `cff751b5...`/`c97f160c...`/181).
+Full schema, protocol, recipes and limitations: [`presets.md`](presets.md).

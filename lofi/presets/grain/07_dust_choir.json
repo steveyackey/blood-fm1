@@ -1,0 +1,20 @@
+{
+  "name": "DUST CHOIR",
+  "engine": "grain",
+  "variant": 3,
+  "dry": false,
+  "macros": {
+    "tone": 0.32,
+    "movement": 0.18,
+    "attack": 0.4,
+    "release": 0.6,
+    "tape": 0.85,
+    "space": 0.45,
+    "bed": 0.3
+  },
+  "description": "Dark airy dust bed.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

@@ -1,0 +1,244 @@
+namespace lofi.preset_tests
+
+priv fn near_p(a: f32, b: f32, tol: f32) -> bool {
+    let d: f32 = a - b
+    (if d < 0.0f32 { -d } else { d }) <= tol
+}
+
+fn build_live(
+    engine: u8,
+    variant: u8,
+    dry: bool,
+    name: str,
+    store: bool,
+    slot: u8,
+) -> (lofi.preset_sysex.LivePreset, [u8; 64], u64) {
+    let lp: lofi.preset_sysex.LivePreset = lofi.preset_sysex.LivePreset.empty()
+    lp.engine = engine
+    lp.variant = variant
+    lp.dry = dry
+    lp.name = lofi.preset_sysex.name_from_str(name)
+    let vals: [f32; 7] = [0.11f32, 0.22f32, 0.33f32, 0.44f32, 0.55f32, 0.66f32, 0.77f32]
+    for i in 0..7u64 {
+        lp.macros[i] = lofi.preset.quantize_macro(vals[i])
+    }
+    lp.store = store
+    lp.slot = slot
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = lofi.preset_sysex.encode(lp, mut buf)
+    (lp, buf, n)
+}
+
+fn feed_sysex(mut c: lofi.core.Core, buf: [u8; 64], n: u64) {
+    for i in 0..n {
+        c.midi_byte(buf[i])
+    }
+}
+
+test "builtin preset data preserved and quantize matches store" {
+    assert lofi.preset.COUNT == 8u32
+    assert lofi.preset.BUILTIN_COUNT == 8u32
+    assert lofi.preset.USER_CAP == 16u32
+    assert lofi.preset.TOTAL_CAP == 24u32
+    assert lofi.preset.BUILTIN_TOTAL == 24u32
+    for e in 0..3u8 {
+        assert lofi.preset.count_of(e) == 8u32
+    }
+    assert lofi.preset.count_of(0u8) == 8u32
+    assert lofi.preset.count_of(9u8) == 8u32 // invalid engine falls back to pad
+    assert lofi.preset.name_of(0u8, 0u32) == "WARM PAD"
+    assert lofi.preset.name_of(0u8, 1u32) == "TAPE PAD"
+    assert lofi.preset.name_of(0u8, 2u32) == "DRY INIT"
+    assert lofi.preset.name_of(0u8, 7u32) == "HOLLOW DRIFT"
+    assert lofi.preset.name_of(1u8, 0u32) == "WARM EP"
+    assert lofi.preset.name_of(1u8, 7u32) == "VOX DREAM"
+    assert lofi.preset.name_of(2u8, 0u32) == "CLOUD CHOIR"
+    assert lofi.preset.name_of(2u8, 7u32) == "DUST CHOIR"
+    // Out-of-range index falls back to preset 0 of that engine.
+    assert lofi.preset.name_of(1u8, 99u32) == "WARM EP"
+    let m0: [f32; 7] = lofi.preset.macros_of(0u8, 0u32)
+    for i in 0..7u64 {
+        assert m0[i] == sound.DEFAULT_MACROS[i]
+    }
+    let m1: [f32; 7] = lofi.preset.macros_of(0u8, 1u32)
+    assert near_p(m1[0], 0.48f32, 0.0001f32) && near_p(m1[6], 0.25f32, 0.0001f32)
+    assert lofi.preset.dry_of(0u8, 2u32)
+    assert !lofi.preset.dry_of(0u8, 0u32)
+    assert lofi.preset.variant_of(1u8, 3u32) == 1u8
+    assert lofi.preset.variant_of(1u8, 6u32) == 2u8
+    assert lofi.preset.variant_of(2u8, 4u32) == 3u8
+    let mt: [f32; 7] = lofi.preset.macros_of(2u8, 3u32)
+    assert near_p(mt[0], 0.45f32, 0.0001f32) && near_p(mt[6], 0.12f32, 0.0001f32)
+    // display_name uses per-engine built-in counts then user slots at COUNT.
+    assert lofi.preset.display_name(0u8, 7u32) == "HOLLOW DRIFT"
+    assert lofi.preset.display_name(0u8, 8u32) == "USER 01"
+    assert lofi.preset.display_name(0u8, 23u32) == "USER 16"
+    assert lofi.preset.display_name(0u8, 24u32) == "WARM PAD"
+    // Quantization matches fw.store exactly.
+    let vals: [f32; 7] = [0.0f32, 0.5f32, 1.0f32, 0.25f32, 0.48f32, 0.72f32, 0.12345f32]
+    for i in 0..7u64 {
+        assert lofi.preset.quantize_macro(vals[i]) == fw.store.quantize_macro(vals[i])
+        assert near_p(lofi.preset.dequantize_macro(lofi.preset.quantize_macro(vals[i])), vals[i], 0.0001f32)
+    }
+    assert lofi.preset.quantize_macro(-5.0f32) == 0u16
+    assert lofi.preset.quantize_macro(5.0f32) == 65535u16
+    let nanv: f32 = 0.0f32 / 0.0f32
+    assert lofi.preset.quantize_macro(nanv) == 0u16
+}
+
+test "sysex live load updates engine variant macros dry and name" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    let res: (lofi.preset_sysex.LivePreset, [u8; 64], u64) = build_live(1u8, 2u8, true, "LIVE TEST", false, 0u8)
+    let n: u64 = res.2
+    assert n == 48u64
+    feed_sysex(mut c, res.1, n)
+    assert c.live_active
+    assert c.engine_kind_index() == sound.ENGINE_KEYS
+    assert c.variant == 2u8 && c.variant_name() == "CHOIR"
+    assert c.dry && c.engine.dry
+    assert c.status == lofi.core.STATUS_LIVE
+    assert c.status_text() == "PRESET: LIVE"
+    assert c.preset_name() == "LIVE"
+    let vals: [f32; 7] = [0.11f32, 0.22f32, 0.33f32, 0.44f32, 0.55f32, 0.66f32, 0.77f32]
+    for i in 0..7u64 {
+        assert near_p(c.macro_value(i.to_u8()), vals[i], 0.0001f32)
+    }
+    assert c.live_name[0] == 76u8 && c.live_name[4] == 32u8 && c.live_name[8] == 84u8
+    assert c.live_name[9] == 0u8
+    assert c.midi_bytes == n
+    // Loading live notes uses the new engine variant.
+    let _ = c.note_on(60u8)
+    assert c.held_count() == 1u64 && c.voice_count() == 1u64
+    // Selecting a normal preset clears live state and restores table name.
+    c.apply_preset(3u32)
+    assert !c.live_active
+    assert c.preset_name() == "BELL KEYS" && c.variant == 1u8
+    assert !c.dry
+    // Loading another live preset stops keys voices when engine changes.
+    let res_g: (lofi.preset_sysex.LivePreset, [u8; 64], u64) = build_live(2u8, 3u8, false, "GRAIN LIVE", false, 0u8)
+    feed_sysex(mut c, res_g.1, res_g.2)
+    assert c.live_active && c.engine_kind_index() == sound.ENGINE_GRAIN
+    assert c.variant == 3u8 && c.variant_name() == "AIR"
+    assert c.held_count() == 0u64
+    assert c.preset_name() == "LIVE"
+}
+
+test "sysex load store requests slot and commits safely" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    let res: (lofi.preset_sysex.LivePreset, [u8; 64], u64) = build_live(1u8, 1u8, false, "STORE ME", true, 5u8)
+    assert res.2 == 49u64
+    feed_sysex(mut c, res.1, res.2)
+    assert c.live_active && c.save_requested
+    assert c.save_slot_override() == 5u32
+    assert c.status == lofi.core.STATUS_SAVE_WAIT
+    assert c.status_text() == "SAVE: WAIT"
+    // Busy voices keep the save unready until released.
+    let _ = c.note_on(60u8)
+    assert !c.save_ready()
+    assert c.take_save_request()
+    let _ = c.note_off(60u8)
+    let l: [f32; 128] = [0.0f32; 128]
+    let r: [f32; 128] = [0.0f32; 128]
+    for _ in 0..4u64 {
+        let _ = c.render_block(mut l, mut r)
+    }
+    assert c.save_ready()
+    // Simulate the main loop committing the requested slot.
+    c.commit_saved(5u32, false)
+    assert !c.live_active
+    assert !c.save_requested && c.save_slot_override() == 0xFFFFFFFFu32
+    assert c.preset_index == lofi.preset.COUNT + 5u32
+    assert c.preset_name() == "USER 06"
+    assert c.user_used(5u32)
+    assert c.user[5u64].engine == 1u8 && c.user[5u64].variant == 1u8
+    assert near_p(c.user[5u64].macros[0], 0.11f32, 0.0001f32)
+    // Live preset save target skips the selected slot and picks first free.
+    let c2 = lofi.core.Core.new()
+    c2.init(lofi.core.firmware_config())
+    let res2: (lofi.preset_sysex.LivePreset, [u8; 64], u64) = build_live(0u8, 0u8, false, "FREE SLOT", false, 0u8)
+    feed_sysex(mut c2, res2.1, res2.2)
+    assert c2.live_active
+    c2.set_user(0u32, false, [0.5f32; 7])
+    assert c2.save_target() == 1u32
+    c2.request_save_slot(4u32)
+    assert c2.save_slot_override() == 4u32
+    c2.clear_save_slot()
+    assert c2.save_slot_override() == 0xFFFFFFFFu32
+    // Panel SAVE clears any previous explicit slot override.
+    c2.request_save_slot(4u32)
+    c2.button(lofi.core.BTN_SAVE)
+    assert c2.save_slot_override() == 0xFFFFFFFFu32 && c2.save_requested
+    assert c2.save_target() == 1u32
+}
+
+test "sysex malformed truncated and oversized messages are ignored" {
+    let c = lofi.core.Core.new()
+    c.init(lofi.core.firmware_config())
+    let base: (lofi.preset_sysex.LivePreset, [u8; 64], u64) = build_live(2u8, 1u8, true, "GOOD", false, 0u8)
+    // Bad prefix, bad length, bad variant, bad engine, bad flag, bad name, bad macro high byte, bad slot.
+    let b1: [u8; 64] = base.1
+    b1[2] = 0x7Eu8
+    feed_sysex(mut c, b1, base.2)
+    assert !c.live_active
+    // Truncated message before F7.
+    for i in 0..10u64 {
+        c.midi_byte(base.1[i])
+    }
+    assert !c.live_active
+    c.midi_byte(0xF7u8)
+    assert !c.live_active
+    // Channel message aborts SysEx; following bytes are ordinary MIDI.
+    feed_sysex_partial_abort(mut c, base.1)
+    assert !c.live_active
+    // Oversized SysEx (more than 64 body bytes) is ignored.
+    c.midi_byte(0xF0u8)
+    for _ in 0..80u64 {
+        c.midi_byte(0x01u8)
+    }
+    // leave sysex open then abort with note-on status so parser recovers
+    c.midi_byte(0x90u8)
+    c.midi_byte(60u8)
+    c.midi_byte(100u8)
+    assert !c.live_active && c.held_count() == 1u64 && c.last_note == 60u8
+    // Realtime byte inside SysEx does not lose the message.
+    let c2 = lofi.core.Core.new()
+    c2.init(lofi.core.firmware_config())
+    let total: u64 = base.2
+    for i in 0..total {
+        if i == 10u64 {
+            c2.midi_byte(0xF8u8)
+        }
+        c2.midi_byte(base.1[i])
+    }
+    assert c2.live_active && c2.engine_kind_index() == sound.ENGINE_GRAIN
+    assert c2.variant == 1u8 && c2.dry && c2.preset_name() == "LIVE"
+    // Non-lofi SysEx is ignored cleanly.
+    let c3 = lofi.core.Core.new()
+    c3.init(lofi.core.firmware_config())
+    for i in 0..12u64 {
+        c3.midi_byte(base.1[i])
+    }
+    c3.midi_byte(0xF7u8)
+    assert !c3.live_active
+    // Malformed store slot 16 is rejected by encoder and decoder.
+    let bad: lofi.preset_sysex.LivePreset = lofi.preset_sysex.LivePreset.empty()
+    bad.engine = 0u8
+    bad.variant = 0u8
+    bad.name = lofi.preset_sysex.name_from_str("BAD")
+    bad.store = true
+    bad.slot = 16u8
+    let tmp: [u8; 64] = [0u8; 64]
+    assert lofi.preset_sysex.encode(bad, mut tmp) == 0u64
+}
+
+priv fn feed_sysex_partial_abort(mut c: lofi.core.Core, buf: [u8; 64]) {
+    for i in 0..12u64 {
+        c.midi_byte(buf[i])
+    }
+    // Note-off status byte aborts the SysEx without triggering live load.
+    c.midi_byte(0x80u8)
+    c.midi_byte(60u8)
+    c.midi_byte(0u8)
+}

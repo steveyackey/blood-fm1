@@ -41,8 +41,9 @@ namespace lofi.main
 //   host frame. The GLO footer shows USB state/counters; safe/download modes
 //   do not initialize USB.
 // - Diagnostics at 0x01C55400: original 19 words plus store/status/seq,
-//   preset count, Step 7 mode/MIDI/clock/bar, engine/variant and Step 9 USB
-//   status/counters (48 words total, read with --len 192).
+//   preset count, Step 7 mode/MIDI/clock/bar, engine/variant, Step 9 USB
+//   status/counters, and live SysEx preset state/name (53 words total, read
+//   with --len 212; the original 48 words are unchanged).
 
 const DIAG_BASE: u32 = 0x01C55400u32
 const DIAG_BLOCKS: u32 = 0x01C55400u32
@@ -88,7 +89,10 @@ const DIAG_USB_RATE: u32 = 0x01C554B0u32
 const DIAG_USB_CTRL: u32 = 0x01C554B4u32
 const DIAG_USB_FIFO: u32 = 0x01C554B8u32
 const DIAG_USB_MIDI_PKTS: u32 = 0x01C554BCu32
-const DIAG_WORDS: u32 = 48u32
+// Live SysEx preset state: active flag + 16-byte name (4 packed LE words).
+const DIAG_LIVE: u32 = 0x01C554C0u32
+const DIAG_LIVE_NAME: u32 = 0x01C554C4u32
+const DIAG_WORDS: u32 = 53u32
 
 // Store status codes in DIAG_STORE_STATUS.
 const STORE_STATUS_NONE: u32 = 0u32
@@ -185,6 +189,21 @@ fn write_diag(
     fw.mmio.poke32(DIAG_USB_CTRL, usb.ctl_requests)
     fw.mmio.poke32(DIAG_USB_FIFO, usb.fifo_frames)
     fw.mmio.poke32(DIAG_USB_MIDI_PKTS, usb.midi_rx_packets)
+    fw.mmio.poke32(DIAG_LIVE, if core.live_active { 1u32 } else { 0u32 })
+    let nw: [u32; 4] = [0u32; 4]
+    let ni: u64 = 0u64
+    while ni < 16u64 {
+        let b: u32 = core.live_name[ni].to_u32()
+        let wi: u64 = ni / 4u64
+        let sh: u32 = (ni % 4u64).to_u32() * 8u32
+        nw[wi] = nw[wi] | (b << sh)
+        ni += 1u64
+    }
+    let nk: u32 = 0u32
+    while nk < 4u32 {
+        fw.mmio.poke32(DIAG_LIVE_NAME + nk * 4u32, nw[nk.to_u64()])
+        nk += 1u32
+    }
 }
 
 @overflow(wrap)
@@ -314,9 +333,11 @@ fn load_stored_bank(mut core: lofi.core.Core) -> (bool, u32) needs { fw.mmio.Mmi
 }
 
 fn handle_save_request(mut core: lofi.core.Core) -> (u32, u32) needs { fw.mmio.Mmio } {
-    let slot: u32 = core.save_target()
+    let ov: u32 = core.save_slot_override()
+    let slot: u32 = if ov != 0xFFFFFFFFu32 { ov } else { core.save_target() }
     if slot >= lofi.preset.USER_CAP {
         core.save_requested = false
+        core.clear_save_slot()
         core.status = lofi.core.STATUS_SAVE_FULL
         return (STORE_STATUS_FAILED, 0u32)
     }
@@ -355,6 +376,7 @@ fn handle_save_request(mut core: lofi.core.Core) -> (u32, u32) needs { fw.mmio.M
 
     let res: fw.store.SaveStatus = fw.store.save_bank(bank)
     core.save_requested = false
+    core.clear_save_slot()
     if res.is_ok() {
         core.commit_saved(slot, core.dry)
         (STORE_STATUS_SAVED, res.seq())
@@ -575,6 +597,8 @@ test "main constants stay inside the free RAM gap" {
     assert DIAG_VARIANT + 4u32 <= 0x01C56000u32
     assert DIAG_USB_FLAGS == 0x01C55490u32
     assert DIAG_USB_MIDI_PKTS + 4u32 <= 0x01C56000u32
+    assert DIAG_LIVE == 0x01C554C0u32
+    assert DIAG_LIVE_NAME + 3u32 * 4u32 + 4u32 <= 0x01C56000u32
     assert fw.usb.EP0_BUF >= fw.safe.STATE_ADDR + 48u32
     assert fw.usb.MIDI_RING_BASE + fw.usb.MIDI_RING_LEN <= 0x01C66558u32
     assert DIAG_BASE > fw.screen.STRIP_END

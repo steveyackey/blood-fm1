@@ -1,0 +1,20 @@
+{
+  "name": "TAPE ANGELS",
+  "engine": "grain",
+  "variant": 3,
+  "dry": false,
+  "macros": {
+    "tone": 0.4,
+    "movement": 0.3,
+    "attack": 0.55,
+    "release": 0.75,
+    "tape": 0.75,
+    "space": 0.5,
+    "bed": 0.2
+  },
+  "description": "Breath loop washed in tape and space.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

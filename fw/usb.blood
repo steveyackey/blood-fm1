@@ -244,9 +244,9 @@ pub fn midi_cin_bytes(cin: u8) -> u8 {
     let c: u8 = cin & 0x0Fu8
     if c >= 8u8 && c <= 11u8 {
         3u8
-    } else if c == 12u8 || c == 13u8 {
+    } else if c == 12u8 || c == 13u8 || c == 6u8 {
         2u8
-    } else if c == 14u8 {
+    } else if c == 14u8 || c == 4u8 || c == 7u8 {
         3u8
     } else if c == 15u8 || c == 5u8 {
         1u8
@@ -676,6 +676,21 @@ fn Usb.unpack_midi_packet(mut u: Usb, p0: u8, p1: u8, p2: u8, p3: u8) needs { fw
         midi_ring_push(mut u, p1)
         midi_ring_push(mut u, p2)
         midi_ring_push(mut u, p3)
+    } else if c == 4u8 {
+        // SysEx start/continue: three data bytes.
+        midi_ring_push(mut u, p1)
+        midi_ring_push(mut u, p2)
+        midi_ring_push(mut u, p3)
+    } else if c == 5u8 {
+        // SysEx end with one byte (or single-byte SysEx).
+        midi_ring_push(mut u, p1)
+    } else if c == 6u8 {
+        midi_ring_push(mut u, p1)
+        midi_ring_push(mut u, p2)
+    } else if c == 7u8 {
+        midi_ring_push(mut u, p1)
+        midi_ring_push(mut u, p2)
+        midi_ring_push(mut u, p3)
     }
 }
 
@@ -948,7 +963,9 @@ test "usb midi cin lengths and packet unpack rules" {
     assert midi_cin_bytes(0x0Eu8) == 3u8
     assert midi_cin_bytes(0x0Fu8) == 1u8
     assert midi_cin_bytes(0x05u8) == 1u8
-    assert midi_cin_bytes(0x04u8) == 0u8
+    assert midi_cin_bytes(0x06u8) == 2u8
+    assert midi_cin_bytes(0x07u8) == 3u8
+    assert midi_cin_bytes(0x04u8) == 3u8
     assert midi_cin_bytes(0x00u8) == 0u8
 }
 

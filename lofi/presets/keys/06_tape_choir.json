@@ -1,0 +1,20 @@
+{
+  "name": "TAPE CHOIR",
+  "engine": "keys",
+  "variant": 2,
+  "dry": false,
+  "macros": {
+    "tone": 0.48,
+    "movement": 0.72,
+    "attack": 0.5,
+    "release": 0.72,
+    "tape": 0.68,
+    "space": 0.5,
+    "bed": 0.18
+  },
+  "description": "Slow vocal swell through tape.",
+  "tags": [
+    "builtin",
+    "keys"
+  ]
+}

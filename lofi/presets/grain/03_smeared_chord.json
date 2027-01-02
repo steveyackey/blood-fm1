@@ -1,0 +1,20 @@
+{
+  "name": "SMEARED CHORD",
+  "engine": "grain",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.45,
+    "movement": 0.45,
+    "attack": 0.45,
+    "release": 0.8,
+    "tape": 0.6,
+    "space": 0.55,
+    "bed": 0.12
+  },
+  "description": "Wide grain overlap, slow attack/release.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

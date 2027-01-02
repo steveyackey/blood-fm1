@@ -1,0 +1,20 @@
+{
+  "name": "GLASS BELL",
+  "engine": "keys",
+  "variant": 1,
+  "dry": false,
+  "macros": {
+    "tone": 0.88,
+    "movement": 0.62,
+    "attack": 0.0,
+    "release": 0.86,
+    "tape": 0.18,
+    "space": 0.74,
+    "bed": 0.08
+  },
+  "description": "Bright sparse partials, deep space.",
+  "tags": [
+    "builtin",
+    "keys"
+  ]
+}

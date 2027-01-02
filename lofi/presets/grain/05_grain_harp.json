@@ -1,0 +1,20 @@
+{
+  "name": "GRAIN HARP",
+  "engine": "grain",
+  "variant": 1,
+  "dry": false,
+  "macros": {
+    "tone": 0.62,
+    "movement": 0.55,
+    "attack": 0.05,
+    "release": 0.4,
+    "tape": 0.28,
+    "space": 0.45,
+    "bed": 0.05
+  },
+  "description": "Short plucked grains, quick release.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

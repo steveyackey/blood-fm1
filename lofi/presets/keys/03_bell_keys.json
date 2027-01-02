@@ -1,0 +1,20 @@
+{
+  "name": "BELL KEYS",
+  "engine": "keys",
+  "variant": 1,
+  "dry": false,
+  "macros": {
+    "tone": 0.68,
+    "movement": 0.4,
+    "attack": 0.02,
+    "release": 0.78,
+    "tape": 0.3,
+    "space": 0.58,
+    "bed": 0.0
+  },
+  "description": "Inharmonic chime with a long tail.",
+  "tags": [
+    "builtin",
+    "keys"
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "name": "TAPE STORM",
+  "engine": "pad",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.38,
+    "movement": 0.55,
+    "attack": 0.5,
+    "release": 0.9,
+    "tape": 0.9,
+    "space": 0.25,
+    "bed": 0.3
+  },
+  "description": "Saturated, long release, vinyl.",
+  "tags": [
+    "builtin",
+    "pad"
+  ]
+}

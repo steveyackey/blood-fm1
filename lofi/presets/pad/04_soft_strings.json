@@ -1,0 +1,20 @@
+{
+  "name": "SOFT STRINGS",
+  "engine": "pad",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.52,
+    "movement": 0.78,
+    "attack": 0.7,
+    "release": 0.75,
+    "tape": 0.55,
+    "space": 0.45,
+    "bed": 0.08
+  },
+  "description": "Slow string-machine swell.",
+  "tags": [
+    "builtin",
+    "pad"
+  ]
+}

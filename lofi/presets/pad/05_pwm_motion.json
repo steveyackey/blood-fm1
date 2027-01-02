@@ -1,0 +1,20 @@
+{
+  "name": "PWM MOTION",
+  "engine": "pad",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.7,
+    "movement": 0.9,
+    "attack": 0.35,
+    "release": 0.55,
+    "tape": 0.4,
+    "space": 0.35,
+    "bed": 0.0
+  },
+  "description": "Bright moving pulse pad.",
+  "tags": [
+    "builtin",
+    "pad"
+  ]
+}

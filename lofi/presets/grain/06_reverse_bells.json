@@ -1,0 +1,20 @@
+{
+  "name": "REVERSE BELLS",
+  "engine": "grain",
+  "variant": 2,
+  "dry": false,
+  "macros": {
+    "tone": 0.58,
+    "movement": 0.4,
+    "attack": 0.15,
+    "release": 0.85,
+    "tape": 0.4,
+    "space": 0.78,
+    "bed": 0.1
+  },
+  "description": "Long reverse glass cloud.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

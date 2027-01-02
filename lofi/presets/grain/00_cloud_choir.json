@@ -1,0 +1,20 @@
+{
+  "name": "CLOUD CHOIR",
+  "engine": "grain",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.5,
+    "movement": 0.25,
+    "attack": 0.3,
+    "release": 0.65,
+    "tape": 0.5,
+    "space": 0.58,
+    "bed": 0.1
+  },
+  "description": "Frozen vox cloud.",
+  "tags": [
+    "builtin",
+    "grain"
+  ]
+}

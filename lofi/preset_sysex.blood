@@ -1,0 +1,318 @@
+// Live preset loading SysEx protocol (7-bit MIDI, TRS or USB-MIDI).
+//
+// Message framing (all bytes 7-bit data):
+//   F0 7D 4C 4F 46 49 <cmd> <engine> <variant> <flags> <name:16> <macros:21> [slot] F7
+//
+//   7D             MIDI non-commercial/private manufacturer ID
+//   4C 4F 46 49    ASCII "LOFI" protocol tag
+//   cmd            0x01 = load live into the running Core
+//                  0x03 = load live and request a store into user slot [slot]
+//   engine         0 pad, 1 keys, 2 grain
+//   variant        pad 0, keys 0..2 (EP/BELL/CHOIR), grain 0..3 (VOX/STRINGS/GLASS/AIR)
+//   flags          bit 0 = dry bypass, bits 1..6 must be zero
+//   name           16 ASCII bytes, zero padded (first byte non-zero)
+//   macros         7 macros in panel order (Tone, Movement, Attack, Release,
+//                  Tape, Space, Bed); each u16 fixed point 0..65535 encoded as
+//                  three 7-bit bytes low, mid, high (q & 0x7F, (q>>7) & 0x7F,
+//                  (q>>14) & 0x03)
+//   slot           only for cmd 0x03: user slot 0..15
+//
+// Total length is 48 bytes for load and 49 bytes for load+store. The store
+// command only sets a save request; the firmware saves from the main loop
+// once the voice pool is idle (`save_ready`), with ALNK muted, exactly like a
+// panel SAVE.
+
+namespace lofi.preset_sysex
+
+pub const PREFIX: [u8; 5] = [0x7Du8, 0x4Cu8, 0x4Fu8, 0x46u8, 0x49u8]
+pub const CMD_LOAD: u8 = 0x01u8
+pub const CMD_LOAD_STORE: u8 = 0x03u8
+pub const BODY_LOAD_LEN: u64 = 46u64
+pub const BODY_STORE_LEN: u64 = 47u64
+pub const MSG_LOAD_LEN: u64 = 48u64
+pub const MSG_STORE_LEN: u64 = 49u64
+pub const MAX_MSG: u64 = 49u64
+pub const USER_SLOTS: u8 = 16u8
+
+@derive(Copy)
+pub struct LivePreset {
+    pub engine: u8
+    pub variant: u8
+    pub dry: bool
+    pub name: [u8; 16]
+    pub macros: [u16; 7]
+    pub store: bool
+    pub slot: u8
+}
+
+pub fn LivePreset.empty() -> LivePreset {
+    LivePreset {
+        engine: 0u8
+        variant: 0u8
+        dry: false
+        name: [0u8; 16]
+        macros: [0u16; 7]
+        store: false
+        slot: 0u8
+    }
+}
+
+pub fn max_variant(engine: u8) -> u8 {
+    if engine == 1u8 {
+        2u8
+    } else if engine == 2u8 {
+        3u8
+    } else {
+        0u8
+    }
+}
+
+/// Copy up to 16 ASCII bytes of `s` into a zero-padded name field.
+pub fn name_from_str(s: str) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    let n: u64 = if s.len() > 16u64 { 16u64 } else { s.len() }
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = s.byte(i)
+        i += 1u64
+    }
+    out
+}
+
+/// Encode a full F0..F7 message into `out` (at least 49 bytes). Returns the
+/// message length (48 load, 49 store), or 0 when fields are out of range or
+/// the output slice is too small.
+pub fn encode(p: LivePreset, mut out: [u8]) -> u64 {
+    let body_len: u64 = if p.store { BODY_STORE_LEN } else { BODY_LOAD_LEN }
+    let total: u64 = 1u64 + body_len + 1u64
+    if out.len() < total {
+        return 0u64
+    }
+    if p.engine > 2u8 || p.variant > max_variant(p.engine) {
+        return 0u64
+    }
+    if p.store && p.slot >= USER_SLOTS {
+        return 0u64
+    }
+    out[0] = 0xF0u8
+    let i: u64 = 0u64
+    while i < 5u64 {
+        out[1u64 + i] = PREFIX[i]
+        i += 1u64
+    }
+    out[6] = if p.store { CMD_LOAD_STORE } else { CMD_LOAD }
+    out[7] = p.engine
+    out[8] = p.variant
+    out[9] = if p.dry { 1u8 } else { 0u8 }
+    i = 0u64
+    while i < 16u64 {
+        out[10u64 + i] = p.name[i]
+        i += 1u64
+    }
+    let m: u64 = 0u64
+    while m < 7u64 {
+        let q: u32 = p.macros[m].to_u32()
+        let base: u64 = 26u64 + m * 3u64
+        out[base] = (q & 0x7Fu32).to_u8()
+        out[base + 1u64] = ((q >> 7u32) & 0x7Fu32).to_u8()
+        out[base + 2u64] = ((q >> 14u32) & 0x03u32).to_u8()
+        m += 1u64
+    }
+    if p.store {
+        out[47] = p.slot
+        out[48] = 0xF7u8
+    } else {
+        out[47] = 0xF7u8
+    }
+    total
+}
+
+/// Decode the body bytes between F0 and F7 (prefix + command + payload).
+/// Returns None for any malformed message.
+pub fn decode_body(body: [u8]) -> Option<LivePreset> {
+    let n: u64 = body.len()
+    if n != BODY_LOAD_LEN && n != BODY_STORE_LEN {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < 5u64 {
+        if body[i] != PREFIX[i] {
+            return .None
+        }
+        i += 1u64
+    }
+    let cmd: u8 = body[5]
+    let store: bool = if cmd == CMD_LOAD {
+        if n != BODY_LOAD_LEN {
+            return .None
+        }
+        false
+    } else if cmd == CMD_LOAD_STORE {
+        if n != BODY_STORE_LEN {
+            return .None
+        }
+        true
+    } else {
+        return .None
+    }
+    let engine: u8 = body[6]
+    let variant: u8 = body[7]
+    let flags: u8 = body[8]
+    if engine > 2u8 || variant > max_variant(engine) || flags > 1u8 {
+        return .None
+    }
+    let name: [u8; 16] = [0u8; 16]
+    let mut_zero: bool = false
+    let ni: u64 = 0u64
+    while ni < 16u64 {
+        let b: u8 = body[9u64 + ni]
+        if b >= 0x80u8 {
+            return .None
+        }
+        if b == 0u8 {
+            mut_zero = true
+        } else {
+            if mut_zero || b < 0x20u8 || b > 0x7Eu8 {
+                return .None
+            }
+            name[ni] = b
+        }
+        ni += 1u64
+    }
+    if name[0] == 0u8 {
+        return .None
+    }
+    let macros: [u16; 7] = [0u16; 7]
+    let m: u64 = 0u64
+    while m < 7u64 {
+        let base: u64 = 25u64 + m * 3u64
+        let b0: u8 = body[base]
+        let b1: u8 = body[base + 1u64]
+        let b2: u8 = body[base + 2u64]
+        if b0 >= 0x80u8 || b1 >= 0x80u8 || b2 > 3u8 {
+            return .None
+        }
+        let q: u32 = b0.to_u32() | (b1.to_u32() << 7u32) | (b2.to_u32() << 14u32)
+        macros[m] = if q > 65535u32 { 65535u16 } else { q.to_u16() }
+        m += 1u64
+    }
+    let slot: u8 = if store {
+        let s: u8 = body[46]
+        if s >= USER_SLOTS {
+            return .None
+        }
+        s
+    } else {
+        0u8
+    }
+    .Some(LivePreset {
+        engine: engine
+        variant: variant
+        dry: flags == 1u8
+        name: name
+        macros: macros
+        store: store
+        slot: slot
+    })
+}
+
+test "preset sysex encode decode roundtrip and limits" {
+    let p: LivePreset = LivePreset {
+        engine: 2u8
+        variant: 3u8
+        dry: true
+        name: name_from_str("MY GRAIN CLOUD")
+        macros: [0u16, 1u16, 32768u16, 65535u16, 12345u16, 40000u16, 200u16]
+        store: true
+        slot: 15u8
+    }
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = encode(p, mut buf)
+    assert n == MSG_STORE_LEN && n == 49u64
+    assert buf[0] == 0xF0u8 && buf[n - 1u64] == 0xF7u8
+    assert buf[1] == 0x7Du8 && buf[2] == 0x4Cu8 && buf[3] == 0x4Fu8
+    assert buf[6] == CMD_LOAD_STORE
+    let body: [u8; 47] = [0u8; 47]
+    for i in 0..47u64 {
+        body[i] = buf[1u64 + i]
+    }
+    let dec_opt: Option<LivePreset> = decode_body(body)
+    assert dec_opt is .Some
+    let d: LivePreset = dec_opt ?? LivePreset.empty()
+    assert d.engine == 2u8 && d.variant == 3u8 && d.dry && d.store && d.slot == 15u8
+    assert d.name[0] == 77u8 && d.name[1] == 89u8
+    for i in 0..7u64 {
+        assert d.macros[i] == p.macros[i]
+    }
+    // Load form is 48 bytes, slot defaults to 0 and store is false.
+    let load: LivePreset = LivePreset {
+        engine: 0u8
+        variant: 0u8
+        dry: false
+        name: name_from_str("WARM PAD")
+        macros: [39321u16, 39321u16, 29491u16, 39321u16, 29491u16, 31457u16, 0u16]
+        store: false
+        slot: 0u8
+    }
+    let buf2: [u8; 64] = [0u8; 64]
+    let n2: u64 = encode(load, mut buf2)
+    assert n2 == MSG_LOAD_LEN && n2 == 48u64
+    assert buf2[47] == 0xF7u8
+    let body2: [u8; 46] = [0u8; 46]
+    for i in 0..46u64 {
+        body2[i] = buf2[1u64 + i]
+    }
+    let d2_opt: Option<LivePreset> = decode_body(body2)
+    assert d2_opt is .Some
+    let d2: LivePreset = d2_opt ?? LivePreset.empty()
+    assert d2.engine == 0u8 && !d2.store && !d2.dry
+    assert d2.name[4] == 32u8
+    assert d2.macros[0] == 39321u16 && d2.macros[3] == 39321u16
+    // Encoder rejects invalid fields and short output slices.
+    let bad: LivePreset = LivePreset {
+        engine: 1u8
+        variant: 3u8
+        dry: false
+        name: name_from_str("BAD")
+        macros: [0u16; 7]
+        store: false
+        slot: 0u8
+    }
+    let small: [u8; 32] = [0u8; 32]
+    assert encode(bad, mut small) == 0u64
+    assert encode(bad, mut buf) == 0u64
+    let bad_slot: LivePreset = LivePreset {
+        engine: 0u8
+        variant: 0u8
+        dry: false
+        name: name_from_str("SLOT")
+        macros: [0u16; 7]
+        store: true
+        slot: 16u8
+    }
+    assert encode(bad_slot, mut buf) == 0u64
+    // Decoder rejects bad prefix, length, engine/variant, flags, name and high byte.
+    let good: [u8; 46] = body2
+    assert decode_body(good) is .Some
+    let b1: [u8; 46] = good
+    b1[0] = 0x7Eu8
+    assert decode_body(b1) is .None
+    let b2: [u8; 46] = good
+    b2[6] = 3u8
+    assert decode_body(b2) is .None
+    let b3: [u8; 46] = good
+    b3[7] = 1u8
+    assert decode_body(b3) is .None
+    let b4: [u8; 46] = good
+    b4[8] = 2u8
+    assert decode_body(b4) is .None
+    let b5: [u8; 46] = good
+    b5[9] = 0u8
+    assert decode_body(b5) is .None
+    let b6: [u8; 46] = good
+    b6[27] = 4u8
+    assert decode_body(b6) is .None
+    let b7: [u8; 46] = good
+    b7[5] = 0x02u8
+    assert decode_body(b7) is .None
+}

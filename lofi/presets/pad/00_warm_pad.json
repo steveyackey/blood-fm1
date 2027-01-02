@@ -1,0 +1,20 @@
+{
+  "name": "WARM PAD",
+  "engine": "pad",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.6,
+    "movement": 0.6,
+    "attack": 0.45,
+    "release": 0.6,
+    "tape": 0.45,
+    "space": 0.48,
+    "bed": 0.0
+  },
+  "description": "Matches sound.DEFAULT_MACROS.",
+  "tags": [
+    "builtin",
+    "pad"
+  ]
+}

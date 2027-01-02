@@ -9,7 +9,7 @@ pub const USAGE: str = "lofi_render: render the lofi pad to WAV\nusage: lofi_ren
 
 const WAV_RATE: u32 = 44100u32
 
-fn apply_event(mut core: lofi.core.Core, ev: lofi_render.script.Event) {
+pub fn apply_event(mut core: lofi.core.Core, ev: lofi_render.script.Event) {
     if ev.kind == lofi_render.script.KIND_ON {
         let _ = core.note_on(ev.a.to_u8())
     } else if ev.kind == lofi_render.script.KIND_OFF {

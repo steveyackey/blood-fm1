@@ -1,0 +1,20 @@
+{
+  "name": "WARM EP",
+  "engine": "keys",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.42,
+    "movement": 0.3,
+    "attack": 0.08,
+    "release": 0.45,
+    "tape": 0.5,
+    "space": 0.3,
+    "bed": 0.0
+  },
+  "description": "Balanced electric piano.",
+  "tags": [
+    "builtin",
+    "keys"
+  ]
+}

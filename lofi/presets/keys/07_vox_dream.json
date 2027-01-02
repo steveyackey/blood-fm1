@@ -1,0 +1,20 @@
+{
+  "name": "VOX DREAM",
+  "engine": "keys",
+  "variant": 2,
+  "dry": false,
+  "macros": {
+    "tone": 0.35,
+    "movement": 0.85,
+    "attack": 0.72,
+    "release": 0.88,
+    "tape": 0.52,
+    "space": 0.68,
+    "bed": 0.16
+  },
+  "description": "Dark, breathing choir pad.",
+  "tags": [
+    "builtin",
+    "keys"
+  ]
+}

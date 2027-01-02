@@ -1,0 +1,20 @@
+{
+  "name": "TAPE PAD",
+  "engine": "pad",
+  "variant": 0,
+  "dry": false,
+  "macros": {
+    "tone": 0.48,
+    "movement": 0.72,
+    "attack": 0.55,
+    "release": 0.72,
+    "tape": 0.78,
+    "space": 0.35,
+    "bed": 0.25
+  },
+  "description": "Darker, moving, more tape and a little space.",
+  "tags": [
+    "builtin",
+    "pad"
+  ]
+}

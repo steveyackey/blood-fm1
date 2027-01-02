@@ -47,6 +47,10 @@ pub const STATUS_BED_TYPE: u32 = 21u32
 pub const STATUS_TUNE: u32 = 22u32
 pub const STATUS_VEL: u32 = 23u32
 pub const STATUS_ENGINE: u32 = 24u32
+pub const STATUS_LIVE: u32 = 25u32
+
+/// SysEx receive buffer between F0 and F7 (max body 47 bytes).
+pub const SYSEX_MAX: u64 = 64u64
 
 // Panel button control numbers (same numbering as fw.panel/board).
 pub const BTN_ENGINE_PREV: u8 = 0u8
@@ -161,6 +165,14 @@ pub struct Core {
     pub user: [lofi.preset.UserPreset; 16]
     pub preset_browse: bool
     pub save_requested: bool
+    pub save_slot_set: bool
+    pub save_slot: u32
+    // Live SysEx-loaded preset state (outside the baked built-in table).
+    pub live_active: bool
+    pub live_name: [u8; 16]
+    pub sysex_buf: [u8; 64]
+    pub sysex_len: u8
+    pub sysex_overflow: bool
     // Pages and performance modes.
     pub page: u8
     pub hold: bool
@@ -238,6 +250,13 @@ pub fn Core.new() -> Core {
         user: [lofi.preset.UserPreset.empty(); 16]
         preset_browse: false
         save_requested: false
+        save_slot_set: false
+        save_slot: 0u32
+        live_active: false
+        live_name: [0u8; 16]
+        sysex_buf: [0u8; 64]
+        sysex_len: 0u8
+        sysex_overflow: false
         page: 0u8
         hold: false
         chord_enabled: false
@@ -362,6 +381,17 @@ pub fn Core.init(mut c: Core, cfg: sound.Config) {
     }
     c.preset_browse = false
     c.save_requested = false
+    c.save_slot_set = false
+    c.save_slot = 0u32
+    c.live_active = false
+    for i in 0..16u64 {
+        c.live_name[i] = 0u8
+    }
+    for i in 0..64u64 {
+        c.sysex_buf[i] = 0u8
+    }
+    c.sysex_len = 0u8
+    c.sysex_overflow = false
     c.page = 0u8
     c.hold = false
     c.chord_enabled = false
@@ -1165,7 +1195,11 @@ pub fn Core.engine_name(c: Core) -> str {
 }
 
 pub fn Core.preset_name(c: Core) -> str {
-    lofi.preset.display_name(c.engine_kind, c.preset_index)
+    if c.live_active {
+        "LIVE"
+    } else {
+        lofi.preset.display_name(c.engine_kind, c.preset_index)
+    }
 }
 
 pub fn Core.variant_name(c: Core) -> str {
@@ -1220,17 +1254,18 @@ pub fn Core.set_variant(mut c: Core, variant: u8) {
 }
 
 pub fn Core.apply_preset(mut c: Core, index: u32) {
+    c.live_active = false
     let mut_idx: u32 = 0u32
     let mut_engine: u8 = c.engine_kind
     let mut_variant: u8 = 0u8
     let m: [f32; 7] = lofi.preset.macros_of(c.engine_kind, 0u32)
     let d: bool = false
-    if index < lofi.preset.COUNT {
+    if index < lofi.preset.count_of(c.engine_kind) {
         mut_idx = index
         mut_variant = lofi.preset.variant_of(c.engine_kind, index)
         m = lofi.preset.macros_of(c.engine_kind, index)
         d = lofi.preset.dry_of(c.engine_kind, index)
-    } else if index < lofi.preset.TOTAL_CAP {
+    } else if index >= lofi.preset.COUNT && index < lofi.preset.TOTAL_CAP {
         let slot: u64 = (index - lofi.preset.COUNT).to_u64()
         if c.user[slot].used {
             mut_idx = index
@@ -1263,10 +1298,64 @@ pub fn Core.apply_preset(mut c: Core, index: u32) {
     c.set_dry(d)
 }
 
+/// Load a preset live from SysEx (or host tooling): engine, variant, seven
+/// macros, dry and a 16-byte display/identity name. Does not touch flash or
+/// the user bank; `Core.preset_name()` returns "LIVE" while active.
+pub fn Core.load_live_preset(
+    mut c: Core,
+    engine: u8,
+    variant: u8,
+    dry: bool,
+    macros: [f32; 7],
+    name: [u8; 16],
+) {
+    let eng: u8 = if engine >= sound.ENGINE_COUNT { sound.ENGINE_COUNT - 1u8 } else { engine }
+    if eng != c.engine_kind {
+        switch_engine_raw(mut c, eng)
+    }
+    c.set_variant(variant)
+    for i in 0..7u64 {
+        c.set_macro(i.to_u8(), macros[i])
+    }
+    c.set_dry(dry)
+    c.preset_index = 0u32
+    c.preset_browse = false
+    c.live_active = true
+    for i in 0..16u64 {
+        c.live_name[i] = name[i]
+    }
+    c.status = STATUS_LIVE
+}
+
+/// Request a save to a specific user slot (0..15). The main loop stores it
+/// through the normal idle-gated SAVE path (`save_ready`), overwriting the
+/// slot even when all 16 slots are used.
+pub fn Core.request_save_slot(mut c: Core, slot: u32) {
+    if slot < lofi.preset.USER_CAP {
+        c.save_slot_set = true
+        c.save_slot = slot
+        c.save_requested = true
+        c.status = STATUS_SAVE_WAIT
+    }
+}
+
+/// Explicit save slot override from SysEx, or 0xFFFFFFFF when none is set.
+pub fn Core.save_slot_override(c: Core) -> u32 {
+    if c.save_slot_set {
+        c.save_slot
+    } else {
+        0xFFFFFFFFu32
+    }
+}
+
+pub fn Core.clear_save_slot(mut c: Core) {
+    c.save_slot_set = false
+}
+
 pub fn Core.preset_available(c: Core, index: u32) -> bool {
-    if index < lofi.preset.COUNT {
+    if index < lofi.preset.count_of(c.engine_kind) {
         true
-    } else if index < lofi.preset.TOTAL_CAP {
+    } else if index >= lofi.preset.COUNT && index < lofi.preset.TOTAL_CAP {
         let slot: u64 = (index - lofi.preset.COUNT).to_u64()
         c.user[slot].used && c.user[slot].engine == c.engine_kind
     } else {
@@ -1275,7 +1364,7 @@ pub fn Core.preset_available(c: Core, index: u32) -> bool {
 }
 
 pub fn Core.preset_count(c: Core) -> u32 {
-    let n: u32 = lofi.preset.COUNT
+    let n: u32 = lofi.preset.count_of(c.engine_kind)
     let i: u64 = 0u64
     while i < 16u64 {
         if c.user[i].used && c.user[i].engine == c.engine_kind {
@@ -1366,7 +1455,7 @@ pub fn Core.user_used(c: Core, slot: u32) -> bool {
 /// Slot to overwrite on SAVE: reuse the selected user preset, else the first
 /// free slot, else 0xFFFFFFFF when all 16 slots are full.
 pub fn Core.save_target(c: Core) -> u32 {
-    if c.preset_index >= lofi.preset.COUNT && c.preset_index < lofi.preset.TOTAL_CAP {
+    if !c.live_active && c.preset_index >= lofi.preset.COUNT && c.preset_index < lofi.preset.TOTAL_CAP {
         let slot: u32 = c.preset_index - lofi.preset.COUNT
         if c.user_used(slot) {
             return slot
@@ -1396,6 +1485,8 @@ pub fn Core.take_save_request(mut c: Core) -> bool {
 }
 
 pub fn Core.commit_saved(mut c: Core, slot: u32, dry: bool) {
+    c.live_active = false
+    c.save_slot_set = false
     c.preset_index = lofi.preset.COUNT + slot
     c.set_dry(dry)
     let m: [f32; 7] = [
@@ -1467,6 +1558,7 @@ pub fn Core.button(mut c: Core, control: u8) {
         c.status = STATUS_PANIC
     } else if control == BTN_SAVE {
         c.preset_browse = false
+        c.save_slot_set = false
         c.save_requested = true
         c.status = STATUS_SAVE_WAIT
     } else if control == BTN_HOME {
@@ -1578,6 +1670,8 @@ pub fn Core.status_text(c: Core) -> str {
         } else {
             "ENGINE: PAD"
         }
+    } else if c.status == STATUS_LIVE {
+        "PRESET: LIVE"
     } else {
         "READY"
     }
@@ -1807,6 +1901,29 @@ fn midi_message(mut c: Core, status: u8, d0: u8, d1: u8) {
     }
 }
 
+/// Handle one complete SysEx body (bytes between F0 and F7). Recognizes the
+/// lofi live preset protocol (`lofi.preset_sysex`); other SysEx is ignored.
+pub fn Core.receive_sysex(mut c: Core, data: [u8; 64], len: u8) {
+    let n: u64 = len.to_u64()
+    if n > SYSEX_MAX {
+        return
+    }
+    let body: [u8] = data[0..n]
+    let opt: Option<lofi.preset_sysex.LivePreset> = lofi.preset_sysex.decode_body(body)
+    if opt is .None {
+        return
+    }
+    let p: lofi.preset_sysex.LivePreset = opt ?? lofi.preset_sysex.LivePreset.empty()
+    let m: [f32; 7] = [0.0f32; 7]
+    for i in 0..7u64 {
+        m[i] = lofi.preset.dequantize_macro(p.macros[i])
+    }
+    c.load_live_preset(p.engine, p.variant, p.dry, m, p.name)
+    if p.store {
+        c.request_save_slot(p.slot.to_u32())
+    }
+}
+
 /// Feed one raw MIDI byte from the TRS jack (UART1 via fw.midi on device).
 pub fn Core.midi_byte(mut c: Core, byte: u8) {
     c.midi_bytes += 1u32
@@ -1821,14 +1938,23 @@ pub fn Core.midi_byte(mut c: Core, byte: u8) {
             c.midi_status = 0u8
             c.midi_len = 0u8
             c.midi_expected = 0u8
+            c.sysex_len = 0u8
+            c.sysex_overflow = false
             return
         }
         if byte == 0xF7u8 {
+            if c.midi_sysex && !c.sysex_overflow {
+                let sbuf: [u8; 64] = c.sysex_buf
+                let slen: u8 = c.sysex_len
+                c.receive_sysex(sbuf, slen)
+            }
             c.midi_sysex = false
             c.midi_have_status = false
             c.midi_status = 0u8
             c.midi_len = 0u8
             c.midi_expected = 0u8
+            c.sysex_len = 0u8
+            c.sysex_overflow = false
             return
         }
         if byte >= 0xF0u8 {
@@ -1837,6 +1963,8 @@ pub fn Core.midi_byte(mut c: Core, byte: u8) {
             c.midi_status = 0u8
             c.midi_len = 0u8
             c.midi_expected = 0u8
+            c.sysex_len = 0u8
+            c.sysex_overflow = false
             return
         }
         c.midi_status = byte
@@ -1844,9 +1972,23 @@ pub fn Core.midi_byte(mut c: Core, byte: u8) {
         c.midi_sysex = false
         c.midi_len = 0u8
         c.midi_expected = midi_expected_data(byte)
+        c.sysex_len = 0u8
+        c.sysex_overflow = false
         return
     }
-    if c.midi_sysex || !c.midi_have_status || c.midi_expected == 0u8 {
+    if c.midi_sysex {
+        if !c.sysex_overflow {
+            if c.sysex_len.to_u64() < SYSEX_MAX {
+                let idx: u64 = c.sysex_len.to_u64()
+                c.sysex_buf[idx] = byte
+                c.sysex_len += 1u8
+            } else {
+                c.sysex_overflow = true
+            }
+        }
+        return
+    }
+    if !c.midi_have_status || c.midi_expected == 0u8 {
         return
     }
     if c.midi_len == 0u8 {
