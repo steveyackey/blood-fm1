@@ -1,0 +1,713 @@
+// fm1-window: the FM-1 desktop window (Blood ui).
+//
+// Loads a firmware/session through the same emulator Machine the CLI uses,
+// shows the emulated 240x240 ST7789 LCD on the original close-illustration
+// panel, and feeds mouse/encoder/MASTER input back into the board model.
+
+namespace window
+
+pub const USAGE: str = "FM-1 Emulator window (Blood ui)\nusage: fm1-window [options] [FILE]\n  FILE                 .fwsc package or raw binary to open into a session\n  --session NAME       session name under .fm1 (default: existing single session, or default)\n  --root DIR           session root directory (default .fm1)\n  --raw                load FILE as a raw binary\n  --entry HEX          entry address for --raw (default 0x02000120)\n  --asset PATH         base panel PNG (default docs/emulator/ui/panel.png, 2000x1240)\n  --speed F            real-time cap multiplier (default 1.0; 0.25 on a slow host)\n  --steps N            fixed instruction budget per frame (no wall-clock pacing)\n  --size WxH           initial window size in points (default 1000x620)\n  --frames N           run N frames and exit (for smoke tests)\n  --screenshot PATH    with --frames, capture the last frame to PATH\n  --no-save            do not write the session state back on exit\n  --help               show this help\n\nKeys: Esc quit, Space pause/resume, A save session, P power toggle;\n      Z S X D C V G B H N J M , L . ; / Q 2 W 3 E R 5 T 6 Y play notes.\nMouse: click/hold keys and buttons, drag encoders vertically (14 units/step),\n       drag MASTER rotary (10-bit ADC), click power switch to toggle power."
+
+struct Options {
+    root: str = ".fm1"
+    session: Option<str> = .None
+    file: Option<str> = .None
+    raw: bool = false
+    has_entry: bool = false
+    entry: u32 = 0u32
+    asset: str = "docs/emulator/ui/panel.png"
+    speed: f64 = 1.0f64
+    steps: u64 = 0u64
+    frames: u64 = 0u64
+    screenshot: str = ""
+    no_save: bool = false
+    win_w: f32 = 1000.0f32
+    win_h: f32 = 620.0f32
+}
+
+enum ParseResult {
+    Help
+    Err { message: str }
+    Ok { opts: Options }
+}
+
+fn parse_args(args: [str]) -> ParseResult {
+    let root: str = ".fm1"
+    let session: Option<str> = .None
+    let file: Option<str> = .None
+    let raw: bool = false
+    let has_entry: bool = false
+    let entry: u32 = 0x02000120u32
+    let asset: str = "docs/emulator/ui/panel.png"
+    let speed: f64 = 1.0f64
+    let steps: u64 = 0u64
+    let frames: u64 = 0u64
+    let screenshot: str = ""
+    let no_save: bool = false
+    let win_w: f32 = 1000.0f32
+    let win_h: f32 = 620.0f32
+    let i: u64 = 0u64
+    let n: u64 = args.len()
+    while i < n {
+        let a: str = args[i]
+        if a == "--help" || a == "-h" {
+            return ParseResult.Help
+        } else if a == "--raw" {
+            raw = true
+        } else if a == "--no-save" {
+            no_save = true
+        } else if a == "--root" || a.starts_with("--root=") {
+            let v: str = ""
+            if a == "--root" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--root needs a directory such as .fm1" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[7..a.len()] }
+            root = v.clone()
+        } else if a == "--session" || a.starts_with("--session=") {
+            let v: str = ""
+            if a == "--session" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--session needs a name such as s1" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[10..a.len()] }
+            session = .Some(v.clone())
+        } else if a == "--asset" || a.starts_with("--asset=") {
+            let v: str = ""
+            if a == "--asset" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--asset needs a PNG path" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[8..a.len()] }
+            asset = v.clone()
+        } else if a == "--screenshot" || a.starts_with("--screenshot=") {
+            let v: str = ""
+            if a == "--screenshot" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--screenshot needs a PNG output path" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[13..a.len()] }
+            screenshot = v.clone()
+        } else if a == "--entry" || a.starts_with("--entry=") {
+            let v: str = ""
+            if a == "--entry" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--entry needs a hex address such as 0x02000120" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[8..a.len()] }
+            let parsed: Option<u32> = emulator.parse_hex_u32(v)
+            if parsed is .Some(e) {
+                entry = e
+                has_entry = true
+            } else {
+                return ParseResult.Err { message: "invalid --entry '$v': expected a 32-bit hex address" }
+            }
+        } else if a == "--speed" || a.starts_with("--speed=") {
+            let v: str = ""
+            if a == "--speed" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--speed needs a number such as 1.0" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[8..a.len()] }
+            let parsed: f64 = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => { return ParseResult.Err { message: "invalid --speed '$v'" } } }
+            if parsed <= 0.0f64 { return ParseResult.Err { message: "--speed must be positive" } }
+            speed = parsed
+        } else if a == "--steps" || a.starts_with("--steps=") {
+            let v: str = ""
+            if a == "--steps" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--steps needs a count" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[8..a.len()] }
+            let parsed: Option<u64> = emulator.parse_u64_dec(v)
+            if parsed is .Some(x) { steps = x } else { return ParseResult.Err { message: "invalid --steps '$v'" } }
+        } else if a == "--frames" || a.starts_with("--frames=") {
+            let v: str = ""
+            if a == "--frames" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--frames needs a count" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[9..a.len()] }
+            let parsed: Option<u64> = emulator.parse_u64_dec(v)
+            if parsed is .Some(x) { frames = x } else { return ParseResult.Err { message: "invalid --frames '$v'" } }
+        } else if a == "--size" || a.starts_with("--size=") {
+            let v: str = ""
+            if a == "--size" {
+                if i + 1u64 >= n { return ParseResult.Err { message: "--size needs WxH such as 1000x620" } }
+                i += 1u64
+                v = args[i]
+            } else { v = a[7..a.len()] }
+            let at: u64 = try { v.find("x")? } catch { std.NotFound { .. } => { return ParseResult.Err { message: "invalid --size '$v': expected WxH" } } }
+            let wv: Option<u64> = emulator.parse_u64_dec(v[0u64..at])
+            let hv: Option<u64> = emulator.parse_u64_dec(v[at + 1u64..v.len()])
+            if wv is .Some(w) && hv is .Some(h) && w >= 200u64 && h >= 124u64 {
+                win_w = w.to_f32()
+                win_h = h.to_f32()
+            } else {
+                return ParseResult.Err { message: "invalid --size '$v': need WxH with W>=200, H>=124" }
+            }
+        } else if a.starts_with("-") {
+            return ParseResult.Err { message: "unknown option '$a'" }
+        } else if file is .None {
+            file = .Some(a.clone())
+        } else {
+            return ParseResult.Err { message: "unexpected argument '$a' (only one FILE is allowed)" }
+        }
+        i += 1u64
+    }
+    ParseResult.Ok { opts: Options {
+        root: root.clone()
+        session: session
+        file: file
+        raw: raw
+        has_entry: has_entry
+        entry: entry
+        asset: asset.clone()
+        speed: speed
+        steps: steps
+        frames: frames
+        screenshot: screenshot.clone()
+        no_save: no_save
+        win_w: win_w
+        win_h: win_h
+    } }
+}
+
+// ---- LCD texture ----------------------------------------------------------
+
+fn fill_lcd_rgba(scr: board.Screen, mut out: Vec<u8>, lit: bool) {
+    let fb = scr.fb
+    let n: u64 = 240u64 * 240u64
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i * 4u64
+        if lit {
+            let px: u16 = fb[i]
+            out[j] = board.rgb565_r(px)
+            out[j + 1u64] = board.rgb565_g(px)
+            out[j + 2u64] = board.rgb565_b(px)
+            out[j + 3u64] = 255u8
+        } else {
+            out[j] = 5u8
+            out[j + 1u64] = 7u8
+            out[j + 2u64] = 11u8
+            out[j + 3u64] = 255u8
+        }
+        i += 1u64
+    }
+}
+
+fn update_lcd(mut sh: ui.Window, mut s: WindowState) needs { ui.WindowHost } {
+    let lit: bool = s.power && s.machine.display_lit()
+    let rev: u32 = s.machine.bus.board.screen.revision
+    if s.lcd_force || lit != s.last_lit || rev != s.last_rev {
+        fill_lcd_rgba(s.machine.bus.board.screen, mut s.lcd_pixels, lit)
+        s.lcd_img = sh.replace_image(s.lcd_img, s.lcd_pixels.view_of(), 240u64, 240u64)
+        s.last_rev = rev
+        s.last_lit = lit
+        s.lcd_force = false
+    }
+}
+
+// ---- input ---------------------------------------------------------------
+
+fn release_all(mut s: WindowState) {
+    let i: u64 = 0u64
+    while i < 41u64 {
+        if s.pressed[i] {
+            s.pressed[i] = false
+            let _ok: bool = s.machine.key_now(i.to_u8(), false)
+        }
+        i += 1u64
+    }
+    s.drag_kind = DRAG_NONE
+}
+
+fn update_master(mut s: WindowState, x: f32, y: f32) {
+    let dx: f32 = x - MASTER_CX
+    let dy: f32 = y - MASTER_CY
+    let d2: f32 = dx * dx + dy * dy
+    if d2 < 36.0f32 {
+        return
+    }
+    let raw: f32 = pointer_angle(dx, dy)
+    let deg: f32 = master_angle(raw)
+    s.master_deg = deg
+    let adc: u16 = master_angle_to_adc(deg)
+    s.machine.pot_now(adc)
+}
+
+fn pointer_down(mut s: WindowState, px: f32, py: f32) {
+    let f: Fit = fit(s.win_w, s.win_h)
+    let x: f32 = f.to_design_x(px)
+    let y: f32 = f.to_design_y(py)
+    let h: Hit = hit_design(x, y)
+    s.hover = h
+    match h.kind {
+        HitKind.Power => {
+            s.power = !s.power
+            s.lcd_force = true
+            s.drag_kind = DRAG_NONE
+            if !s.power {
+                release_all(mut s)
+            }
+        }
+        HitKind.Control => {
+            let id: u8 = h.id
+            let idx: u64 = id.to_u64()
+            if idx < 41u64 && !s.pressed[idx] {
+                s.pressed[idx] = true
+                let _ok: bool = s.machine.key_now(id, true)
+            }
+            s.drag_kind = DRAG_CONTROL
+            s.drag_control = id
+        }
+        HitKind.Encoder => {
+            s.drag_kind = DRAG_ENCODER
+            s.drag_encoder = h.id
+            s.drag_accum = 0.0f32
+            s.drag_last_y = y
+        }
+        HitKind.Master => {
+            s.drag_kind = DRAG_MASTER
+            update_master(mut s, x, y)
+        }
+        HitKind.None => {
+            s.drag_kind = DRAG_NONE
+        }
+    }
+}
+
+fn pointer_move(mut s: WindowState, px: f32, py: f32) {
+    let f: Fit = fit(s.win_w, s.win_h)
+    let x: f32 = f.to_design_x(px)
+    let y: f32 = f.to_design_y(py)
+    if s.drag_kind == DRAG_ENCODER {
+        let dy: f32 = y - s.drag_last_y
+        s.drag_last_y = y
+        s.drag_accum += dy
+        let pair: (i32, f32) = take_encoder_steps(s.drag_accum)
+        let steps: i32 = pair.0
+        s.drag_accum = pair.1
+        if steps != 0i32 {
+            let eid: u8 = s.drag_encoder
+            let _ok: bool = s.machine.encoder_now(eid, steps)
+            let ei: u64 = eid.to_u64()
+            if ei < 7u64 {
+                s.enc_deg[ei] += steps.to_f32() * ENCODER_DEG_PER_STEP
+            }
+        }
+        s.hover = Hit { kind: HitKind.Encoder, id: s.drag_encoder }
+    } else if s.drag_kind == DRAG_MASTER {
+        update_master(mut s, x, y)
+        s.hover = Hit { kind: HitKind.Master, id: 0u8 }
+    } else if s.drag_kind == DRAG_CONTROL {
+        s.hover = Hit { kind: HitKind.Control, id: s.drag_control }
+    } else {
+        s.hover = hit_design(x, y)
+    }
+}
+
+fn pointer_up(mut s: WindowState, px: f32, py: f32) {
+    if s.drag_kind == DRAG_CONTROL {
+        let id: u8 = s.drag_control
+        let idx: u64 = id.to_u64()
+        if idx < 41u64 && s.pressed[idx] {
+            s.pressed[idx] = false
+            let _ok: bool = s.machine.key_now(id, false)
+        }
+    }
+    s.drag_kind = DRAG_NONE
+    s.hover = hit_window(px, py, s.win_w, s.win_h)
+}
+
+fn note_down(mut s: WindowState, code: i32) {
+    if code < 0 {
+        return
+    }
+    let cid: u8 = note_for_key(code.to_u32())
+    if cid == 0u8 {
+        return
+    }
+    let idx: u64 = cid.to_u64()
+    if idx < 41u64 && !s.pressed[idx] {
+        s.pressed[idx] = true
+        let _ok: bool = s.machine.key_now(cid, true)
+    }
+}
+
+fn note_up(mut s: WindowState, code: i32) {
+    if code < 0 {
+        return
+    }
+    let cid: u8 = note_for_key(code.to_u32())
+    if cid == 0u8 {
+        return
+    }
+    let idx: u64 = cid.to_u64()
+    if idx < 41u64 && s.pressed[idx] {
+        s.pressed[idx] = false
+        let _ok: bool = s.machine.key_now(cid, false)
+    }
+}
+
+fn noop_on(mut _s: WindowState, move _msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    move cmds
+}
+
+// ---- stepping -------------------------------------------------------------
+
+fn step_machine(
+    mut m: emulator.Machine,
+    mut cache: cpu.DecodeCache,
+    target: u64,
+    wall_limit_ns: u64,
+    adaptive: bool,
+) -> (u64, bool) {
+    let done: u64 = 0u64
+    let halted: bool = false
+    let t0: u64 = std.perf.now_ns()
+    while done < target && !halted {
+        let left: u64 = target - done
+        let chunk: u64 = if left > 4096u64 { 4096u64 } else { left }
+        let k: u64 = 0u64
+        while k < chunk {
+            let sr: cpu.StepResult = m.step(mut cache)
+            done += 1u64
+            k += 1u64
+            if sr.status != cpu.StepStatus.Ok {
+                halted = true
+                break
+            }
+        }
+        if adaptive {
+            let elapsed: u64 = std.perf.now_ns() - t0
+            if elapsed >= wall_limit_ns {
+                break
+            }
+        }
+    }
+    (done, halted)
+}
+
+
+fn snapshot_and_save(
+    root: str,
+    name: str,
+    move m: emulator.Machine,
+    mut meta: emulator.SessionMeta,
+    profile: u8,
+    halted: bool,
+    frames: u64,
+) -> (emulator.Machine, bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let pc: u32 = m.cpu.pc
+    let cycle: u64 = m.cycle()
+    let st: emulator.MachineState = emulator.MachineState {
+        machine: m
+        profile: profile
+        halt_code: 0u8
+        halt_pc: pc
+    }
+    let bytes: Vec<u8> = emulator.encode_machine_state(st)
+    let saved: bool = try { emulator.save_state(root, name, bytes.view_of())?; true } catch { e => {
+        std.sys.Stdio.eprintln("fm1-window: could not save session state: ${e.message()}")
+        false
+    } }
+    if saved {
+        meta.last_stopped = if halted { "halted" } else { "running" }.clone()
+        let _ = try { emulator.save_meta(root, name, meta)?; true } catch { e => {
+            std.sys.Stdio.eprintln("fm1-window: could not save session metadata: ${e.message()}")
+            false
+        } }
+        let line: str = emulator.log_line(cycle, "window", "frames=${frames} cycles=${cycle}")
+        let _ = try { emulator.append_log(root, name, line)?; true } catch { e => {
+            std.sys.Stdio.eprintln("fm1-window: could not append session log: ${e.message()}")
+            false
+        } }
+    }
+    let m2: emulator.Machine = st.machine
+    (m2, saved)
+}
+
+// ---- main -----------------------------------------------------------------
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost } {
+        let args = std.os.args()
+        let opts: Options = match parse_args(args) {
+            ParseResult.Help => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 0u8
+            }
+            ParseResult.Err { message } => {
+                std.sys.Stdio.eprintln("fm1-window: $message")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            }
+            ParseResult.Ok { opts } => opts
+        }
+
+        // Open or resolve the session.
+        let name: str = ""
+        if opts.file is .Some(path) {
+            let oo: emulator.OpenOptions = emulator.OpenOptions {
+                firmware: path.clone()
+                session: opts.session
+                raw: opts.raw
+                has_entry: opts.has_entry
+                entry: opts.entry
+                profile: emulator.PROFILE_COMPAT_240.clone()
+                json: false
+            }
+            let opened: emulator.OpenResult = try { emulator.op_open(opts.root, oo)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1-window: ${e.message()}")
+                return 2u8
+            } }
+            name = opened.session.clone()
+        } else {
+            let resolved: str = try { emulator.resolve_session(opts.root, opts.session)? } catch { e => {
+                std.sys.Stdio.eprintln("fm1-window: ${e.message()}")
+                return 2u8
+            } }
+            name = resolved
+        }
+        let dir: str = emulator.session_dir(opts.root, name)
+        let lock = try { emulator.lock_session(dir)? } catch { e => {
+            std.sys.Stdio.eprintln("fm1-window: ${e.message()}")
+            return 2u8
+        } }
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let data: emulator.SessionData = try { emulator.load_session_data(opts.root, name)? } catch { e => {
+            std.sys.Stdio.eprintln("fm1-window: ${e.message()}")
+            return 2u8
+        } }
+        let meta: emulator.SessionMeta = data.meta
+        let profile: u8 = data.state.profile
+        let machine: emulator.Machine = data.state.machine
+
+        // Decode the original panel art (PNG) to RGBA for the ui texture.
+        let asset_bytes: Vec<u8> = try { std.sys.Fs.read(opts.asset)? } catch { e => {
+            std.sys.Stdio.eprintln("fm1-window: cannot read panel asset '${opts.asset}': $e")
+            return 2u8
+        } }
+        let panel_px: Vec<u8> = Vec.new<u8>()
+        let _hdr = try { image.decode_into(asset_bytes.view_of(), image.Caps.default(), mut panel_px)? } catch { e => {
+            std.sys.Stdio.eprintln("fm1-window: cannot decode panel PNG '${opts.asset}': $e")
+            return 2u8
+        } }
+        if panel_px.len() != 2000u64 * 1240u64 * 4u64 {
+            std.sys.Stdio.eprintln("fm1-window: panel asset '${opts.asset}' must be a 2000x1240 RGBA PNG (docs/emulator/ui/panel.png)")
+            return 2u8
+        }
+
+        // Open the window and upload static panel + dynamic LCD textures.
+        let title: str = "FM-1 Emulator"
+        let sh: ui.Window = ui.Window.open(opts.win_w, opts.win_h, title, ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() {
+            std.sys.Stdio.eprintln("fm1-window: could not open a native window (no display or UI host unavailable)")
+            return 2u8
+        }
+        defer sh.close()
+        let panel_img: ui.ImageId = sh.upload_image(panel_px.view_of(), 2000u64, 1240u64)
+        let lcd_px: Vec<u8> = Vec.filled<u8>(240u64 * 240u64 * 4u64, 0u8)
+        let lcd_img: ui.ImageId = sh.upload_image(lcd_px.view_of(), 240u64, 240u64)
+
+        let master_deg: f32 = master_adc_to_angle(machine.bus.board.pot)
+        let state: WindowState = WindowState {
+            machine: machine
+            panel_img: panel_img
+            lcd_img: lcd_img
+            lcd_pixels: lcd_px
+            leds: [0.0f32; 41]
+            pressed: [false; 41]
+            power: true
+            paused: false
+            hover: no_hit()
+            drag_kind: DRAG_NONE
+            drag_control: 0u8
+            drag_encoder: 0u8
+            drag_accum: 0.0f32
+            drag_last_y: 0.0f32
+            enc_deg: [
+                encoder_angle(ENCODERS[0].rest_deg, 0i32), encoder_angle(ENCODERS[1].rest_deg, 0i32), encoder_angle(ENCODERS[2].rest_deg, 0i32),
+                encoder_angle(ENCODERS[3].rest_deg, 0i32), encoder_angle(ENCODERS[4].rest_deg, 0i32), encoder_angle(ENCODERS[5].rest_deg, 0i32),
+                encoder_angle(ENCODERS[6].rest_deg, 0i32),
+            ]
+            master_deg: master_deg
+            lcd_force: true
+            last_rev: 0u32
+            last_lit: false
+            frames: 0u64
+            speed_pct: 0u64
+            halted: false
+            win_w: opts.win_w
+            win_h: opts.win_h
+            save_requested: false
+        }
+        let cache: cpu.DecodeCache = cpu.DecodeCache.new()
+        let scene: ui.Scene<Msg> = ui.Scene.open<Msg>(64u64, opts.win_w, opts.win_h)
+        let empty_ev: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 }
+        let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
+
+        update_lcd(mut sh, mut state)
+        scene.invalidate()
+        let first_kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw)
+        if !(first_kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, first_kind, true)
+        }
+
+        let done: bool = false
+        let adaptive: bool = opts.steps == 0u64
+        let wall_limit_ns: u64 = if adaptive { 12_000_000u64 } else { 250_000_000u64 }
+        let last_ns: u64 = std.perf.now_ns()
+        let last_title_ns: u64 = 0u64
+        while !done {
+            let wait_ms: u64 = if opts.frames > 0u64 { 0u64 } else { 4u64 }
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            let n: u64 = sh.poll_window(wait_ms, mut into, mut scene, ui.OutlineText {})
+            let ei: u64 = 0u64
+            while ei < n && !done {
+                let ev: ui.engine.HostEvent = ev_buf.get(ei)
+                ei += 1u64
+                if ev.kind == ui.engine.EV_QUIT {
+                    done = true
+                } else if ev.kind == ui.engine.EV_RESIZE {
+                    let nw: f32 = ev.a.to_f32() / 16.0f32
+                    let nh: f32 = ev.b.to_f32() / 16.0f32
+                    if nw >= 1.0f32 && nh >= 1.0f32 {
+                        state.win_w = nw
+                        state.win_h = nh
+                        let ri: ui.Input = ui.Input.Resize { width: nw, height: nh }
+                        scene.input_with(mut state, ri, draw, noop_on)
+                    }
+                } else if ev.kind == ui.engine.EV_MOVE {
+                    let px: f32 = ev.a.to_f32() / 16.0f32
+                    let py: f32 = ev.b.to_f32() / 16.0f32
+                    pointer_move(mut state, px, py)
+                    scene.invalidate()
+                } else if ev.kind == ui.engine.EV_DOWN {
+                    if ui.engine.button_from_mods(ev.mods) is ui.Button.Left {
+                        let px: f32 = ev.a.to_f32() / 16.0f32
+                        let py: f32 = ev.b.to_f32() / 16.0f32
+                        pointer_down(mut state, px, py)
+                        scene.invalidate()
+                    }
+                } else if ev.kind == ui.engine.EV_UP {
+                    if ui.engine.button_from_mods(ev.mods) is ui.Button.Left {
+                        let px: f32 = ev.a.to_f32() / 16.0f32
+                        let py: f32 = ev.b.to_f32() / 16.0f32
+                        pointer_up(mut state, px, py)
+                        scene.invalidate()
+                    }
+                } else if ev.kind == ui.engine.EV_KEY {
+                    let code: i32 = ev.a
+                    let rep: bool = (ev.mods & ui.engine.MOD_REPEAT) != 0u32
+                    if code == 27i32 {
+                        done = true
+                    } else if code == 32i32 {
+                        if !rep {
+                            state.paused = !state.paused
+                            scene.invalidate()
+                        }
+                    } else if code == 97i32 {
+                        if !rep { state.save_requested = true }
+                    } else if code == 112i32 {
+                        if !rep {
+                            state.power = !state.power
+                            state.lcd_force = true
+                            if !state.power { release_all(mut state) }
+                            scene.invalidate()
+                        }
+                    } else if !rep {
+                        note_down(mut state, code)
+                        scene.invalidate()
+                    }
+                } else if ev.kind == ui.engine.EV_KEY_UP {
+                    note_up(mut state, ev.a)
+                    scene.invalidate()
+                } else if ev.kind == ui.engine.EV_BLUR {
+                    release_all(mut state)
+                    scene.invalidate()
+                }
+            }
+            if done {
+                break
+            }
+
+            // Wall-clock paced stepping: target guest cycles for this frame.
+            let now: u64 = std.perf.now_ns()
+            let dt: u64 = if now >= last_ns { now - last_ns } else { 0u64 }
+            last_ns = now
+            let target: u64 = if opts.steps > 0u64 {
+                opts.steps
+            } else {
+                let cyc: f64 = dt.to_f64() * 0.24f64 * opts.speed
+                if cyc > 16_000_000.0f64 { 16_000_000u64 } else if cyc < 1.0f64 { 0u64 } else { cyc.to_u64() }
+            }
+            if !state.paused && state.power && !state.halted && target > 0u64 {
+                let t_before: u64 = std.perf.now_ns()
+                let res: (u64, bool) = step_machine(mut state.machine, mut cache, target, wall_limit_ns, adaptive)
+                let ran: u64 = res.0
+                if res.1 {
+                    state.halted = true
+                }
+                let t_after: u64 = std.perf.now_ns()
+                let wall: u64 = if t_after > t_before { t_after - t_before } else { 1u64 }
+                let guest_cyc: f64 = ran.to_f64()
+                let wall_ns: f64 = wall.to_f64()
+                let ratio: f64 = guest_cyc / (wall_ns * 0.24f64)
+                let pct: f64 = if ratio > 999.0f64 { 999.0f64 } else { ratio * 100.0f64 }
+                state.speed_pct = pct.to_u64()
+            } else {
+                state.speed_pct = 0u64
+            }
+            let cyc_now: u64 = state.machine.cycle()
+            state.leds = state.machine.bus.board.led_take(cyc_now)
+            update_lcd(mut sh, mut state)
+
+            scene.invalidate()
+            let kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, kind, true)
+            }
+            state.frames += 1u64
+
+            if state.save_requested {
+                state.save_requested = false
+                let m_owned: emulator.Machine = state.machine
+                let framed: u64 = state.frames
+                let was_halted: bool = state.halted
+                let res: (emulator.Machine, bool) = snapshot_and_save(opts.root, name, move m_owned, mut meta, profile, was_halted, framed)
+                let m_back: emulator.Machine = res.0
+                let saved_now: bool = res.1
+                state.machine = m_back
+                if saved_now {
+                    std.sys.Stdio.eprintln("fm1-window: saved session '${name}' at cycle ${state.machine.cycle()}")
+                }
+            }
+
+            if now - last_title_ns >= 250_000_000u64 {
+                let mode: str = if !state.power { "power off" } else if state.paused { "paused" } else if state.halted { "halted" } else { "running" }
+                let new_title: str = "FM-1 Emulator | ${name} | ${state.speed_pct}% | ${mode}"
+                let _ = sh.set_title(new_title)
+                last_title_ns = now
+            }
+            if opts.frames > 0u64 && state.frames >= opts.frames {
+                if !opts.screenshot.is_empty() {
+                    let _ = sh.screenshot(opts.screenshot)
+                }
+                done = true
+            }
+        }
+
+        // Save session state on exit (unless --no-save).
+        if !opts.no_save {
+            let frames: u64 = state.frames
+            let was_halted: bool = state.halted
+            let m_owned: emulator.Machine = state.machine
+            let _res: (emulator.Machine, bool) = snapshot_and_save(opts.root, name, move m_owned, mut meta, profile, was_halted, frames)
+        }
+        0u8
+    }
+}
