@@ -6,7 +6,7 @@
 
 namespace emulator
 
-pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalogue package id (from the cache) or path to a .fwsc package\n  --all                check every catalogue package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz (default 8000; the catalogue script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz).\nA package whose cached hash differs from the catalogue (updated/rebuild) is run but its catalogue audio hash is unchecked.\nTwo-core packages (core 1 released) are reported not_ready; core 1 is not modelled at step 4.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match (not silent), no fault/unknown/gap.\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, two-core not_ready, or nothing checked.\n"
+pub const CHECK_USAGE: str = "usage: fm1 check [ID|FILE ...] [--all] [--ms N] [--shard i/n] [--cache DIR] [--out DIR] [--json] [--quiet] [--help]\n  ID|FILE              catalogue package id (from the cache) or path to a .fwsc package\n  --all                check every catalogue package (sorted, deterministic sharding)\n  --ms N               guest milliseconds at 240 MHz, stopped on guest cycles (default 8000; the catalogue script)\n  --shard i/n          deterministic shard: sorted selected ids, index mod n == i\n  --cache DIR          cache dir (default $$FM1_CACHE, else $$XDG_CACHE_HOME/fm1/packages, else $$HOME/.cache/fm1/packages)\n  --out DIR            write one JSON result file per package to DIR/<id>.json\n  --json               print one JSON summary (results capped; see results_omitted)\n  --quiet              human mode: print only the summary line (failures still listed)\n  --help, -h           show this help\nScript: 2000 ms C4 down + MIDI 90 3c 64; 3500 ms C4 up + MIDI 80 3c 00; 5000 ms PLAY down.\nAudio hash: first 16 hex of SHA-256 of the first audio_bytes of raw s16le stereo output (44.1 kHz, captured from the first ALNK0 half).\nA package whose cached hash differs from the catalogue (updated/rebuild) is run but its catalogue audio hash is unchecked.\nTwo-core packages (core 1 released) are reported not_ready; core 1 is not modelled at step 4.\nGate: stopped at limit_guest, non-blank complete screen frame, full pinned audio hash match (not silent), no fault/unknown/gap.\nCounts: total = selected, checked = ran, missing = file/cache not found; audio_* and screen_* count checked packages.\nExit codes: 0 all checked passed (unchecked/missing allowed when checked > 0), 1 any fail/audio mismatch/short/blank,\n            2 bad usage, 3 emulator gap, two-core not_ready, or nothing checked.\n"
 
 pub const CHECK_FULL_MS: u64 = 8000u64
 pub const CHECK_DEFAULT_MS: u64 = CHECK_FULL_MS
@@ -801,7 +801,7 @@ pub fn evaluate_check_audio(
             hash = sha256_prefix(pcm)
             hash_bytes = pcm.len()
             status = "mismatch"
-            reason = "audio short: got ${pcm.len()} bytes, need $cut"
+            reason = "audio short: got ${pcm.len()} bytes, need $cut (${analysis.frames} frames, $halves halves, peak ${analysis.peak}, $dropouts dropouts)"
         } else {
             hash = sha256_prefix(pcm[0..cut])
             hash_bytes = cut
@@ -810,7 +810,7 @@ pub fn evaluate_check_audio(
                 reason = ""
             } else {
                 status = "mismatch"
-                reason = "audio hash $hash != expected ${info.audio} (first $cut bytes)"
+                reason = "audio hash $hash != expected ${info.audio} (hashed first $cut of ${pcm.len()} bytes; ${analysis.frames} frames, $halves halves, peak ${analysis.peak}, $dropouts dropouts, $overwritten overwritten)"
             }
         }
     }
@@ -941,7 +941,7 @@ fn check_run_machine(
 ) -> CheckPackageResult {
     let expected_pkg: str = if info.present { info.package.clone() } else { "" }
     let _inputs: u64 = schedule_check_script(mut m)
-    let limit_steps: u64 = requested_ms * CYCLES_PER_MS
+    let limit_cycles: u64 = requested_ms * CYCLES_PER_MS
     let cache: cpu.DecodeCache = cpu.DecodeCache.new()
     let pcm = Vec.new<u8>()
     let started_ns: u64 = std.perf.now_ns()
@@ -953,9 +953,9 @@ fn check_run_machine(
     let retired: u64 = 0u64
     let exceptions: u64 = 0u64
     let halted: bool = false
-    while retired < limit_steps && !halted {
+    while m.cycle() < limit_cycles && !halted {
         let inner: u64 = 0u64
-        while inner < CHECK_CHUNK_STEPS && retired < limit_steps {
+        while inner < CHECK_CHUNK_STEPS && m.cycle() < limit_cycles {
             let sr: cpu.StepResult = m.step(mut cache)
             if sr.status == cpu.StepStatus.Ok {
                 retired += 1u64

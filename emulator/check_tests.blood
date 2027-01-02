@@ -284,6 +284,16 @@ test "check catalogue audio hash match mismatch short partial updated two-core" 
     assert ok.halves == 2u64 && ok.words == 4u64
     assert !ok.silent && ok.peak_raw == 2u32
 
+    // Run may end half a buffer (SLACK = 4096 bytes) after the catalogued cut:
+    // the hash covers exactly the first audio_bytes, ignoring the tail.
+    let slack_words: [u32; 6] = [0x00000100u32, 0xFFFFFF00u32, 0x00000200u32, 0xFFFFFF00u32, 0x00000300u32, 0x00000400u32]
+    let slack_pcm: Vec<u8> = pcm_from_words(slack_words)
+    let slack_an: PcmAnalysis = analyze_pcm(slack_pcm.view_of())
+    let slack: CheckAudioInfo = evaluate_check_audio(info, "pkgprefix", 8000u64, slack_an, slack_pcm.view_of(), 0u64, 2u64, 6u64, 0u64, false)
+    assert slack.status == "match"
+    assert slack.hash == good_hash && slack.hash_bytes == 8u64
+    assert slack.bytes == 12u64 && slack.frames == 3u64
+
     let bad_info = CheckCatalogInfo {
         present: true,
         id: "tiny",
@@ -294,6 +304,11 @@ test "check catalogue audio hash match mismatch short partial updated two-core" 
     let bad: CheckAudioInfo = evaluate_check_audio(bad_info, "pkgprefix", 8000u64, an, pcm.view_of(), 0u64, 2u64, 4u64, 0u64, false)
     assert bad.status == "mismatch"
     assert bad.reason.contains("!=")
+    let bad_slack: CheckAudioInfo = evaluate_check_audio(bad_info, "pkgprefix", 8000u64, slack_an, slack_pcm.view_of(), 0u64, 2u64, 6u64, 0u64, false)
+    assert bad_slack.status == "mismatch"
+    assert bad_slack.reason.contains("hashed first 8 of 12 bytes")
+    assert bad_slack.reason.contains("3 frames")
+    assert bad_slack.reason.contains("2 halves")
 
     let short_info = CheckCatalogInfo {
         present: true,
@@ -550,5 +565,49 @@ test "audio --wav writes WAV from a synthetic session ring" {
         let res2: AudioResult = op_audio_wav(root, aopts2, .Some(wav2.clone()))?
         assert res2.wav_limited
         assert res2.note.contains("older words were overwritten")
+    }
+}
+
+test "check result cap keeps full summary counts and failure totals" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("fm1cap")?
+        defer std.test.TempDir.close_quiet(move t)
+        let ids = Vec.new<str>()
+        let i: u64 = 0u64
+        while i < 130u64 {
+            ids.push(std.path.join(t.path(), "missing_$i.fwsc"))
+            i += 1u64
+        }
+        let plan = ct_plan(move ids, 1u64)
+        let entries: Vec<CatalogueEntry> = Vec.new<CatalogueEntry>()
+        let s: CheckSummary = check_execute(plan, "", entries.view_of())
+        assert s.total == 130u64
+        assert s.missing == 130u64
+        assert s.checked == 0u64 && s.pass == 0u64 && s.fail == 0u64
+        assert s.results.len() == CHECK_RESULT_CAP
+        assert s.results_omitted == 130u64 - CHECK_RESULT_CAP
+        assert s.failures.len() == 0u64 && s.failures_total == 0u64
+        let human: str = human_check_summary(s)
+        assert human.contains("2 more result(s) omitted")
+        assert human.contains("check: 0/130 pass, 0 fail, 0 gaps, 0 not_ready, 130 missing; checked 0")
+        assert check_exit_code(s) == 3u8
+
+        // Failure list is capped separately (32) while fail and failures_total keep all 33.
+        let bad_file: Vec<u8> = ct_wrap(b"\x04\x00")?
+        let bad_ids = Vec.new<str>()
+        let j: u64 = 0u64
+        while j < 33u64 {
+            let path: str = std.path.join(t.path(), "bad_$j.fwsc")
+            ct_write_file(path, bad_file.view_of())?
+            bad_ids.push(path)
+            j += 1u64
+        }
+        let bad_summary: CheckSummary = check_execute(ct_plan(move bad_ids, 1u64), "", entries.view_of())
+        assert bad_summary.total == 33u64
+        assert bad_summary.checked == 33u64 && bad_summary.fail == 33u64
+        assert bad_summary.results.len() == 33u64 && bad_summary.results_omitted == 0u64
+        assert bad_summary.failures.len() == CHECK_FAILURE_CAP
+        assert bad_summary.failures_total == 33u64
+        assert check_exit_code(bad_summary) == 1u8
     }
 }
