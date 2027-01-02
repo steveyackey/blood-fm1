@@ -99,6 +99,8 @@ program when an entry is selected.
 
 ## Limits (current)
 
+- **Slices, strings and structs containing them can compute wrong results with no
+  build error.** See [more-blood.md](../docs/emulator/more-blood.md) for the cause and the fix.
 - Hosted `std`, heap, threads and C++ are not available on the target; the
   build compiles only Blood user shards and skips the std shards.
 - If a program uses a module-level constant in an exported function, Blood
