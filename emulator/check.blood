@@ -1105,6 +1105,14 @@ fn check_run_machine(
         let inner: u64 = 0u64
         while inner < CHECK_CHUNK_STEPS && m.cycle() < limit_cycles {
             let sr: cpu.StepResult = m.step(mut cache)
+            if m.core1_faulted {
+                stopped = "fault"
+                stop_pc = m.core1_fault_pc
+                stop_fault_kind = m.core1_fault_kind
+                stop_fault_addr = 0u32
+                halted = true
+                break
+            }
             if sr.status == cpu.StepStatus.Ok {
                 retired += 1u64
             } else if sr.status == cpu.StepStatus.Gap {
@@ -1162,7 +1170,7 @@ fn check_run_machine(
         exception_first = check_pending_exception_text(m.cpu.exceptions[0])
     }
 
-    let core1_released: bool = m.bus.chip.cpu1_release
+    let core1_released: bool = Machine.core1_released(m)
     let cores: u64 = if core1_released { 2u64 } else { 1u64 }
     let screen_info: CheckScreenInfo = analyze_check_screen(m)
     let analysis: PcmAnalysis = analyze_pcm(pcm.view_of())

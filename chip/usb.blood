@@ -983,8 +983,6 @@ fn usb_host_start_step(mut c: Chip, step: u8) {
     }
     let wi: u16 = if step == ENUM_PRODUCT {
         c.usb.lang
-    } else if step == ENUM_SET_CONFIG {
-        if c.usb.conf.len() > 5u64 { c.usb.conf[5].to_u16() } else { 0u16 }
     } else {
         0u16
     }
