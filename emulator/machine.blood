@@ -1137,15 +1137,25 @@ struct RefInsn {
     pub may_jump: bool
 }
 
+// Reference fm1-emu code cache (compat only): bits for fetched XIP and RAM
+// instruction addresses, so block lookahead's flags_read_later bus peeks run
+// once per instruction as in fm1-emu's fetch_at. The XIP window covers the
+// whole 1 MiB flash (app binaries can be larger than 512 KiB; r10groove's code
+// reaches 0x0209....), and RAM is 512 KiB; one bit per halfword fits in
+// 98304 bytes.
+const REF_FETCH_XIP_SPAN: u32 = 0x100000u32;
+const REF_FETCH_RAM_SPAN: u32 = 0x80000u32;
+const REF_FETCH_XIP_BITS: u64 = REF_FETCH_XIP_SPAN.to_u64() / 2u64;
+const REF_FETCH_RAM_BITS: u64 = REF_FETCH_RAM_SPAN.to_u64() / 2u64;
+const REF_FETCH_BYTES: u64 = (REF_FETCH_XIP_BITS + REF_FETCH_RAM_BITS) / 8u64;
+
 fn ref_fetch_bit_index(b: MachineBus, pc: u32) -> i64 {
-    let xip_span: u32 = 0x80000u32
-    if pc >= chip.XIP_BASE && pc.wrapping_sub(chip.XIP_BASE) < xip_span {
+    if pc >= chip.XIP_BASE && pc.wrapping_sub(chip.XIP_BASE) < REF_FETCH_XIP_SPAN {
         return (pc.wrapping_sub(chip.XIP_BASE) >> 1u32).to_i64()
     }
-    let ram_span: u32 = 0x80000u32
     if pc >= b.chip.ram_base && pc.wrapping_sub(b.chip.ram_base) < b.chip.ram.len().to_u32()
-        && pc.wrapping_sub(b.chip.ram_base) < ram_span {
-        return 262144i64 + (pc.wrapping_sub(b.chip.ram_base) >> 1u32).to_i64()
+        && pc.wrapping_sub(b.chip.ram_base) < REF_FETCH_RAM_SPAN {
+        return REF_FETCH_XIP_BITS.to_i64() + (pc.wrapping_sub(b.chip.ram_base) >> 1u32).to_i64()
     }
     -1i64
 }
@@ -1165,7 +1175,7 @@ fn ref_bit_test(b: MachineBus, pc: u32) -> bool {
 
 fn ref_bit_mark(mut b: MachineBus, pc: u32) {
     if b.ref_fetched.len() == 0u64 {
-        b.ref_fetched = Vec.filled<u8>(65536u64, 0u8)
+        b.ref_fetched = Vec.filled<u8>(REF_FETCH_BYTES, 0u8)
     }
     let bit: i64 = ref_fetch_bit_index(b, pc)
     if bit < 0i64 {
@@ -2523,7 +2533,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
             head_insn_before: pb_head_insn_before,
         }
         compat_adc_noise = m_u32(mut r)?
-        ref_fetched = m_vec_u8(mut r, 65536u64)?
+        ref_fetched = m_vec_u8(mut r, 131072u64)?
         compat_mode = true
     }
     let usb_midi_msgs = Vec.new<Vec<u8>>()

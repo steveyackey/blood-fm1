@@ -257,3 +257,38 @@ test "compat audio hash regression is deterministic" {
     assert a.1 == 8u64 // one 4-word ALNK half as 16-bit PCM (4 words * 2 bytes)
     assert a.0 == "47c2de5456f61743"
 }
+
+test "compat fetched-instruction cache covers XIP above 512 KiB" {
+    // r10groove's updated app places code at 0x0209.... The reference icache
+    // covers the whole 1 MiB XIP window; the compat occupancy bitmap must too,
+    // or every instruction there repeats the block-lookahead decode.
+    let code: Vec<u8> = b"\x00\x00\xf0\x5e"
+    let m: Machine = Machine.from_raw(code.view_of(), 0x02090000u32)?
+    m.set_compat_mode(MachineCompat.EmuNoSkip)
+    assert REF_FETCH_XIP_SPAN == 0x100000u32
+    assert REF_FETCH_BYTES == 98304u64
+    assert ref_fetch_bit_index(m.bus, 0x02090000u32) == 0x48000i64
+    assert ref_fetch_bit_index(m.bus, 0x020FFFFEu32) == 0x7FFFFi64
+    assert ref_fetch_bit_index(m.bus, 0x02100000u32) < 0i64
+    assert ref_fetch_bit_index(m.bus, chip.RAM_BASE) == REF_FETCH_XIP_BITS.to_i64()
+    assert !ref_bit_test(m.bus, 0x02090000u32)
+    ref_bit_mark(mut m.bus, 0x02090000u32)
+    assert m.bus.ref_fetched.len() == REF_FETCH_BYTES
+    assert ref_bit_test(m.bus, 0x02090000u32)
+    assert !ref_bit_test(m.bus, 0x02090002u32)
+    ref_bit_mark(mut m.bus, 0x020FFFFEu32)
+    assert ref_bit_test(m.bus, 0x020FFFFEu32)
+
+    // The extended bitmap round-trips through the canonical snapshot.
+    let st: MachineState = MachineState {
+        machine: m,
+        profile: 0u8,
+        halt_code: 0u8,
+        halt_pc: 0x02090000u32,
+    }
+    let bytes: Vec<u8> = encode_machine_state(st)
+    let rt: MachineState = decode_machine_state(bytes.view_of())?
+    assert rt.machine.bus.ref_fetched.len() == REF_FETCH_BYTES
+    assert ref_bit_test(rt.machine.bus, 0x02090000u32)
+    assert ref_bit_test(rt.machine.bus, 0x020FFFFEu32)
+}
