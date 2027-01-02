@@ -139,6 +139,8 @@ pub struct MachineBus {
     pub compat_c1_cnt_at: u64
     pub compat_c1_cnt_reads: u32
     pub compat_c1_polls: bool
+    pub compat_mode: bool
+    pub compat_adc_noise: u32
 }
 
 pub fn MachineBus.new(move chip: chip.Chip, move board: board.Board) -> MachineBus {
@@ -157,6 +159,8 @@ pub fn MachineBus.new(move chip: chip.Chip, move board: board.Board) -> MachineB
         compat_c1_cnt_at: MACHINE_NEVER,
         compat_c1_cnt_reads: 0u32,
         compat_c1_polls: false,
+        compat_mode: false,
+        compat_adc_noise: 1u32,
     }
 }
 
@@ -176,6 +180,8 @@ pub fn MachineBus.with_watches(move chip: chip.Chip, move board: board.Board, mo
         compat_c1_cnt_at: MACHINE_NEVER,
         compat_c1_cnt_reads: 0u32,
         compat_c1_polls: false,
+        compat_mode: false,
+        compat_adc_noise: 1u32,
     }
 }
 
@@ -379,6 +385,29 @@ impl cpu.Bus for MachineBus {
 
     fn write32(mut b: MachineBus, addr: u32, value: u32) {
         watch_note(mut b, true, addr, 4u8, value)
+        // fm1-emu's SARADC samples a key row at conversion start and adds one
+        // count of pill noise (wrapping LCG; +-1 from the rounded pill value).
+        if b.compat_mode && addr == 0x13100u32 && (value & 0x40u32) != 0u32 && (value & 0x10u32) != 0u32 {
+            let ch: u8 = ((value >> 8u32) & 0xFu32).to_u8()
+            if ch <= 1u8 {
+                match board.Board.row_pill_reading(b.board, b.chip, ch) {
+                    .Some(base) => {
+                        b.compat_adc_noise = b.compat_adc_noise.wrapping_mul(1103515245u32).wrapping_add(12345u32)
+                        let v: u16 = base
+                        if base < 1023u16 {
+                            let n: u32 = (b.compat_adc_noise >> 16u32) % 3u32
+                            if n == 0u32 {
+                                if v > 0u16 { v = v - 1u16 }
+                            } else if n == 2u32 {
+                                if v < 1023u16 { v = v + 1u16 }
+                            }
+                        }
+                        b.chip.adc_in[ch.to_u64()] = v
+                    }
+                    .None => {}
+                }
+            }
+        }
         chip.Chip.write32(mut b.chip, addr, value)
         b.sync()
     }
@@ -632,6 +661,13 @@ pub fn Machine.set_compat_mode(mut m: Machine, mode: MachineCompat) {
     m.compat_mode = mode != MachineCompat.Recorded
     m.skip_idle = mode == MachineCompat.EmuSkip
     m.bus.compat_skip_idle = m.skip_idle
+    m.bus.compat_mode = m.compat_mode
+    // fm1-emu's package boot starts with no USB host attached (usb_plug is
+    // explicit there). Machine.new attaches the cable for the normal desktop
+    // profiles, so compat mode detaches it to reproduce catalog timing.
+    if m.compat_mode && m.bus.chip.usb_attached() {
+        m.bus.chip.usb_detach()
+    }
 }
 
 
@@ -798,6 +834,7 @@ fn service_chip_reset(mut m: Machine) {
             m.bus.compat_c1_polls = false
             m.pair_aux = cpu.empty_split_pair_pending()
             m.pair_aux1 = cpu.empty_split_pair_pending()
+            m.bus.compat_adc_noise = 1u32
             write_boot_params(mut m)
             m.bus.sync()
         }
@@ -1672,6 +1709,7 @@ pub fn append_machine_state(st: MachineState, mut out: std.bytes.Bytes) {
         out.push_byte(if m.pair_aux1.head_taken { 1u8 } else { 0u8 })
         out.push_u32_le(m.pair_aux1.head_target)
         out.push_u64_le(m.pair_aux1.head_insn_before)
+        out.push_u32_le(m.bus.compat_adc_noise)
     }
     if m.usb_midi_msgs.len() > 0u64 {
         out.push_bytes(b"UMID")
@@ -1840,6 +1878,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     let compat_c1_cnt_reads: u32 = 0u32
     let pair_aux: cpu.SplitPairPending = cpu.empty_split_pair_pending()
     let pair_aux1: cpu.SplitPairPending = cpu.empty_split_pair_pending()
+    let compat_adc_noise: u32 = 1u32
     let has_cmp_ext: bool = r.at + 4u64 <= len
         && bytes[r.at] == 67u8 && bytes[r.at + 1u64] == 77u8
         && bytes[r.at + 2u64] == 80u8 && bytes[r.at + 3u64] == 49u8
@@ -1910,6 +1949,7 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
             head_target: pb_head_target,
             head_insn_before: pb_head_insn_before,
         }
+        compat_adc_noise = m_u32(mut r)?
         compat_mode = true
     }
     let usb_midi_msgs = Vec.new<Vec<u8>>()
@@ -1943,6 +1983,8 @@ pub fn decode_machine_state(bytes: [u8]) -> MachineState fails { MachineDecodeEr
     }
     let bus: MachineBus = MachineBus.new(cm, bd)
     bus.compat_skip_idle = skip_idle
+    bus.compat_mode = compat_mode
+    bus.compat_adc_noise = compat_adc_noise
     bus.compat_core0 = false
     bus.compat_in_isr = false
     bus.compat_last_cnt_read = compat_last_cnt_read

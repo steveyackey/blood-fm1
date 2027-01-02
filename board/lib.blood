@@ -104,8 +104,13 @@ fn b_key_force(id: u8) -> f64 {
 
 /// The SARADC reading of analog key row `ch` (0 = PA7 row 3, 1 = PA8 row 4):
 /// the pressed key in the latched column through the row's pull-up or driver,
-/// as fm1-emu's row_reading computes it. Unconfigured rows keep row_analog.
-fn b_row_reading(b: Board, c: chip.Chip, ch: u8) -> u16 {
+/// as fm1-emu's row_reading computes it. None when the row is not configured
+/// as a pulled-up input or driven output (the ADC then keeps the channel's
+/// written value).
+pub fn Board.row_pill_reading(b: Board, c: chip.Chip, ch: u8) -> Option<u16> {
+    if ch > 1u8 {
+        return .None
+    }
     let row: u64 = if ch == 0u8 { 3u64 } else { 4u64 }
     let pin: u32 = if ch == 0u8 { 7u32 } else { 8u32 }
     let m: u32 = 1u32 << pin
@@ -113,14 +118,9 @@ fn b_row_reading(b: Board, c: chip.Chip, ch: u8) -> u16 {
     let pa_pu: u32 = c.gpio_regs[4]
     let pa_hd0: u32 = c.gpio_regs[6]
     let pa_hd: u32 = c.gpio_regs[7]
-    let configured: bool = (pa_dir & m) != 0u32 || (pa_pu & m) != 0u32
-        || (b.pa_out & m) != 0u32 || (pa_hd0 & m) != 0u32 || (pa_hd & m) != 0u32
-    if !configured {
-        return b.row_analog[ch.to_u64()]
-    }
     let rs: f64 = if (pa_dir & m) == 0u32 {
         if (b.pa_out & m) == 0u32 {
-            return 0u16
+            return .Some(0u16)
         }
         let sel: u32 = (if (pa_hd0 & m) != 0u32 { 1u32 } else { 0u32 })
             | (if (pa_hd & m) != 0u32 { 2u32 } else { 0u32 })
@@ -136,7 +136,7 @@ fn b_row_reading(b: Board, c: chip.Chip, ch: u8) -> u16 {
     } else if (pa_pu & m) != 0u32 {
         10000.0f64
     } else {
-        return b.row_analog[ch.to_u64()]
+        return .None
     }
     let lat: u32 = b.keys.latched.to_u32()
     let v: f64 = 1023.0f64
@@ -156,11 +156,36 @@ fn b_row_reading(b: Board, c: chip.Chip, ch: u8) -> u16 {
     }
     let r: f64 = v.round()
     if r < 0.0f64 {
-        0u16
+        .Some(0u16)
     } else if r > 1023.0f64 {
-        1023u16
+        .Some(1023u16)
     } else {
-        r.to_u16()
+        .Some(r.to_u16())
+    }
+}
+
+/// The SARADC row reading, with the board's `row_analog` fallback when no
+/// row pin is configured at all (board model behavior used by default
+/// sessions and tests).
+fn b_row_reading(b: Board, c: chip.Chip, ch: u8) -> u16 {
+    let fallback: u16 = if ch < 3u8 { b.row_analog[ch.to_u64()] } else { 1023u16 }
+    if ch > 1u8 {
+        return fallback
+    }
+    let pin: u32 = if ch == 0u8 { 7u32 } else { 8u32 }
+    let m: u32 = 1u32 << pin
+    let pa_dir: u32 = c.gpio_regs[2]
+    let pa_pu: u32 = c.gpio_regs[4]
+    let pa_hd0: u32 = c.gpio_regs[6]
+    let pa_hd: u32 = c.gpio_regs[7]
+    let configured: bool = (pa_dir & m) != 0u32 || (pa_pu & m) != 0u32
+        || (b.pa_out & m) != 0u32 || (pa_hd0 & m) != 0u32 || (pa_hd & m) != 0u32
+    if !configured {
+        return fallback
+    }
+    match Board.row_pill_reading(b, c, ch) {
+        .Some(v) => v,
+        .None => fallback,
     }
 }
 
